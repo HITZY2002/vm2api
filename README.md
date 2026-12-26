@@ -1,17 +1,37 @@
+# vm2api
+
+[本分支说明](docs/MOD_CODEX_APPSERVER.md) · [上游仓库](https://github.com/dofastted/vm2api) · [中文文档](#-简体中文) · [English](#-english) · [许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt)
+
+这里是 **HITZY2002 维护的派生版本**。仓库同时保留了本分支说明和上游的中英文文档，阅读时请先核对版本。
+
+| 文档 | 适用范围 |
+| --- | --- |
+| [本分支说明](docs/MOD_CODEX_APPSERVER.md) | `main` 的版本标识、改动范围与使用限制 |
+| [上游代码基线](https://github.com/dofastted/vm2api/commit/5a64928d3b2c9e0d0653c96f52fe9337b0ccfd66) | `dofastted/vm2api` 的 `v2.0.271`，不是本分支的发行标识 |
+| [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.txt) | 本仓库保留上游许可；组件另有许可时以相应文件为准 |
+
 > [!IMPORTANT]
-> **二开魔改版说明（`main` · `v2.0.271-appserver.2`）**  
-> **二开目的**：尽可能模仿官方登录与本地客户端使用环境，从而减少模型降智与风控。  
+> **二开魔改版说明（`main` · `v2.0.271-appserver.2`）**
+>
+> **二开目的**：尽可能模仿官方登录与本地客户端使用环境，从而减少模型降智与风控。
+>
 > 本分支基于 [`dofastted/vm2api`](https://github.com/dofastted/vm2api) `v2.0.271`（`5a64928d`）二次开发，核心改造为 **强制一号一 Docker + OpenAI 官方 `codex-app-server` 常驻进程 + OS/App 双层物理机拟真 + 每槽隔离生图/改图/搜索（`image_usage_v1`）+「生图优先用降智号」显式开关 + 鹈鹕骑行 SVG 矩阵 + Dubias 离线模型指纹**，并移除闭源 CRAG / `/wrap` 付费模块。本仓库不分发 OpenAI 官方闭源二进制，详见 **[魔改版说明与构建部署指南](docs/MOD_CODEX_APPSERVER.md)**。
 
-<div align="center">
+---
 
-# vm2api
+## 上游文档 / Upstream documentation
+
+以下保留上游项目介绍、界面示例及社区信息。旧版徽章、更新记录、基准数据和赞助链接归属上游，不表示本分支的最新发布、测试结论或收款方。
+
+*This fork retains the upstream bilingual guide for reference. Its release badges, benchmarks and sponsorship links refer to the upstream project. See the [fork notes](docs/MOD_CODEX_APPSERVER.md) for this branch.*
+
+<div align="center">
 
 ### 完全隔离的虚拟机级 AI 订阅转 API 生产网关
 
 **Next-Generation Fully Isolated VM-Level AI Subscription-to-API Gateway**
 
-[![Release](https://img.shields.io/badge/Release-v1.5.006-blue.svg?style=for-the-badge&logo=github)](https://github.com/dofastted/vm2api/releases/tag/v1.5.006)
+[![Upstream release](https://img.shields.io/badge/Upstream-v1.5.006-blue.svg?style=for-the-badge&logo=github)](https://github.com/dofastted/vm2api/releases/tag/v1.5.006)
 [![License](https://img.shields.io/badge/License-Noncommercial-amber.svg?style=for-the-badge)](LICENSE)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-Clean%20Verified-00C853?style=for-the-badge&logo=shield)](docs/benchmarks/README.md)
 [![Cluster](https://img.shields.io/badge/Cluster-Multi--VPS%20Ready-7928CA?style=for-the-badge&logo=docker)](docs/DEPLOY.md)
@@ -42,7 +62,7 @@
 
 ---
 
-# 🇨🇳 简体中文
+## 🇨🇳 简体中文
 
 ## 目录
 
@@ -264,7 +284,7 @@ Gemini 宿主机模式通过 `--gemini-payload-source DIR` 使用本地签名载
 
 <br/>
 
-# 🇬🇧 English
+## 🇬🇧 English
 
 ## Table of Contents
 
@@ -508,7 +528,7 @@ Telegram 群组 **[t.me/vm2api](https://t.me/vm2api)**（`@VM2API`）：部署�
         <span style="color: #888; font-size: 13px;">请作者喝杯咖啡 · 助力持续迭代演进</span>
         <br/><br/>
         <a href="#-交流与赞助支持--community--sponsorship">
-          <img src="https://img.shields.io/badge/Sponsor-Alipay%20Pay-07C160?style=for-the-badge&logo=alipay&logoColor=white" />
+          <img src="https://img.shields.io/badge/Sponsor-Alipay%20Pay-07C160?style=for-the-badge&logo=alipay&logoColor=white" alt="上游项目支付宝赞助入口 / Upstream Alipay sponsorship" />
         </a>
       </td>
       <td align="center" valign="middle" style="padding: 8px 4px;">
