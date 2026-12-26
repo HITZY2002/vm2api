@@ -287,6 +287,8 @@ def tool_result(val):
                 items.append({"type":"inputText","text":item["text"]})
             elif item["type"]=="image" and "url" in item and item["url"].startswith(("data:image/","https://")):
                 items.append({"type":"inputImage","imageUrl":item["url"]})
+            elif item["type"]=="audio" and "url" in item and item["url"].startswith(("data:audio/","https://")):
+                items.append({"type":"inputAudio","audioUrl":item["url"]})
             else:
                 raise Problem("unsupported_tool_result")
     else:

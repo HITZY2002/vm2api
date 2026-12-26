@@ -322,6 +322,45 @@ class Inputs(unittest.TestCase):
         p_hist = make_plan([{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}, ASSISTANT, USER])
         self.assertEqual(p_hist.history[0]["content"][0]["type"], "input_audio")
 
+    def test_tool_result_input_audio_mapping_and_validation(self):
+        wav_uri = "data:audio/wav;base64,UklGRg=="
+        https_uri = "https://example.invalid/clip.wav"
+        p_mixed = make_plan([
+            USER,
+            {"type": "custom_tool_call", "name": "note", "input": "read audio", "call_id": "call_a1"},
+            {"type": "custom_tool_call_output", "call_id": "call_a1", "output": [
+                {"type": "input_text", "text": "2 audio clips"},
+                {"type": "input_audio", "audio_url": wav_uri},
+                {"type": "input_audio", "audio_url": https_uri},
+            ]},
+        ], tools=[CUSTOM])
+        self.assertEqual(p_mixed.outputs["call_a1"], {
+            "success": True,
+            "contentItems": [
+                {"type": "inputText", "text": "2 audio clips"},
+                {"type": "inputAudio", "audioUrl": wav_uri},
+                {"type": "inputAudio", "audioUrl": https_uri},
+            ],
+        })
+        p_nested = make_plan([
+            USER,
+            fn_call("call_a2"),
+            {"type": "function_call_output", "call_id": "call_a2", "output": {
+                "success": True,
+                "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}],
+            }},
+        ], tools=[TOOL])
+        self.assertEqual(p_nested.outputs["call_a2"], {
+            "success": True,
+            "contentItems": [{"type": "inputAudio", "audioUrl": wav_uri}],
+        })
+        with self.assertRaises(proto.Problem) as ctx:
+            proto.tool_result([{"type": "input_audio", "file_id": "file_123"}])
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("unsupported_tool_result", 400))
+        with self.assertRaises(proto.Problem) as ctx:
+            proto.tool_result([{"type": "input_audio", "audio_url": "http://example.invalid/clip.wav"}])
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("unsupported_audio_source", 400))
+
     def test_lark_literal_and_nonempty_rules_are_enforced(self):
         for rule, allowed, wrong in [('start: "a"', "a", "b"), (r"start: /[\s\S]+/", "a\nb", "")]:
             p = make_plan(tools=[dict(CUSTOM, format={"type":"grammar", "syntax":"lark", "definition":rule})])
@@ -651,6 +690,30 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pool.counters['tool_results'],1)
         self.assertEqual(len(self.app.responses),1)
         self.assertFalse(self.pool.calls)
+
+    async def test_custom_tool_output_forwards_input_audio_content_items(self):
+        wav_uri = "data:audio/wav;base64,UklGRg=="
+        first = await self.run_request([call("note", {"input": "listen"}, 81)], tools=[CUSTOM])
+        tool_item = next(o for o in first.terminal()["output"] if o["type"] == "custom_tool_call")
+        complete = await self.run_request(
+            [message(), finished()],
+            [{"type": "custom_tool_call_output", "call_id": tool_item["call_id"], "output": [
+                {"type": "input_text", "text": "clip ready"},
+                {"type": "input_audio", "audio_url": wav_uri},
+            ]}],
+            previous_response_id=first.terminal()["id"],
+            tools=[CUSTOM],
+        )
+        self.assertEqual(complete.terminal()["status"], "completed")
+        self.assertEqual(len(self.app.responses), 1)
+        _, reply_body = self.app.responses[0]
+        self.assertEqual(reply_body, {
+            "success": True,
+            "contentItems": [
+                {"type": "inputText", "text": "clip ready"},
+                {"type": "inputAudio", "audioUrl": wav_uri},
+            ],
+        })
 
     async def test_agent_incremental_previous_response_without_fake_user(self):
         first = await self.run_request([message(),finished()])
