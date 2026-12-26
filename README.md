@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **二开魔改版说明（`mod/codex-appserver` · `v2.0.271-appserver.2`）**  
+> 本分支基于 [`dofastted/vm2api`](https://github.com/dofastted/vm2api) `v2.0.271`（`5a64928d`）二次开发，核心改造为 **强制一号一 Docker + OpenAI 官方 `codex-app-server` 常驻进程 + OS/App 双层物理机拟真 + 每槽隔离生图/改图/搜索（`image_usage_v1`）+「生图优先用降智号」显式开关 + 鹈鹕骑行 SVG 矩阵 + Dubias 离线模型指纹**，并移除闭源 CRAG / `/wrap` 付费模块。本仓库不分发 OpenAI 官方闭源二进制，详见 **[魔改版说明与构建部署指南](docs/MOD_CODEX_APPSERVER.md)**。
+
 <div align="center">
 
 # vm2api
