@@ -33,6 +33,15 @@ CONTROL_METHODS = frozenset((
     "serverRequest/resolved",
     "model/rerouted",
 ))
+IGNORED_ITEM_TYPES = frozenset(("dynamicToolCall", "userMessage"))
+RAW_RESPONSE_ITEM_TYPES = frozenset((
+    "function_call",
+    "custom_tool_call",
+    "reasoning",
+    "web_search_call",
+    "compaction",
+    "compaction_summary",
+))
 
 
 def estimate_event_bytes(event):
@@ -442,7 +451,12 @@ class NativeRPC:
                     "item/reasoning/summaryPartAdded","item/reasoning/summaryTextDelta",
                     "item/reasoning/textDelta","rawResponseItem/completed","rawResponse/completed",
                     "error","thread/closed","serverRequest/resolved","model/rerouted"):
-                    if not self.deliver(params.get("threadId"),q,msg) and key is not None:
+                    item_type = (params.get("item") or {}).get("type") if isinstance(params.get("item"), dict) else None
+                    skip_unused = (
+                        (method in ("item/started", "item/completed") and item_type in IGNORED_ITEM_TYPES)
+                        or (method == "rawResponseItem/completed" and item_type not in RAW_RESPONSE_ITEM_TYPES)
+                    )
+                    if not skip_unused and not self.deliver(params.get("threadId"),q,msg) and key is not None:
                         await self.decline(key,"Client event queue unavailable")
                 if burst >= 32 or (
                     q is not None
@@ -617,7 +631,7 @@ class NativeRPC:
                 try:
                     self.process=await asyncio.create_subprocess_exec(
                         *self.command,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,limit=32*1024*1024)
+                        stderr=asyncio.subprocess.PIPE,limit=128*1024*1024)
                     self.reader=asyncio.create_task(self.read(self.process))
                     self.stderr_reader=asyncio.create_task(self.read_stderr(self.process))
                     client={"name":"codex_cli_rs","version":APP_SERVER_VERSION,"title":"Codex"}

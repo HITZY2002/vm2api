@@ -725,6 +725,75 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(injections[0][0],MAIL)
         self.assertEqual(self.app.requests[-1][1]["input"],[])
 
+    async def test_open_thread_injects_history_before_registering_channel(self):
+        seen_during_inject = []
+        orig_request = self.app.request
+        async def spy_request(method, params, **kwargs):
+            if method == "thread/inject_items":
+                seen_during_inject.append(params["threadId"] in self.app.channels)
+            return await orig_request(method, params, **kwargs)
+        self.app.request = spy_request
+        stream = await self.run_request([message(), finished()], [USER, ASSISTANT, USER])
+        self.assertEqual(stream.terminal()["status"], "completed")
+        self.assertEqual(seen_during_inject, [False])
+
+        # If history injection fails, unsubscribe is sent and no channel leaks.
+        async def fail_inject(method, params, **kwargs):
+            if method == "thread/inject_items":
+                raise proto.Problem("inject_failed", 502)
+            return await orig_request(method, params, **kwargs)
+        self.app.request = fail_inject
+        before_channels = set(self.app.channels)
+        before_req = len(self.app.requests)
+        with self.assertRaises(proto.Problem) as ctx:
+            await self.pool.open_thread(make_plan([USER, ASSISTANT, USER]), self.app.epoch)
+        self.assertEqual(ctx.exception.code, "inject_failed")
+        self.assertEqual(set(self.app.channels), before_channels)
+        self.assertTrue(any(m == "thread/unsubscribe" for m, _ in self.app.requests[before_req:]))
+
+    async def test_rpc_reader_drops_unused_large_echoed_items_without_overflow(self):
+        import json as _json
+        import native_rpc as nr
+        rpc = nr.NativeRPC("vm-test", lambda: ("acct", "tok"), ["true"])
+        q = rpc.channel("t1")
+        big = "A" * (6 * 1024 * 1024)
+        lines = [
+            {"method": "rawResponseItem/completed", "params": {"threadId": "t1", "item": {"type": "function_call_output", "call_id": "c1", "output": big}}},
+            {"method": "rawResponseItem/completed", "params": {"threadId": "t1", "item": {"type": "custom_tool_call_output", "call_id": "c2", "output": big}}},
+            {"method": "rawResponseItem/completed", "params": {"threadId": "t1", "item": {"type": "message", "role": "user", "content": big}}},
+            {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "userMessage", "id": "u1", "content": big}}},
+            {"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "userMessage", "id": "u1", "content": big}}},
+            {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "dynamicToolCall", "id": "d1", "content": big}}},
+            {"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "dynamicToolCall", "id": "d1", "content": big}}},
+            {"method": "rawResponseItem/completed", "params": {"threadId": "t1", "item": {"type": "reasoning", "id": "r1"}}},
+            {"method": "rawResponseItem/completed", "params": {"threadId": "t1", "item": {"type": "function_call", "call_id": "c3", "name": "f", "arguments": "{}"}}},
+            {"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "commandExecution", "id": "cmd1"}}},
+            {"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "agentMessage", "id": "m1", "text": "ok"}}},
+            {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "turn1", "status": "completed"}}},
+        ]
+        reader = asyncio.StreamReader(limit=128 * 1024 * 1024)
+        for obj in lines:
+            reader.feed_data((_json.dumps(obj) + "\n").encode("utf-8"))
+        reader.feed_eof()
+        class FakeProc:
+            stdout = reader
+        rpc.process = FakeProc()
+        await rpc.read(rpc.process)
+        self.assertEqual(rpc.queue_overflows, 0)
+        delivered = []
+        while not q.empty():
+            ev = q.get_nowait()
+            if isinstance(ev, proto.Problem):
+                break
+            delivered.append((ev.get("method"), ((ev.get("params") or {}).get("item") or {}).get("type")))
+        self.assertEqual(delivered, [
+            ("rawResponseItem/completed", "reasoning"),
+            ("rawResponseItem/completed", "function_call"),
+            ("item/completed", "commandExecution"),
+            ("item/completed", "agentMessage"),
+            ("turn/completed", None),
+        ])
+
     async def test_custom_correction_within_one_native_turn(self):
         invalid = call("note", {"input":"secret1", "code":"secret2"}, 71)
         self.app.batches.append([invalid])

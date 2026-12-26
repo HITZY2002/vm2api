@@ -450,15 +450,16 @@ class SlotPool:
                 with contextlib.suppress(Problem):
                     await self.rpc.request("thread/unsubscribe",dict(threadId=thread),timeout=3)
             raise Problem("native_isolation_not_confirmed",503)
-        ctx=Thread(self.rpc,thread,plan,epoch)
-        ctx.model=ctx.initial_model=result.get("model") or plan.model
         try:
             if plan.history:
                 await self.rpc.request("thread/inject_items",dict(threadId=thread,items=plan.native_history()))
-            return ctx
         except BaseException:
-            await self.discard(ctx)
+            with contextlib.suppress(Problem):
+                await self.rpc.request("thread/unsubscribe",dict(threadId=thread),timeout=3)
             raise
+        ctx=Thread(self.rpc,thread,plan,epoch)
+        ctx.model=ctx.initial_model=result.get("model") or plan.model
+        return ctx
 
     async def start_turn(self,ctx,plan):
         ctx.probe=plan.probe or ctx.plan.probe
