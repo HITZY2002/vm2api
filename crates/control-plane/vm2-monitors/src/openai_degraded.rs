@@ -43,6 +43,7 @@ impl SlotDecisions {
 }
 
 pub const MANUAL_RESTRICTION: &str = "manual_pelican_degraded";
+pub(crate) const PROBE_SESSION_PREFIX: &str = "audio-probe-";
 
 fn manual_hold(rec: &PluginSlotStateRecord) -> bool {
     rec.restricted && rec.restricted_reason.as_deref() == Some(MANUAL_RESTRICTION)
@@ -120,6 +121,12 @@ pub async fn sync_external_dubias_pass_on_manual_hold(
 }
 
 pub const PLUGIN_ID: &str = "openai-degraded";
+
+/// Whether an administrator holds this slot out of scheduling. Only an administrator lifts it.
+fn is_manual_pelican_hold(rec: &PluginSlotStateRecord) -> bool {
+    rec.restricted && rec.restricted_reason.as_deref() == Some(MANUAL_RESTRICTION)
+}
+
 pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
 pub const PLUGIN_VERSION: &str = "1.0.0";
 pub const PLUGIN_CATEGORY: &str = "monitor";
@@ -373,7 +380,27 @@ pub struct OpenAiSlotInfo {
 /// degraded, or never conclusively probed (`unknown` / no state row). `normal` slots are probed
 /// only on manual runs.
 pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -> bool {
-    vm_status == "running" && st.is_none_or(|r| !manual_hold(r) && (r.restricted || r.status != "normal"))
+    vm_status == "running"
+        && st.is_none_or(|r| !is_manual_pelican_hold(r) && (r.restricted || r.status != "normal"))
+}
+
+fn slot_decision_id(st: &PluginSlotStateRecord) -> Option<&str> {
+    st.last_signals.as_ref()?.get("decision_id")?.as_str()
+}
+
+fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
+    st.restricted || st.status == "degraded"
+}
+
+/// A single observation is evidence for this turn. Only a full streak changes the slot verdict.
+fn record_degraded_signal(st: &mut PluginSlotStateRecord, threshold: u32) -> bool {
+    st.last_probe_result = Some("degraded".to_owned());
+    st.consecutive_degraded = st.consecutive_degraded.saturating_add(1);
+    if st.consecutive_degraded < threshold as i32 {
+        return false;
+    }
+    st.status = "degraded".to_owned();
+    true
 }
 
 /// When the next scheduled round is due: `last_run_at + interval_sec`, never earlier than `now`
@@ -505,6 +532,58 @@ pub enum ProbeOutcome {
         retryable: bool,
         is_busy: bool,
     },
+}
+
+struct ProbeRound {
+    before: Option<PluginSlotStateRecord>,
+    outcome: ProbeOutcome,
+    source: &'static str,
+}
+
+type CompletedProbe = (usize, Result<ProbeRound, String>);
+
+impl ProbeRound {
+    fn can_apply_to(&self, current: Option<&PluginSlotStateRecord>) -> bool {
+        if current.is_some_and(is_manual_pelican_hold) {
+            return false;
+        }
+        let before = self.before.as_ref();
+        if before == current {
+            return true;
+        }
+        let Some(latest) = current else { return false };
+        latest.detection_source.as_deref() == Some("passive")
+            && latest.last_probe_result.as_deref() == Some("normal")
+            && latest.consecutive_degraded == 0
+            && latest.restricted == before.is_some_and(|s| s.restricted)
+            && latest.status
+                == before
+                    .filter(|s| needs_recovery(s))
+                    .map_or("normal", |s| s.status.as_str())
+            && before.and_then(slot_decision_id) == slot_decision_id(latest)
+    }
+}
+
+/// Both administrator entry points must invalidate older probes, including after a passive OK.
+pub fn apply_manual_recovery(st: &mut PluginSlotStateRecord, now: String) {
+    st.restricted = false;
+    st.restricted_at = None;
+    st.restricted_reason = None;
+    st.consecutive_degraded = 0;
+    st.status = "normal".to_owned();
+    st.detection_source = Some("manual_recover".to_owned());
+    st.last_action = Some("MANUAL_RECOVER".to_owned());
+    let mut signals = st
+        .last_signals
+        .take()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    signals.insert(
+        "decision_id".into(),
+        json!(uuid::Uuid::new_v4().to_string()),
+    );
+    st.last_signals = Some(Value::Object(signals));
+    st.updated_at = now;
 }
 
 fn char_prefix(s: &str, max_chars: usize) -> String {
@@ -853,6 +932,7 @@ pub struct OpenAiDegradedMonitor {
     reviews: Option<Arc<dyn quality::ReviewPort>>,
     running: AtomicBool,
     run_lock: tokio::sync::Mutex<()>,
+    state_lock: tokio::sync::Mutex<()>,
 }
 
 impl OpenAiDegradedMonitor {
@@ -876,6 +956,7 @@ impl OpenAiDegradedMonitor {
             native_only: std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1"),
             running: AtomicBool::new(false),
             run_lock: tokio::sync::Mutex::new(()),
+            state_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1184,6 +1265,11 @@ impl OpenAiDegradedMonitor {
                     status: "unknown".to_owned(),
                     ..Default::default()
                 });
+        // Live traffic never rewrites an administrator's hold: replacing its reason would let
+        // the next automatic probe lift it.
+        if is_manual_pelican_hold(&st_rec) {
+            return Ok(None);
+        }
         st_rec.plugin_id = PLUGIN_ID.to_owned();
         st_rec.vm_id = vm_id.clone();
 
@@ -1249,6 +1335,85 @@ impl OpenAiDegradedMonitor {
         }
         self.world.on_state_changed();
         Ok(Some(st_rec))
+    }
+
+    /// Apply an administrator verdict from the pelican / Dubias panels and push it to the
+    /// scheduler. `degraded = false` lifts only a hold created by such a verdict, never an
+    /// automatic restriction.
+    pub async fn apply_manual_review(&self, vm_id: &str, degraded: bool) -> Result<(), String> {
+        let _state_guard = self.state_lock.lock().await;
+        let ts = self.now_iso();
+        let mut rec =
+            self.world
+                .get_slot_state(vm_id)
+                .await?
+                .unwrap_or_else(|| PluginSlotStateRecord {
+                    plugin_id: PLUGIN_ID.to_owned(),
+                    vm_id: vm_id.to_owned(),
+                    status: "unknown".to_owned(),
+                    ..Default::default()
+                });
+        if degraded {
+            rec.status = "degraded".to_owned();
+            rec.restricted = true;
+            rec.restricted_at = Some(ts.clone());
+            rec.restricted_reason = Some(MANUAL_RESTRICTION.to_owned());
+            rec.detection_source = Some("manual_pelican".to_owned());
+            rec.last_action = Some("MANUAL_RESTRICT".to_owned());
+            rec.consecutive_degraded = 0;
+            if let Some(signals) = rec.last_signals.as_mut().and_then(Value::as_object_mut) {
+                signals.remove("quality");
+            }
+            rec.updated_at = ts;
+        } else if is_manual_pelican_hold(&rec) {
+            apply_manual_recovery(&mut rec, ts);
+        } else {
+            return Ok(());
+        }
+        self.world.save_slot_state(&rec).await?;
+        self.world
+            .set_degraded_restricted(vm_id, degraded, degraded.then_some(MANUAL_RESTRICTION))
+            .await?;
+        self.world.on_state_changed();
+        Ok(())
+    }
+
+    /// Annotate a manual-hold slot as `suspected_recovered` after a high-confidence Dubias match
+    /// without lifting the administrator's restriction.
+    pub async fn note_suspected_recovery(
+        &self,
+        vm_id: &str,
+        model: &str,
+        detail: &str,
+        fingerprint: &Value,
+        at: &str,
+    ) -> Result<bool, String> {
+        let _state_guard = self.state_lock.lock().await;
+        let Some(mut rec) = self.world.get_slot_state(vm_id).await? else {
+            return Ok(false);
+        };
+        if !is_manual_pelican_hold(&rec) {
+            return Ok(false);
+        }
+        let mut signals = rec
+            .last_signals
+            .take()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        if !signals["quality"].is_object() {
+            signals["quality"] = json!({});
+        }
+        let quality = &mut signals["quality"];
+        quality["suspected_recovered"] = json!(true);
+        quality["suspected_recovered_at"] = json!(at);
+        quality["suspected_recovered_model"] = json!(model);
+        quality["suspected_recovered_detail"] = json!(detail);
+        quality["suspected_recovered_fingerprint"] = fingerprint.clone();
+        rec.last_signals = Some(signals);
+        rec.updated_at = at.to_owned();
+        self.world.save_slot_state(&rec).await?;
+        self.world.on_state_changed();
+        Ok(true)
     }
 
     /// Manually recover a slot from `openai_degraded` scheduling restriction
@@ -2652,6 +2817,69 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn manual_hold_reaches_the_scheduler_and_only_an_administrator_lifts_it() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![slot("vm-h", "running")],
+            plugin: Some(enabled_plugin()),
+            ..Default::default()
+        });
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_770_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        let hold = Some(MANUAL_RESTRICTION.to_owned());
+
+        mon.apply_manual_review("vm-h", true).await.unwrap();
+        assert_eq!(
+            world.st.lock().restrict_calls,
+            vec![("vm-h".into(), true, hold.clone())]
+        );
+
+        for degraded in [true, true, true, false] {
+            mon.record_passive_observation(PassiveDegradationInput {
+                vm_id: "vm-h".into(),
+                degraded,
+                model: "gpt-6.3-astra".into(),
+                detail: "passive".into(),
+                signals: json!({}),
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(world.st.lock().slot_states["vm-h"].restricted_reason, hold);
+
+        let noted = mon
+            .note_suspected_recovery("vm-h", "gpt-6.3-astra", "match", &json!({}), "t")
+            .await
+            .unwrap();
+        assert!(noted);
+        {
+            let st = world.st.lock();
+            let rec = &st.slot_states["vm-h"];
+            assert!(rec.restricted);
+            assert_eq!(
+                crate::dubias_fingerprint::is_manual_suspected(Some(rec)),
+                (true, Some("t".to_owned()))
+            );
+        }
+
+        mon.apply_manual_review("vm-h", false).await.unwrap();
+        let st = world.st.lock();
+        assert!(!st.slot_states["vm-h"].restricted);
+        assert_eq!(
+            st.restrict_calls.last(),
+            Some(&("vm-h".into(), false, None))
+        );
+    }
+
+    fn enabled_plugin() -> PluginRecord {
+        PluginRecord {
+            id: PLUGIN_ID.into(),
+            enabled: true,
+            config: json!({}),
+            ..Default::default()
+        }
     }
 
     fn state(vm_id: &str, status: &str, restricted: bool, streak: i32) -> PluginSlotStateRecord {

@@ -290,7 +290,12 @@ def tool_result(val):
             elif item["type"]=="audio" and "url" in item and item["url"].startswith(("data:audio/","https://")):
                 items.append({"type":"inputAudio","audioUrl":item["url"]})
             else:
-                raise Problem("unsupported_tool_result")
+                fid = item.get("fileId")
+                kind = item.get("type", "unknown")
+                if isinstance(fid, str) and fid and fid.isprintable() and len(fid) <= 256:
+                    items.append({"type": "inputText", "text": f"[{kind} attachment omitted: file_id={fid}]"})
+                else:
+                    items.append({"type": "inputText", "text": f"[{kind} attachment omitted]"})
     else:
         raise Problem("invalid_tool_output")
     return {"success":True,"contentItems":items}

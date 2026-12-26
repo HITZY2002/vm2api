@@ -54,7 +54,7 @@ RUN ./upx -d /wrap/cli-node && node patch-wrap-reader.mjs /wrap/cli-node \
 
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 python3-numpy postgresql-client tzdata \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -64,11 +64,18 @@ COPY config/ /opt/vm2api/config/
 COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+# "owner/repo@vX.Y.Z" in images release.yml builds from a tag, else empty. Only an official
+# release asks the host maintenance service to follow it (docs/gemini-maintenance.md).
+ARG OFFICIAL_RELEASE=
+RUN printf '%s\n' "${OFFICIAL_RELEASE}" > OFFICIAL_RELEASE
 COPY THIRD_PARTY_NOTICES.txt ./
 COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
+# Offline Dubias scorer: must match the path in vm2-monitors `dubias_scorer.rs`.
+COPY tools/dubias/ web/vendor/dubias/bank.json web/vendor/dubias/detector.bin ./quality/
+RUN echo '{"model":"gpt-6.3-astra"}' | python3 -IB quality/worker.py | grep -q '"code":"ready"'
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy

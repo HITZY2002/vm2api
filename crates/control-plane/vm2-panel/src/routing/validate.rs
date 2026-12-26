@@ -201,6 +201,14 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.skip_session_gate 必须是布尔",
         ));
     }
+    if codex.contains_key("session_isolation_by_key")
+        && !is_bool(codex.get("session_isolation_by_key"))
+    {
+        return Err(bad(
+            "invalid_codex_session_isolation_by_key",
+            "codex.session_isolation_by_key 必须是布尔",
+        ));
+    }
     if codex.contains_key("websocket") {
         validate_enabled_toggle(
             codex.get("websocket"),
@@ -268,6 +276,43 @@ pub fn websocket(body: &Value) -> VResult {
             "codex.analytics",
             "invalid_codex_analytics",
         )?;
+    }
+    if codex.contains_key("media") {
+        let code = "invalid_codex_media";
+        let Some(media) = plain_object(codex.get("media")) else {
+            return Err(bad(code, "codex.media 必须是对象"));
+        };
+        for key in media.keys() {
+            if !vm2_core::routing::CodexMedia::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media.{key} 不受支持")));
+            }
+            v_bool(media, key, "codex.media", code)?;
+        }
+    }
+    if codex.contains_key("workspace_privacy") {
+        validate_enabled_toggle(
+            codex.get("workspace_privacy"),
+            "codex.workspace_privacy",
+            "invalid_codex_workspace_privacy",
+        )?;
+    }
+    if codex.contains_key("media_prices") {
+        use vm2_core::routing::CodexMediaPrices;
+        let code = "invalid_codex_media_prices";
+        let Some(prices) = plain_object(codex.get("media_prices")) else {
+            return Err(bad(code, "codex.media_prices 必须是对象"));
+        };
+        for (key, value) in prices {
+            if !CodexMediaPrices::KEYS.contains(&key.as_str()) {
+                return Err(bad(code, format!("codex.media_prices.{key} 不受支持")));
+            }
+            if CodexMediaPrices::parse_price(value).is_none() {
+                return Err(bad(
+                    code,
+                    format!("codex.media_prices.{key} 必须是不小于 0 的数字"),
+                ));
+            }
+        }
     }
     if let Some(p) = codex.get("pool") {
         let Some(pool) = plain_object(Some(p)) else {
@@ -1033,10 +1078,108 @@ pub fn anthropic(body: &Value) -> VResult {
     let Some(an) = plain_object(Some(a)) else {
         return Err(bad(code, "anthropic 必须是对象"));
     };
-    let Some(raw) = an.get("brand_sanitizer") else {
-        return Ok(());
+    if let Some(raw) = an.get("brand_sanitizer") {
+        brand_sanitizer_patch(raw, "anthropic.brand_sanitizer")?;
+    }
+    if let Some(raw) = an.get("thinking_signature_pool") {
+        thinking_signature_pool_patch(raw, "anthropic.thinking_signature_pool")?;
+    }
+    Ok(())
+}
+
+pub fn thinking_signature_pool_patch(raw: &Value, p: &str) -> VResult {
+    use vm2_core::routing::normalize::{
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS, MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS,
+        MAX_ANTHROPIC_THINKING_SIGNATURES,
     };
-    brand_sanitizer_patch(raw, "anthropic.brand_sanitizer")
+    let code = "invalid_anthropic_thinking_signature_pool";
+    let Some(o) = plain_object(Some(raw)) else {
+        return Err(bad(code, format!("{p} 必须是对象")));
+    };
+    for k in keys(o) {
+        if !matches!(k.as_str(), "enabled" | "signatures" | "account_ids") {
+            return Err(bad(code, format!("{p}.{k} 不受支持")));
+        }
+    }
+    if o.contains_key("enabled") && !is_bool(o.get("enabled")) {
+        return Err(bad(code, format!("{p}.enabled 必须是布尔值")));
+    }
+    if let Some(sigs_val) = o.get("signatures") {
+        let Some(items) = sigs_val.as_array() else {
+            return Err(bad(code, format!("{p}.signatures 必须是字符串数组")));
+        };
+        if items.len() > MAX_ANTHROPIC_THINKING_SIGNATURES {
+            return Err(bad(
+                code,
+                format!("{p}.signatures 最多允许 {MAX_ANTHROPIC_THINKING_SIGNATURES} 条"),
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(bad(code, format!("{p}.signatures[{i}] 必须是字符串")));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad(code, format!("{p}.signatures[{i}] 不能为空")));
+            }
+            if trimmed.chars().count() > MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS {
+                return Err(bad(
+                    code,
+                    format!(
+                        "{p}.signatures[{i}] 长度不能超过 {MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS} 字符"
+                    ),
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(bad(
+                    code,
+                    format!("{p}.signatures[{i}] 不能包含空白或控制字符"),
+                ));
+            }
+        }
+    }
+    if let Some(ids_val) = o.get("account_ids") {
+        let Some(items) = ids_val.as_array() else {
+            return Err(bad(code, format!("{p}.account_ids 必须是字符串数组")));
+        };
+        if items.len() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+            return Err(bad(
+                code,
+                format!(
+                    "{p}.account_ids 最多允许 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS} 个"
+                ),
+            ));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 必须是字符串")));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(bad(code, format!("{p}.account_ids[{i}] 不能为空")));
+            }
+            if trimmed.chars().count() > MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS {
+                return Err(bad(
+                    code,
+                    format!(
+                        "{p}.account_ids[{i}] 长度不能超过 {MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS} 字符"
+                    ),
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(bad(
+                    code,
+                    format!("{p}.account_ids[{i}] 不能包含空白或控制字符"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// anthropic-brand-sanitizer.mjs:236 `validateAnthropicBrandSanitizerPatch(raw, pathPrefix)`
@@ -1517,10 +1660,7 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
         )
         .is_none()
     {
-        return inv(
-            "default_computer_os",
-            "必须是 macos、linux、windows 或 auto",
-        );
+        return inv("default_computer_os", "仅支持 linux");
     }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");

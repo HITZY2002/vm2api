@@ -354,9 +354,10 @@ class Inputs(unittest.TestCase):
             "success": True,
             "contentItems": [{"type": "inputAudio", "audioUrl": wav_uri}],
         })
-        with self.assertRaises(proto.Problem) as ctx:
-            proto.tool_result([{"type": "input_audio", "file_id": "file_123"}])
-        self.assertEqual((ctx.exception.code, ctx.exception.status), ("unsupported_tool_result", 400))
+        self.assertEqual(
+            proto.tool_result([{"type": "input_audio", "file_id": "file_123"}]),
+            {"success": True, "contentItems": [{"type": "inputText", "text": "[audio attachment omitted: file_id=file_123]"}]},
+        )
         with self.assertRaises(proto.Problem) as ctx:
             proto.tool_result([{"type": "input_audio", "audio_url": "http://example.invalid/clip.wav"}])
         self.assertEqual((ctx.exception.code, ctx.exception.status), ("unsupported_audio_source", 400))

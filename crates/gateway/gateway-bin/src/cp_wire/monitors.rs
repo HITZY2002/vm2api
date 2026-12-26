@@ -306,75 +306,6 @@ impl Shared {
         Some(snap)
     }
 
-    /// One native turn for a panel sample or reserved review. No plugin writes or retries.
-    pub(super) async fn fingerprint_sample(&self, id:&str, args:&Value) -> Value {
-        let failure=|code:&str|json!({"ok":false,"log":[],"duration_ms":0,"error":{"code":code}});
-        let Some(input)=FingerprintInput::parse(args) else {return failure("invalid_fingerprint_request");};
-        let before = match self.quality_snapshot(id, input.model).await {
-            Some(s) if s.idle => s,
-            _ => {
-                let now = vm2_jscompat::time::now_millis() as u64;
-                let key = format!("codex_vm:{id}");
-                let code = self
-                    .engine
-                    .live_snapshot()
-                    .nodes
-                    .iter()
-                    .find(|n| n.node_key.as_str() == key)
-                    .map(|node| {
-                        if node.quota_util_5h_pct >= 100.0 || node.quota_util_7d_pct >= 100.0 {
-                            "fingerprint_quota_exhausted"
-                        } else if node.node_cooldown_until_ms > now || node.active_model_cooldowns > 0 {
-                            "fingerprint_cooldown"
-                        } else {
-                            "fingerprint_unavailable"
-                        }
-                    })
-                    .unwrap_or("fingerprint_unavailable");
-                return failure(code);
-            }
-        };
-        let binding=input.binding(id,&before);
-        if input.previous.is_some_and(|v|v!=binding) {return failure("fingerprint_stale");}
-        let session_id=format!("kin-test-{}",uuid::Uuid::new_v4().simple());
-        let headers=[
-            ("x-session-id",session_id.as_str()),
-            ("session-id",session_id.as_str()),
-            ("x-kin-stream-idle-ms","75000"),
-            ("x-kin-max-body-bytes","524288"),
-        ];
-        let timeout=json!(360_000);
-        let mut out=self.test_chat(id,TestArgs{
-            model:input.model,prompt:input.prompt,max_tokens:None,reasoning_effort:Some(input.effort),
-            timeout_ms:Some(&timeout),extra:&headers,require_codex_terminal:true,
-            extra_input_content:None,skip_model_policy_check:false,
-            max_text_chars:Some(16_384),grade_final_answer:true,
-        }).await;
-        self.panel_test_chat_after(id,&mut out).await;
-        if out["ok"]!=true {
-            let raw = out["error"]["code"].as_str().unwrap_or("fingerprint_failed");
-            let mapped = match raw {
-                "aborted" | "stream_timeout" | "gateway_timeout" | "upstream_timeout"
-                | "upstream_stream_idle_timeout" | "fingerprint_stream_idle_timeout" => "fingerprint_timeout",
-                "fingerprint_output_overflow" => "fingerprint_output_overflow",
-                other => other,
-            };
-            return failure(mapped);
-        }
-        if !self.quality_snapshot(id,input.model).await.is_some_and(|after|input.binding(id,&after)==binding) {
-            return failure("fingerprint_stale");
-        }
-        if out["vm_id"]!=id || out["debug"]["pin_vm"]!=id
-            || out["debug"]["hit_vm"].as_str().is_some_and(|vm| !vm.is_empty() && vm!=id)
-            || out["stop_reason"]!="completed" || !out["text"].as_str().is_some_and(|s|!s.trim().is_empty()) {
-            return failure("fingerprint_incomplete");
-        }
-        // Never return the account key, an internal response body or the prompt log.
-        json!({"ok":true,"vm_id":id,"model":input.model,"request_model":out["model"],
-            "reported_model":out["debug"]["upstream_model"],"duration_ms":out["duration_ms"],
-            "log":[],"text":out["text"],"stop_reason":"completed","status":out["status"],
-            "binding":binding,"round":input.round})
-    }
 
     fn records(&self) -> Vec<Value> {
         self.plane
@@ -431,7 +362,6 @@ impl Shared {
                     extra_input_content: None,
                     skip_model_policy_check: false,
                     max_text_chars: None,
-                    grade_final_answer: false,
                 },
             )
             .await;
@@ -465,7 +395,6 @@ impl Shared {
                 extra_input_content: audio.map(std::slice::from_ref),
                 skip_model_policy_check: true,
                 max_text_chars: None,
-                grade_final_answer: false,
             },
         )
         .await
@@ -482,9 +411,9 @@ impl Shared {
             model, prompt, max_tokens:Some(&max_tokens), reasoning_effort: Some("low"),
             timeout_ms:Some(&timeout_val), extra:&extra_hdrs, require_codex_terminal:true,
             extra_input_content:blocks.as_ref().map(|b|b.as_slice()), skip_model_policy_check:true,
-            max_text_chars:Some(128), grade_final_answer:true,
-        }).await
+            max_text_chars:Some(128),        }).await
     }
+
 
     pub async fn probe_codex_pelican(
         &self,
@@ -496,7 +425,12 @@ impl Shared {
         timeout_ms: u64,
     ) -> Value {
         let timeout_val = json!(timeout_ms);
-        let extra_hdrs = [("x-session-id", session_id), ("session-id", session_id)];
+        let extra_hdrs = [
+            ("x-session-id", session_id),
+            ("session-id", session_id),
+            // SSE framing costs a few hundred bytes per token; `max_text_chars` bounds the text.
+            ("x-kin-max-body-bytes", "33554432"),
+        ];
         self.test_chat(
             vm_id,
             TestArgs {
@@ -510,10 +444,78 @@ impl Shared {
                 extra_input_content: None,
                 skip_model_policy_check: true,
                 max_text_chars: Some(262_144),
-                grade_final_answer: false,
             },
         )
         .await
+    }
+
+    /// One Dubias sample (`dubias-v1`), for the panel and the scheduled plugin. The binding ties
+    /// the samples of a round to one credential of the slot.
+    pub async fn fingerprint_sample(&self, id: &str, args: &Value) -> Value {
+        let failure = |code: &str| json!({"ok": false, "vm_id": id, "error": {"code": code}});
+        let field = |k: &str| args.get(k).and_then(Value::as_str);
+        let fingerprint = &args["fingerprint"];
+        let round = fingerprint["round"]
+            .as_str()
+            .filter(|r| !r.is_empty() && r.len() <= 64);
+        let (Some(model), Some(prompt), Some(round)) = (field("model"), field("prompt"), round)
+        else {
+            return failure("fingerprint_invalid_request");
+        };
+        if fingerprint["method"] != "dubias-v1" {
+            return failure("fingerprint_invalid_request");
+        }
+        let Some(binding) = self.fingerprint_binding(id) else {
+            return failure("fingerprint_unavailable");
+        };
+        if !fingerprint["binding"].is_null() && fingerprint["binding"] != binding.as_str() {
+            return failure("fingerprint_stale");
+        }
+        let session_id = format!("dubias-probe-{}", uuid::Uuid::new_v4().simple());
+        let headers = [
+            ("x-session-id", session_id.as_str()),
+            ("session-id", session_id.as_str()),
+            ("x-kin-stream-idle-ms", "75000"),
+            ("x-kin-max-body-bytes", "524288"),
+        ];
+        let timeout = json!(360_000);
+        let mut out = self
+            .test_chat(
+                id,
+                TestArgs {
+                    model,
+                    prompt,
+                    max_tokens: None,
+                    reasoning_effort: Some(field("reasoning_effort").unwrap_or("low")),
+                    timeout_ms: Some(&timeout),
+                    extra: &headers,
+                    require_codex_terminal: true,
+                    extra_input_content: None,
+                    skip_model_policy_check: false,
+                    max_text_chars: Some(16_384),
+                },
+            )
+            .await;
+        self.panel_test_chat_after(id, &mut out).await;
+        if out["ok"] == true && self.fingerprint_binding(id).as_ref() != Some(&binding) {
+            return failure("fingerprint_stale");
+        }
+        if out["error"]["code"] != "node_cooldown"
+            && out["error"]["message"]
+                .as_str()
+                .is_some_and(pinned_node_busy)
+        {
+            return failure("fingerprint_unavailable");
+        }
+        vm2_monitors::dubias_fingerprint::sample_reply(id, out, round, &binding)
+    }
+
+    /// Opaque digest of the slot's account identity and credential generation.
+    fn fingerprint_binding(&self, id: &str) -> Option<String> {
+        use sha2::Digest as _;
+        let (identity, version) = super::plugins::probe_binding(&self.record(id)?)?;
+        let digest = sha2::Sha256::digest(json!([id, identity, version]).to_string());
+        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Post-request panel steps of `runVmTestChat`:
@@ -764,7 +766,6 @@ impl Shared {
                 extra_input_content: args.extra_input_content,
                 skip_model_policy_check: args.skip_model_policy_check,
                 max_text_chars: args.max_text_chars,
-                grade_final_answer: args.grade_final_answer,
             },
             self.chat.as_ref(),
         )
@@ -933,7 +934,6 @@ struct TestArgs<'a> {
     extra_input_content: Option<&'a [Value]>,
     skip_model_policy_check: bool,
     max_text_chars: Option<usize>,
-    grade_final_answer: bool,
 }
 
 // ---- warm-up ---------------------------------------------------------------------------------
@@ -1210,7 +1210,6 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
                         extra_input_content: None,
                         skip_model_policy_check: false,
                         max_text_chars: None,
-                        grade_final_answer: false,
                     },
                 )
                 .await)
@@ -1330,7 +1329,6 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
                         extra_input_content: None,
                         skip_model_policy_check: false,
                         max_text_chars: None,
-                        grade_final_answer: false,
                     },
                 )
                 .await)

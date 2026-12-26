@@ -17,6 +17,7 @@
 
 pub mod cron;
 pub mod dubias_fingerprint;
+pub mod dubias_scorer;
 pub mod health_probe;
 pub mod js;
 pub mod openai_degraded;

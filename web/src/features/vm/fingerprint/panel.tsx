@@ -9,7 +9,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { generateChallenges } from '../../../../vendor/dubias/challenge-browser.js'
 import manifest from '../../../../vendor/dubias/manifest.json'
 import type { Challenge, Output } from '../../../../vendor/dubias/types'
-import { qualityInfo } from '../quality-review'
 import { Ranking } from './ranking'
 import {
   acceptReply,
@@ -33,29 +32,8 @@ type Entry = Challenge & Output
 
 function signalText(vm: Vm) {
   const state = vm.openai_degradation
-  const q = qualityInfo(state?.last_signals)
-  if (q.last && q.aligned)
-    return (
-      q.summary +
-      ' · ' +
-      (typeof q.model === 'string' ? q.model + ' · ' : '') +
-      new Date(q.at).toLocaleString()
-    )
-  if (state?.detection_source === 'audio_probe' && state.last_probe_result) {
-    const at = Date.parse(state.last_probe_at ?? '')
-    const result = {
-      normal: '正常',
-      degraded: '异常',
-      inconclusive: '无结论',
-      error: '失败',
-    }[state.last_probe_result]
-    return (
-      '音频' +
-      result +
-      (Number.isFinite(at) ? ' · ' + new Date(at).toLocaleString() : '')
-    )
-  }
-  return '暂无音频记录'
+  if (state?.last_probe_detail) return state.last_probe_detail
+  return ''
 }
 
 export default function FingerprintPanel(props: Props) {

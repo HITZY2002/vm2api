@@ -438,6 +438,10 @@ fn is_synthetic_lifecycle_source(lc: &Value) -> bool {
 
 /// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
+    // The slot changed tenants: its own lifecycle, zero included, or nothing.
+    if truthy(vm.get("billing_restarted")) {
+        return;
+    }
     let key = if truthy(vm.get("has_token")) {
         if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
             truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
@@ -462,7 +466,7 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         if !archive_has_usage {
             return true;
         }
-        let lc_cost = number_or0(lc.get("total_cost"));
+        let lc_cost = number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")));
         let lc_tokens = number_or0(lc.get("total_tokens"));
         let has_matching_usage = if archive_has_cost {
             lc_cost > 0.0
@@ -477,7 +481,7 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     });
     let usage = match lifecycle {
         Some(lc) => json!({
-            "cost": num(number_or0(lc.get("total_cost"))),
+            "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
             "tokens": num(number_or0(lc.get("total_tokens"))),
             "requests": num(number_or0(lc.get("requests"))),
         }),
@@ -516,6 +520,97 @@ mod tests {
         view::ListInputs,
     };
     use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[tokio::test]
+    async fn recovered_codex_usage_reaches_list_detail_and_dashboard_without_org_total() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            c.batch_execute("CREATE TEMP TABLE usage_logs (
+                vm_id text,account_id text,final_account_id text,usage_account_id text,
+                vm_owner_user_id text,created_at text,status int,error_code text,
+                input_tokens bigint,output_tokens bigint,cache_read_tokens bigint,cache_creation_tokens bigint,
+                total_cost float8,actual_cost float8,duration_ms bigint,first_token_ms bigint);
+                INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,status,loaded_at,created_at,updated_at,
+                     load_source,last_used_at,total_cost)
+                VALUES ('auto','openai:slot:slot-a','openai','slot-a','active',
+                    '2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
+                    'traffic_auto_open','2026-12-24T00:30:00.000Z',999),
+                    ('json','openai:shared-org','openai','slot-a','active',
+                    '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z','2026-12-24T00:30:00.000Z',
+                    'json',null,0);
+                INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
+                VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13),
+                    ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,999,777,777),
+                    ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,999,999);").await.unwrap();
+        }
+        let lc = store
+            .credential_lifecycles()
+            .get_active_by_slot("slot-a")
+            .await
+            .unwrap()
+            .unwrap();
+        let public = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(lc).unwrap(),
+            0.0,
+        )
+        .unwrap();
+        let billing = json!({"lifetime_accounts":[
+            {"account_id":"openai:shared-org","total_cost":9000,"total_tokens":900000}
+        ], "accounts":[]});
+        let raw = json!({"id":"slot-a","platform":"openai",
+            "codex":{"has_access":true,"chatgpt_account_id":"shared-org"}});
+        let detail = build_vm_detail(
+            "slot-a",
+            Some(&raw),
+            &[],
+            &ListInputs {
+                billing: Some(billing.clone()),
+                ..Default::default()
+            },
+            &DetailFacts {
+                lifecycle_detail: Some(json!({"credential_lifecycle":public})),
+                ..Default::default()
+            },
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let vm = &detail["data"]["vm"];
+        assert_eq!(
+            vm["lifetime_usage"],
+            json!({"cost":13,"tokens":350,"requests":1})
+        );
+        assert_eq!(vm["credential_lifecycle"]["usage_source"], "retained_logs");
+        let mut list = [vm.clone()];
+        let mut dashboard = [vm.clone()];
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["lifetime_usage"], vm["lifetime_usage"]);
+        assert_eq!(dashboard[0]["lifetime_usage"], vm["lifetime_usage"]);
+    }
 
     #[test]
     fn shared_codex_organization_keeps_slot_list_detail_and_dashboard_costs_separate() {
@@ -711,6 +806,63 @@ mod tests {
                 vm.as_object_mut().unwrap().remove("lifetime_usage");
                 let mut list = [vm.clone()];
                 let mut dashboard = [vm];
+                stamp_vm_billing(&mut list, Some(&billing), 0.0);
+                stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+                assert_eq!(list[0]["lifetime_usage"], expected);
+                assert_eq!(dashboard[0]["lifetime_usage"], expected);
+            }
+
+            // The slot changed tenants: the archive holds the previous one's spend.
+            let restarted = ListInputs {
+                billing: Some(billing.clone()),
+                billing_restarted: ["vm-01".to_owned()].into(),
+                ..Default::default()
+            };
+            for (lifecycle, expected) in [
+                (Value::Null, json!({"cost": 0, "tokens": 0, "requests": 0})),
+                (
+                    json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
+                    json!({"cost": 0, "tokens": 0, "requests": 0}),
+                ),
+                (
+                    json!({"total_cost": 1.5, "total_tokens": 80, "requests": 2, "load_source": "traffic_auto_open"}),
+                    json!({"cost": 1.5, "tokens": 80, "requests": 2}),
+                ),
+            ] {
+                let facts = DetailFacts {
+                    lifecycle_detail: Some(json!({"credential_lifecycle": lifecycle})),
+                    ..Default::default()
+                };
+                let detail = build_vm_detail(
+                    "vm-01",
+                    Some(&raw),
+                    &[],
+                    &restarted,
+                    &facts,
+                    "user",
+                    Some("b"),
+                    true,
+                    0.0,
+                );
+                // `raw` has no owner, so a tenant sees no lifecycle; the operator sees `lifecycle`.
+                assert_eq!(
+                    detail.unwrap()["data"]["vm"]["lifetime_usage"],
+                    json!({"cost": 0, "tokens": 0, "requests": 0})
+                );
+                let detail = build_vm_detail(
+                    "vm-01",
+                    Some(&raw),
+                    &[],
+                    &restarted,
+                    &facts,
+                    "admin",
+                    None,
+                    true,
+                    0.0,
+                );
+                let vm = detail.unwrap()["data"]["vm"].clone();
+                assert_eq!(vm["lifetime_usage"], expected);
+                let (mut list, mut dashboard) = ([vm.clone()], [vm]);
                 stamp_vm_billing(&mut list, Some(&billing), 0.0);
                 stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
                 assert_eq!(list[0]["lifetime_usage"], expected);

@@ -16,7 +16,6 @@ pub mod license;
 pub mod package;
 pub mod release_kernel;
 pub mod shared_store;
-pub mod store_updater;
 pub mod subscription;
 
 pub use error::{CragError, CragResult};

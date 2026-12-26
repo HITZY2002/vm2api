@@ -70,6 +70,8 @@ pub struct SlotPlane {
     pub allow_tcg: bool,
     pub holds: Arc<Holds>,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    /// Restarts billing when a slot or Gemini environment goes to another tenant.
+    pub owner_changes: Arc<super::owner_change::OwnerChanges>,
     pub refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     /// S2b slot identity (traits reset, create body, package import, start-path preparation).
     pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
@@ -274,6 +276,55 @@ impl vm2_oauth::lifecycle::LifecycleStore for FlusherLifecycleStore {
     ) -> Result<Option<vm2_oauth::lifecycle::LifecycleRow>, String> {
         Ok(None)
     }
+}
+
+/// Hand the tracker's buffer to the flusher and write it to PG in one transaction, so a swapped
+/// row, its successor and their events land together.
+pub async fn flush_lifecycles(
+    tracker: &vm2_oauth::lifecycle::LifecycleTracker,
+    store: &FlusherLifecycleStore,
+) -> Result<(), String> {
+    tracker.flush(store).await?;
+    store.0.flush().await.map(drop).map_err(|e| e.to_string())
+}
+
+/// The tracker's [`vm2_oauth::lifecycle::ColdLookup`] over PG.
+pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
+    Arc::new(move |c| {
+        let (store, slot) = (store.clone(), c.slot_id.clone());
+        let found = crate::cp_wire::hot::block(async move {
+            store.credential_lifecycles().take_over_active(&slot).await
+        })?;
+        let row = found
+            .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
+            .ok()??;
+        Some(vm2_oauth::lifecycle::LifecycleRow {
+            lifecycle_id: row.lifecycle_id,
+            credential_key: row.credential_key,
+            provider: row.provider,
+            auth_method: row.auth_method,
+            slot_id: row.slot_id,
+            slot_code: row.slot_code,
+            external_account_id: row.external_account_id,
+            email: row.email,
+            owner_user_id: row.owner_user_id,
+            load_source: row.load_source,
+            end_detail: row.end_detail,
+            actor: row.actor,
+            status: row.status,
+            loaded_at: row.loaded_at,
+            ended_at: row.ended_at,
+            end_reason: row.end_reason,
+            active_since: row.active_since,
+            active_ms: row.active_ms,
+            last_state: row.last_state.unwrap_or_else(|| "ok".into()),
+            refresh_count: row.refresh_count,
+            refresh_fail_count: row.refresh_fail_count,
+            last_refreshed_at: row.last_refreshed_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    })
 }
 
 /// The lifecycle's scheduler side effects on the embedded [`SchedulerEngine`].
@@ -998,6 +1049,8 @@ pub struct SlotAssembleInputs<'a> {
     pub data_dir: PathBuf,
     pub store: &'a Store,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    /// The gateway's request costs on their way to the lifecycle rows.
+    pub costs: Arc<gateway_store::GatewayObservabilityStore>,
     pub sched: Arc<SchedulerEngine>,
     pub role: Arc<RoleCell>,
     pub on_resync: ResyncCallback,
@@ -1193,7 +1246,20 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         }),
         clock.clone(),
     ));
-    let tracker = Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new());
+    let tracker = Arc::new(
+        vm2_oauth::lifecycle::LifecycleTracker::new()
+            .with_cold_lookup(stored_lifecycle(store.clone())),
+    );
+    let owner_changes = Arc::new(super::owner_change::OwnerChanges {
+        store: store.clone(),
+        tracker: tracker.clone(),
+        flusher: FlusherLifecycleStore(i.lifecycle_flusher),
+        costs: i.costs,
+    });
+    let on_owner = owner_changes.clone();
+    vm_store.on_owner_change(Box::new(move |before, after| {
+        on_owner.vm_changed(before, after)
+    }));
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),
@@ -1263,7 +1329,6 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         Arc::new(executor),
     ));
     let _ = runtime.refresh.set(refresh.clone());
-    let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
     let node_egress = match super::refresh_record::NodeEgress::start(
         &cluster,
@@ -1292,6 +1357,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         allow_tcg,
         holds,
         tracker,
+        owner_changes,
         refresh,
         identity,
         reconcile,

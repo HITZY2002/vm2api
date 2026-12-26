@@ -433,7 +433,7 @@ export function SummaryTab({
     breakdown?.groupMultiplier ?? row.groupCostMultiplier
   )
   const cacheRate = actualCacheRate(row)
-  const totalCost = row.actualCostUsd ?? row.costUsd
+  const totalCost = row.actualCostUsd
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
@@ -612,7 +612,7 @@ export function SummaryTab({
         </div>
       </div>
 
-      {row.costUsd != null ||
+      {row.actualCostUsd != null ||
       totalTokens > 0 ||
       row.durationMs != null ||
       rate != null ? (
@@ -883,7 +883,7 @@ export function SummaryTab({
             </BillingRow>
           </div>
         </div>
-      ) : row.costUsd != null ? (
+      ) : row.actualCostUsd != null ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -980,7 +980,7 @@ export function SummaryTab({
             <div className='flex items-center justify-between border-t pt-3'>
               <span className='font-medium'>总费用</span>
               <span className='font-mono text-lg font-semibold text-emerald-600'>
-                {formatCurrency(totalCost, 6)}
+                {formatCurrency(totalCost, 8)}
               </span>
             </div>
           </div>

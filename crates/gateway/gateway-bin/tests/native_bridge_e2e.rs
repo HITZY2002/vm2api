@@ -16,7 +16,7 @@ use gateway_bin::{
     DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
     WiredGatewayRuntime, build_gateway_router,
 };
-use gateway_store::DbBackend;
+use gateway_store::{AuthStoreConfig, DbBackend, GatewayAuthStore};
 use http_body_util::BodyExt;
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use scheduler_proto::{
@@ -152,9 +152,19 @@ async fn native_bridge_roundtrip_websocket_responses_and_chat() {
     });
 
 
+    let master_key = "isolated-fixture-master";
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(master_key.to_owned()),
+            ..AuthStoreConfig::default()
+        },
+    );
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        Some(wired.dataplane.clone()),
+        Some(dp),
     );
     // Optional Windows CLI fixture. Built only into this ignored integration test.
     // Bind inside a network-none PostgreSQL namespace and stop on stdin EOF.
@@ -305,8 +315,9 @@ async fn native_bridge_roundtrip_websocket_responses_and_chat() {
     assert_eq!(done["choices"][0]["message"]["content"],"handled:1:True","{done}");
     println!("passed Chat Completions tool and result through gateway");
     let probe = Request::builder().method(Method::POST).uri("/v1/responses")
-        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::AUTHORIZATION, format!("Bearer {master_key}"))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("x-kin-vm", "cvm1")
         .header("x-session-id", "kin-test-sample-only")
         .header("x-vm2-native-probe", "0")
         .body(Body::from(json!({

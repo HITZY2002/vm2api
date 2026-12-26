@@ -62,7 +62,7 @@ export type OpenAiDegradationSignals = {
   html?: string | null
   has_svg?: boolean | null
   svg_truncated?: boolean | null
-  manual_verdict?: 'normal' | 'degraded' | null
+  manual_verdict?: 'normal' | 'degraded' | 'clear' | null
   manual_verdict_at?: string | null
   auto_verdict?: string | null
   synced_openai_degraded?: boolean | null
@@ -78,6 +78,9 @@ export type OpenAiDegradationSignals = {
   display_name?: string | null
   confidence?: number | null
   top_model?: string | null
+  top_model_name?: string | null
+  top_model_family?: string | null
+  valid_samples?: number | null
   top_display_name?: string | null
   top_family?: string | null
   top_probability?: number | null

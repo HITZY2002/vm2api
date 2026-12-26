@@ -40,6 +40,8 @@ export type SlotId =
   | 'redaction-rules'
   | 'brand-rules'
   | 'waf-rules'
+  | 'thinking-signatures'
+  | 'thinking-signature-accounts'
   | 'probe-models'
   | 'cache-models'
   | 'usage-accounts'
@@ -725,7 +727,7 @@ function session(v: VendorId): SettingPage {
               [false, '剥离'],
             ],
             {
-              read: (raw) => (raw == null ? true : raw),
+              read: (raw) => raw === true,
               say: {
                 true: '正常请求保留历史思考签名。',
                 false: '正常请求剥离历史思考签名。',
@@ -747,12 +749,38 @@ function session(v: VendorId): SettingPage {
               },
             }
           ),
+          S('随机替换思考签名', 'anthropic.thinking_signature_pool.enabled', {
+            read: (raw) => raw === true,
+            hint: '开启后，每次入站 Anthropic 请求携带的思考签名都会从下方思考指纹库随机替换；未携带思考签名的请求不会主动添加。',
+          }),
+          X(
+            '思考指纹库',
+            'anthropic.thinking_signature_pool.signatures',
+            'thinking-signatures',
+            {
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '还没有指纹',
+              hint: '支持导入 JSON 文件或粘贴文本识别单个指纹块添加；一条对话包含多个签名时会分别随机替换。',
+            }
+          ),
+          X(
+            '生效账号',
+            'anthropic.thinking_signature_pool.account_ids',
+            'thinking-signature-accounts',
+            {
+              needs: 'anthropic.thinking_signature_pool.enabled',
+              read: (raw) => (Array.isArray(raw) ? raw : []),
+              all: '全部账号',
+              hint: '不选时对全部 Anthropic 账号生效；勾选后仅对指定账号执行思考签名随机替换。',
+            }
+          ),
           S('签名报错时自动修复', s('signature_repair'), {
             needs: [
               'compatibility.preserve_thinking_signatures',
               'compatibility.preserve_thinking_signatures_on_switch',
+              'anthropic.thinking_signature_pool.enabled',
             ],
-            hint: '保留签名触发上游报错时，清理出错的历史后重试一次。',
+            hint: '保留或随机替换签名触发上游报错时，清理出错的历史后重试一次。',
           }),
         ]),
       g &&
@@ -822,6 +850,10 @@ function session(v: VendorId): SettingPage {
                 }
               : undefined
           ),
+          v === 'openai' &&
+            S('按 API Key 隔离会话标识', 'codex.session_isolation_by_key', {
+              hint: '不同 Key 传相同会话标识时互不共用；打开后已有会话的缓存会重建一次。',
+            }),
         ]),
       a &&
         G(
@@ -1078,6 +1110,18 @@ const ACCESS_ANTHROPIC: SettingPage = {
 
 const byCodex = { needs: 'codex.enabled' }
 const allow = { ...byCodex, onValue: 'allow', offValue: 'reject' }
+/** 每成功一次扣多少，对应开关关闭时不可改。 */
+const mediaPrice = (
+  label: string,
+  key: string,
+  media: string,
+  hint?: string
+): NumRow =>
+  N(label, `codex.media_prices.${key}`, '美元/次', 0, 1000, {
+    decimal: true,
+    needs: `codex.media.${media}`,
+    hint,
+  })
 const ACCESS_OPENAI: SettingPage = {
   id: 'access',
   label: '接入',
@@ -1088,6 +1132,39 @@ const ACCESS_OPENAI: SettingPage = {
       S('Codex 客户端', 'codex.clients.official_codex', allow),
       S('OpenAI 兼容客户端', 'codex.clients.openai_compatible', allow),
       S('Claude Code', 'codex.clients.claude_code', allow),
+    ]),
+    G('媒体', [
+      S('视频', 'codex.media.video', {
+        ...byCodex,
+        hint: '关闭后不能再上传和分析视频，正在上传的可以收尾。',
+      }),
+      S('语音通话', 'codex.media.live', {
+        ...byCodex,
+        hint: '关闭后不能再发起通话，进行中的可以继续和挂断。',
+      }),
+      S('Sound', 'codex.media.sound', {
+        ...byCodex,
+        hint: '生成和续写音频，只用付费账号，会消耗账号额度。关闭后不能再调用。',
+      }),
+      mediaPrice(
+        '看视频单价',
+        'video_view',
+        'video',
+        '模型每取一段画面或声音算一次。填 0 不扣钱，仍计入请求数。'
+      ),
+      mediaPrice(
+        '语音通话单价',
+        'live_call',
+        'live',
+        '每接通一次算一次，与通话时长无关。'
+      ),
+      mediaPrice(
+        'Sound 生成单价',
+        'sound_generate',
+        'sound',
+        '每成功一次算一次，与时长无关。查询结果不收费。'
+      ),
+      mediaPrice('Sound 续写单价', 'sound_extend', 'sound'),
     ]),
   ],
   more: [
@@ -1435,6 +1512,9 @@ const TELEMETRY: Record<VendorId, SettingPage> = {
       G('遥测', [
         S('上报运行环境', 'codex.analytics.enabled', {
           hint: '每个会话上报一次系统和版本。',
+        }),
+        S('清理工作区元数据', 'codex.workspace_privacy.enabled', {
+          hint: '不上报仓库路径、Git 远端和提交号。仅清理工作区元数据，不隐藏对话正文与工具参数中的路径。',
         }),
         S('请求带安装标识', 'codex.client_features.enabled'),
       ]),

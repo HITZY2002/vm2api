@@ -1387,6 +1387,16 @@ impl LocalSlots {
         if let (Some(u), Some(g)) = (uid, gid) {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
+        // Scrub retired 3-OS macOS persona leftovers from Claude/Codex slot fingerprint dir
+        // without touching identity.json, hardware.json, qemu-smbios.args, seeds, or OAuth.
+        vm2_slot::identity::computer::scrub_retired_persona_files(
+            &self
+                .project_root
+                .join("vms")
+                .join(&id)
+                .join("kvm")
+                .join("fingerprint"),
+        );
         // :2145 start the stopped container.
         if let Some(ex) = existing.as_ref().filter(|_| !replace) {
             if let Err(e) = ensure_restart_policy(ex).await {
@@ -1636,19 +1646,6 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
-            // Local Docker slots only: a cluster node does not receive the persona, `System`
-            // or `Library` trees (`node_files` syncs the Linux computer files), so a node slot
-            // keeps the plain Linux projection instead of mounting paths its host lacks.
-            macos: (!kvm && !node && computer.target_guest_os == "macos").then(|| {
-                let dir = Path::new(&computer.dir);
-                vm2_slot::spec::MacosFacts {
-                    system_rel: ["system/System", "persona/System"]
-                        .into_iter()
-                        .find(|rel| dir.join(rel).is_dir())
-                        .map(str::to_owned),
-                    library: dir.join("system").join("Library").is_dir(),
-                }
-            }),
             physical_persona: if !kvm && !node && host.linux {
                 let fp_dir = Path::new(&computer.dir);
                 let (proc_cpuinfo, proc_meminfo) =
@@ -1659,7 +1656,6 @@ impl LocalSlots {
                 vm2_slot::spec::PhysicalPersonaFacts {
                     sys_dmi_id: fp_dir.join("system").join("dmi").join("id").is_dir(),
                     usr_lib_os_release: is_reg(&etc_dir.join("os-release")),
-                    utc_localtime: is_reg(&etc_dir.join("localtime")),
                     etc_timezone: is_reg(&etc_dir.join("timezone")),
                     proc_cpuinfo,
                     proc_meminfo,
@@ -3665,7 +3661,7 @@ mod tests {
             vhost_vsock_usable: true,
             vsock_device: true,
             lxcfs_files: false,
-            worker_bin: false,
+            sys_dmi_id: true,
             kernel_bin: false,
             oauth_helper: false,
         };

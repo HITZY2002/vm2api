@@ -1,7 +1,7 @@
 //! Built-in `dubias-fingerprint` plugin monitor based on the offline Dubias 89-model bank.
 //!
 //! Runs 3 independent number-sequence samples per slot through the pinned official Codex
-//! App Server transport, scores them offline via `/opt/vm2api/quality/worker.py`, and always
+//! Responses transport, scores them offline via `tools/dubias/worker.py`, and always
 //! persists and exposes the highest-probability candidate model and calibrated probability
 //! (even when below the high-confidence threshold or belonging to another model family).
 //!
@@ -22,7 +22,9 @@ use vm2_slot::util::iso_from_ms;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
 
-use crate::openai_degraded::{MANUAL_RESTRICTION, OpenAiSlotInfo, PluginRunError, quality};
+use crate::dubias_scorer as dubias;
+pub use crate::dubias_scorer::sample_reply;
+use crate::openai_degraded::{MANUAL_RESTRICTION, OpenAiSlotInfo, PluginRunError};
 
 pub const PLUGIN_ID: &str = "dubias-fingerprint";
 pub const PLUGIN_NAME: &str = "Dubias 模型指纹";
@@ -179,8 +181,7 @@ pub fn interpret_score(
     min_confidence: f64,
     reported_model: Option<&str>,
 ) -> ScoredFingerprint {
-    let bank_ok = score["bank"] == quality::dubias::BANK
-        && score["candidates"] == quality::dubias::BANK_SIZE;
+    let bank_ok = score["bank"] == dubias::BANK && score["candidates"] == dubias::BANK_SIZE;
     let valid = score["valid"].as_u64().filter(|v| *v <= 3).unwrap_or(0);
     let raw_code = score["code"].as_str().unwrap_or("scorer_unavailable");
 
@@ -208,9 +209,9 @@ pub fn interpret_score(
             _ => "离线评分器暂不可用".to_owned(),
         };
         let evidence = json!({
-            "method": quality::dubias::METHOD,
-            "bank": quality::dubias::BANK,
-            "candidates": quality::dubias::BANK_SIZE,
+            "method": dubias::METHOD,
+            "bank": dubias::BANK,
+            "candidates": dubias::BANK_SIZE,
             "valid": valid,
             "code": code,
             "target_model": target_model,
@@ -247,7 +248,7 @@ pub fn interpret_score(
         );
     };
 
-    if !quality::dubias::known_model(top)
+    if !dubias::known_model(top)
         || !(0.0..=1.0).contains(&p)
         || !(0.0..=1.0).contains(&target_p)
         || p + 1e-6 < target_p
@@ -260,8 +261,8 @@ pub fn interpret_score(
         );
     }
 
-    let (display_name, family_name) = quality::dubias::model_meta(top)
-        .unwrap_or_else(|| (top.to_owned(), String::new()));
+    let (display_name, family_name) =
+        dubias::model_meta(top).unwrap_or_else(|| (top.to_owned(), String::new()));
 
     let (code, status, probe_result) = if p < min_confidence {
         ("low_confidence", "unknown", "inconclusive")
@@ -276,13 +277,13 @@ pub fn interpret_score(
     let detail = format!(
         "最高概率 {display_name} ({}) · 请求 {target_model} 第 {rank}/{} ({})",
         format_pct(p),
-        quality::dubias::BANK_SIZE,
+        dubias::BANK_SIZE,
         format_pct(target_p),
     );
     let evidence = json!({
-        "method": quality::dubias::METHOD,
-        "bank": quality::dubias::BANK,
-        "candidates": quality::dubias::BANK_SIZE,
+        "method": dubias::METHOD,
+        "bank": dubias::BANK,
+        "candidates": dubias::BANK_SIZE,
         "valid": 3,
         "code": code,
         "prediction": top,
@@ -315,7 +316,7 @@ pub fn interpret_score(
     }
 }
 
-fn is_manual_suspected(deg: Option<&PluginSlotStateRecord>) -> (bool, Option<String>) {
+pub(crate) fn is_manual_suspected(deg: Option<&PluginSlotStateRecord>) -> (bool, Option<String>) {
     let Some(d) = deg else {
         return (false, None);
     };
@@ -337,16 +338,23 @@ fn is_manual_suspected(deg: Option<&PluginSlotStateRecord>) -> (bool, Option<Str
     (true, at)
 }
 
+/// Status, probe time, probe result, detail and signals of an inherited round.
+type InheritedDubias = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Value,
+);
+
 /// Fallback view: when a slot hasn't been probed directly inside `dubias-fingerprint` yet,
 /// project any scored Dubias round already saved on `openai-degraded`.
-fn inherited_dubias_from_degraded(
-    deg: &PluginSlotStateRecord,
-) -> Option<(String, Option<String>, Option<String>, Option<String>, Value)> {
+fn inherited_dubias_from_degraded(deg: &PluginSlotStateRecord) -> Option<InheritedDubias> {
     let q = deg.last_signals.as_ref()?.get("quality")?;
     let last = q.get("last")?;
     if !matches!(
         last.get("method").and_then(Value::as_str),
-        Some(quality::dubias::METHOD) | Some(quality::COMBINED_METHOD)
+        Some(dubias::METHOD) | Some("audio-and-dubias-v1")
     ) {
         return None;
     }
@@ -356,17 +364,20 @@ fn inherited_dubias_from_degraded(
     let rank = fp.get("target_rank").and_then(Value::as_u64)?;
     let target_p = fp.get("target_probability").and_then(Value::as_f64)?;
     let valid = fp.get("valid").and_then(Value::as_u64).unwrap_or(0);
-    let code = fp.get("code").and_then(Value::as_str).unwrap_or("low_confidence");
+    let code = fp
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("low_confidence");
     let model = q
         .get("model")
         .and_then(Value::as_str)
-        .or_else(|| deg.last_model.as_deref())
+        .or(deg.last_model.as_deref())
         .unwrap_or(DEFAULT_MODEL);
     let (display_name, family_name) = fp
         .get("display_name")
         .and_then(Value::as_str)
         .map(|d| (d.to_owned(), String::new()))
-        .or_else(|| quality::dubias::model_meta(top))
+        .or_else(|| dubias::model_meta(top))
         .unwrap_or_else(|| (top.to_owned(), String::new()));
     let status = match code {
         "match" => "normal",
@@ -387,13 +398,13 @@ fn inherited_dubias_from_degraded(
     let detail = format!(
         "最高概率 {display_name} ({}) · 请求 {model} 第 {rank}/{} ({})",
         format_pct(p),
-        quality::dubias::BANK_SIZE,
+        dubias::BANK_SIZE,
         format_pct(target_p),
     );
     let signals = json!({
-        "method": quality::dubias::METHOD,
-        "bank": fp.get("bank").cloned().unwrap_or_else(|| json!(quality::dubias::BANK)),
-        "candidates": fp.get("candidates").cloned().unwrap_or_else(|| json!(quality::dubias::BANK_SIZE)),
+        "method": dubias::METHOD,
+        "bank": fp.get("bank").cloned().unwrap_or_else(|| json!(dubias::BANK)),
+        "candidates": fp.get("candidates").cloned().unwrap_or_else(|| json!(dubias::BANK_SIZE)),
         "valid": valid,
         "code": code,
         "prediction": top,
@@ -467,7 +478,7 @@ async fn probe_one_slot_with_world(
     vm_id: &str,
     cfg: &DubiasFingerprintConfig,
 ) -> Result<ScoredFingerprint, String> {
-    let mut round = quality::dubias::Round::prepare(&cfg.model).await?;
+    let mut round = dubias::Round::prepare(&cfg.model).await?;
     let mut retries_left = 2usize;
     while !round.complete() {
         let args = round.request(&cfg.model);
@@ -479,7 +490,9 @@ async fn probe_one_slot_with_world(
         {
             Err(_) => Err("timeout"),
             Ok(out) if out["ok"] != true => Err(match out["error"]["code"].as_str() {
-                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => "timeout",
+                Some("aborted" | "fingerprint_timeout" | "fingerprint_stream_idle_timeout") => {
+                    "timeout"
+                }
                 Some("fingerprint_output_overflow") => "output_overflow",
                 Some("fingerprint_quota_exhausted") => "quota_exhausted",
                 Some("fingerprint_cooldown") => "cooldown",
@@ -491,15 +504,15 @@ async fn probe_one_slot_with_world(
             Ok(out) => round.accept_checked(vm_id, &cfg.model, out),
         };
         if let Err(code) = outcome {
-            if quality::dubias::is_retryable_sample_error(code) && retries_left > 0 {
+            if dubias::is_retryable_sample_error(code) && retries_left > 0 {
                 retries_left -= 1;
                 continue;
             }
             return Ok(interpret_score(
                 &cfg.model,
                 &json!({
-                    "bank": quality::dubias::BANK,
-                    "candidates": quality::dubias::BANK_SIZE,
+                    "bank": dubias::BANK,
+                    "candidates": dubias::BANK_SIZE,
                     "valid": round.accepted_count(),
                     "code": code,
                 }),
@@ -518,16 +531,27 @@ async fn probe_one_slot_with_world(
     ))
 }
 
+/// What one round probes, resolved before it starts.
+struct PreparedRun {
+    enabled: bool,
+    cfg: DubiasFingerprintConfig,
+    targets: Vec<OpenAiSlotInfo>,
+    existing_states: HashMap<String, PluginSlotStateRecord>,
+}
+
 async fn execute_targets(
     world: Arc<dyn DubiasFingerprintWorld>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     trigger_kind: String,
     target_vm_id: Option<String>,
-    enabled: bool,
-    cfg: DubiasFingerprintConfig,
-    targets: Vec<OpenAiSlotInfo>,
-    existing_states: HashMap<String, PluginSlotStateRecord>,
+    prepared: PreparedRun,
 ) -> Result<DubiasRunResult, PluginRunError> {
+    let PreparedRun {
+        enabled,
+        cfg,
+        targets,
+        existing_states,
+    } = prepared;
     let started_at = iso_from_ms(now());
     let concurrency = cfg.concurrency.clamp(1, 4);
     let total = targets.len();
@@ -731,7 +755,7 @@ async fn execute_targets(
 
     let finished_at = iso_from_ms(now());
     let summary = json!({
-        "method": quality::dubias::METHOD,
+        "method": dubias::METHOD,
         "model": cfg.model,
         "concurrency": concurrency,
         "total": total,
@@ -906,26 +930,32 @@ impl DubiasFingerprintMonitor {
                     .then(|| deg.and_then(inherited_dubias_from_degraded))
                     .flatten();
 
-                let (status, last_probe_at, last_probe_result, last_probe_detail, last_signals, source) =
-                    if let Some((ist, iat, ires, idet, isig)) = inherited {
-                        (
-                            ist,
-                            iat,
-                            ires,
-                            idet,
-                            Some(isig),
-                            Some("openai_degraded_inherited".to_owned()),
-                        )
-                    } else {
-                        (
-                            st.map_or("unknown", |r| r.status.as_str()).to_owned(),
-                            st.and_then(|r| r.last_probe_at.clone()),
-                            st.and_then(|r| r.last_probe_result.clone()),
-                            st.and_then(|r| r.last_probe_detail.clone()),
-                            st.and_then(|r| r.last_signals.clone()),
-                            st.and_then(|r| r.detection_source.clone()),
-                        )
-                    };
+                let (
+                    status,
+                    last_probe_at,
+                    last_probe_result,
+                    last_probe_detail,
+                    last_signals,
+                    source,
+                ) = if let Some((ist, iat, ires, idet, isig)) = inherited {
+                    (
+                        ist,
+                        iat,
+                        ires,
+                        idet,
+                        Some(isig),
+                        Some("openai_degraded_inherited".to_owned()),
+                    )
+                } else {
+                    (
+                        st.map_or("unknown", |r| r.status.as_str()).to_owned(),
+                        st.and_then(|r| r.last_probe_at.clone()),
+                        st.and_then(|r| r.last_probe_result.clone()),
+                        st.and_then(|r| r.last_probe_detail.clone()),
+                        st.and_then(|r| r.last_signals.clone()),
+                        st.and_then(|r| r.detection_source.clone()),
+                    )
+                };
 
                 json!({
                     "vm_id": slot.id,
@@ -1098,8 +1128,7 @@ impl DubiasFingerprintMonitor {
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| existing.as_ref().map_or(DEFAULT_ENABLED, |r| r.enabled));
-        let mut cfg =
-            DubiasFingerprintConfig::from_stored(existing.as_ref().map(|r| &r.config));
+        let mut cfg = DubiasFingerprintConfig::from_stored(existing.as_ref().map(|r| &r.config));
         if let Some(patch) = obj.get("config").and_then(Value::as_object) {
             let mut merged = cfg.to_json();
             if let Some(m) = merged.as_object_mut() {
@@ -1178,9 +1207,8 @@ impl DubiasFingerprintMonitor {
                 "dubias-fingerprint 正在执行检测，请稍后重试",
             ));
         };
-        let (enabled, cfg, targets, existing_states) =
-            self.prepare_run(None, only_untested).await?;
-        let total = targets.len();
+        let prepared = self.prepare_run(None, only_untested).await?;
+        let total = prepared.targets.len();
         if total == 0 {
             drop(guard);
             let out = execute_targets(
@@ -1188,10 +1216,7 @@ impl DubiasFingerprintMonitor {
                 Arc::clone(&self.now),
                 "manual".to_owned(),
                 None,
-                enabled,
-                cfg,
-                targets,
-                existing_states,
+                prepared,
             )
             .await?;
             return Ok(json!({
@@ -1202,7 +1227,7 @@ impl DubiasFingerprintMonitor {
                 "results": out.results,
             }));
         }
-        let concurrency = cfg.concurrency.clamp(1, 4);
+        let concurrency = prepared.cfg.concurrency.clamp(1, 4);
         self.running.store(true, Ordering::SeqCst);
         let running = Arc::clone(&self.running);
         let world = Arc::clone(&self.world);
@@ -1210,17 +1235,7 @@ impl DubiasFingerprintMonitor {
         tokio::spawn(async move {
             let _guard = guard;
             let _flag = RunningGuard(running);
-            let _ = execute_targets(
-                world,
-                now,
-                "manual".to_owned(),
-                None,
-                enabled,
-                cfg,
-                targets,
-                existing_states,
-            )
-            .await;
+            let _ = execute_targets(world, now, "manual".to_owned(), None, prepared).await;
         });
         Ok(json!({
             "plugin_id": PLUGIN_ID,
@@ -1236,15 +1251,13 @@ impl DubiasFingerprintMonitor {
         &self,
         target_vm_id: Option<&str>,
         only_untested: bool,
-    ) -> Result<
-        (
-            bool,
-            DubiasFingerprintConfig,
-            Vec<OpenAiSlotInfo>,
-            HashMap<String, PluginSlotStateRecord>,
-        ),
-        PluginRunError,
-    > {
+    ) -> Result<PreparedRun, PluginRunError> {
+        if !dubias::installed() {
+            return Err(PluginRunError::conflict(
+                "scorer_not_installed",
+                "当前服务端未安装指纹评分器，未发送模型请求；请在槽位测试页使用浏览器本地评分",
+            ));
+        }
         let rec = self
             .world
             .load_plugin()
@@ -1267,9 +1280,6 @@ impl DubiasFingerprintMonitor {
         let targets: Vec<OpenAiSlotInfo> = all_slots
             .into_iter()
             .filter(|s| {
-                if s.id == "gpt-slot-01" {
-                    return false;
-                }
                 if let Some(id) = target_vm_id {
                     return s.id == id;
                 }
@@ -1277,9 +1287,9 @@ impl DubiasFingerprintMonitor {
                     return false;
                 }
                 if only_untested {
-                    let has_own = existing_states
-                        .get(&s.id)
-                        .is_some_and(|r| r.last_probe_at.is_some() && has_valid_ranking(r.last_signals.as_ref()));
+                    let has_own = existing_states.get(&s.id).is_some_and(|r| {
+                        r.last_probe_at.is_some() && has_valid_ranking(r.last_signals.as_ref())
+                    });
                     let has_inherited = deg_states
                         .get(&s.id)
                         .and_then(inherited_dubias_from_degraded)
@@ -1303,7 +1313,12 @@ impl DubiasFingerprintMonitor {
                 ));
             }
         }
-        Ok((enabled, cfg, targets, existing_states))
+        Ok(PreparedRun {
+            enabled,
+            cfg,
+            targets,
+            existing_states,
+        })
     }
 
     async fn run_internal(
@@ -1320,17 +1335,25 @@ impl DubiasFingerprintMonitor {
         };
         self.running.store(true, Ordering::SeqCst);
         let _flag = RunningGuard(Arc::clone(&self.running));
-        let (enabled, cfg, targets, existing_states) =
-            self.prepare_run(target_vm_id, only_untested).await?;
+        let prepared = self.prepare_run(target_vm_id, only_untested).await?;
+        if trigger_kind == "scheduled" {
+            // Claim the interval first: an interrupted round must not restart every tick.
+            self.world
+                .update_last_run(
+                    prepared.enabled,
+                    &prepared.cfg.to_json(),
+                    &self.now_iso(),
+                    &Value::Null,
+                )
+                .await
+                .map_err(PluginRunError::internal)?;
+        }
         execute_targets(
             Arc::clone(&self.world),
             Arc::clone(&self.now),
             trigger_kind.to_owned(),
             target_vm_id.map(str::to_owned),
-            enabled,
-            cfg,
-            targets,
-            existing_states,
+            prepared,
         )
         .await
     }
@@ -1344,8 +1367,8 @@ mod tests {
     #[test]
     fn interpret_score_keeps_top_model_and_probability_for_match_mismatch_and_low_confidence() {
         let high_match = json!({
-            "bank": quality::dubias::BANK,
-            "candidates": quality::dubias::BANK_SIZE,
+            "bank": dubias::BANK,
+            "candidates": dubias::BANK_SIZE,
             "valid": 3,
             "code": "ranked",
             "prediction": "gpt-6.3-astra",
@@ -1361,8 +1384,8 @@ mod tests {
         assert!(m.detail.contains("98.6%"));
 
         let mismatch = json!({
-            "bank": quality::dubias::BANK,
-            "candidates": quality::dubias::BANK_SIZE,
+            "bank": dubias::BANK,
+            "candidates": dubias::BANK_SIZE,
             "valid": 3,
             "code": "ranked",
             "prediction": "gpt-6.2-sol",
@@ -1378,8 +1401,8 @@ mod tests {
         assert!(bad.detail.contains("gpt-6.2-sol"));
 
         let low = json!({
-            "bank": quality::dubias::BANK,
-            "candidates": quality::dubias::BANK_SIZE,
+            "bank": dubias::BANK,
+            "candidates": dubias::BANK_SIZE,
             "valid": 3,
             "code": "ranked",
             "prediction": "gpt-6.2-sol",
@@ -1437,22 +1460,39 @@ mod tests {
             self.0.lock().plugin = Some(rec.clone());
             Box::pin(async { Ok(()) })
         }
-        fn update_last_run<'a>(&'a self, _: bool, _: &'a Value, _: &'a str, _: &'a Value) -> BoxFut<'a, Result<(), String>> {
+        fn update_last_run<'a>(
+            &'a self,
+            _: bool,
+            _: &'a Value,
+            _: &'a str,
+            _: &'a Value,
+        ) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn load_slot_states(&self) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        fn load_slot_states(
+            &self,
+        ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
             let s = self.0.lock().states.clone();
             Box::pin(async move { Ok(s) })
         }
-        fn get_slot_state<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
+        fn get_slot_state<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> BoxFut<'a, Result<Option<PluginSlotStateRecord>, String>> {
             let s = self.0.lock().states.get(id).cloned();
             Box::pin(async move { Ok(s) })
         }
-        fn save_slot_state<'a>(&'a self, rec: &'a PluginSlotStateRecord) -> BoxFut<'a, Result<(), String>> {
+        fn save_slot_state<'a>(
+            &'a self,
+            rec: &'a PluginSlotStateRecord,
+        ) -> BoxFut<'a, Result<(), String>> {
             self.0.lock().states.insert(rec.vm_id.clone(), rec.clone());
             Box::pin(async { Ok(()) })
         }
-        fn insert_run<'a>(&'a self, rec: &'a PluginRunRecord) -> BoxFut<'a, Result<PluginRunRecord, String>> {
+        fn insert_run<'a>(
+            &'a self,
+            rec: &'a PluginRunRecord,
+        ) -> BoxFut<'a, Result<PluginRunRecord, String>> {
             let r = rec.clone();
             self.0.lock().runs.push(r.clone());
             Box::pin(async move { Ok(r) })
@@ -1461,15 +1501,28 @@ mod tests {
             let r = self.0.lock().runs.clone();
             Box::pin(async move { Ok(r) })
         }
-        fn load_openai_degraded_states(&self) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+        fn load_openai_degraded_states(
+            &self,
+        ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
             let s = self.0.lock().deg_states.clone();
             Box::pin(async move { Ok(s) })
         }
-        fn apply_manual_degraded_sync<'a>(&'a self, id: &'a str, deg: bool) -> BoxFut<'a, Result<(), String>> {
+        fn apply_manual_degraded_sync<'a>(
+            &'a self,
+            id: &'a str,
+            deg: bool,
+        ) -> BoxFut<'a, Result<(), String>> {
             self.0.lock().syncs.push((id.to_owned(), deg));
             Box::pin(async { Ok(()) })
         }
-        fn note_manual_suspected_recovery<'a>(&'a self, id: &'a str, _: &'a str, _: &'a str, _: &'a Value, _: &'a str) -> BoxFut<'a, Result<bool, String>> {
+        fn note_manual_suspected_recovery<'a>(
+            &'a self,
+            id: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a Value,
+            _: &'a str,
+        ) -> BoxFut<'a, Result<bool, String>> {
             self.0.lock().suspects.push(id.to_owned());
             Box::pin(async { Ok(true) })
         }
@@ -1496,8 +1549,8 @@ mod tests {
                             "at": "2026-12-23T16:00:00.000Z",
                             "method": "dubias-v1",
                             "fingerprint": {
-                                "bank": quality::dubias::BANK,
-                                "candidates": quality::dubias::BANK_SIZE,
+                                "bank": dubias::BANK,
+                                "candidates": dubias::BANK_SIZE,
                                 "valid": 3,
                                 "code": "match",
                                 "prediction": "gpt-6.3-astra",
@@ -1519,15 +1572,20 @@ mod tests {
         assert_eq!(row["last_signals"]["top_model"], "gpt-6.3-astra");
         assert_eq!(row["last_signals"]["top_probability"], 0.991);
         assert_eq!(row["last_signals"]["inherited_from"], "openai-degraded");
-        mon.set_manual_verdict("gpt-slot-02", "normal", true).await.unwrap();
-        assert_eq!(world.0.lock().syncs, vec![("gpt-slot-02".to_owned(), false)]);
+        mon.set_manual_verdict("gpt-slot-02", "normal", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.0.lock().syncs,
+            vec![("gpt-slot-02".to_owned(), false)]
+        );
     }
 
     #[test]
     fn interpret_score_distinguishes_quota_exhausted_cooldown_and_timeout() {
         let q = interpret_score(
             "gpt-6.3-astra",
-            &json!({"bank": quality::dubias::BANK, "candidates": quality::dubias::BANK_SIZE, "valid": 0, "code": "quota_exhausted"}),
+            &json!({"bank": dubias::BANK, "candidates": dubias::BANK_SIZE, "valid": 0, "code": "quota_exhausted"}),
             0.95,
             None,
         );
@@ -1536,7 +1594,7 @@ mod tests {
 
         let c = interpret_score(
             "gpt-6.3-astra",
-            &json!({"bank": quality::dubias::BANK, "candidates": quality::dubias::BANK_SIZE, "valid": 0, "code": "cooldown"}),
+            &json!({"bank": dubias::BANK, "candidates": dubias::BANK_SIZE, "valid": 0, "code": "cooldown"}),
             0.95,
             None,
         );
@@ -1545,7 +1603,7 @@ mod tests {
 
         let t = interpret_score(
             "gpt-6.3-astra",
-            &json!({"bank": quality::dubias::BANK, "candidates": quality::dubias::BANK_SIZE, "valid": 0, "code": "timeout"}),
+            &json!({"bank": dubias::BANK, "candidates": dubias::BANK_SIZE, "valid": 0, "code": "timeout"}),
             0.95,
             None,
         );
@@ -1555,7 +1613,7 @@ mod tests {
 
         let ov = interpret_score(
             "gpt-6.3-astra",
-            &json!({"bank": quality::dubias::BANK, "candidates": quality::dubias::BANK_SIZE, "valid": 1, "code": "output_overflow"}),
+            &json!({"bank": dubias::BANK, "candidates": dubias::BANK_SIZE, "valid": 1, "code": "output_overflow"}),
             0.95,
             None,
         );
@@ -1574,12 +1632,12 @@ mod tests {
                     "model": "gpt-6.3-astra",
                     "last": {
                         "at": "2026-12-23T18:00:00.000Z",
-                        "method": quality::COMBINED_METHOD,
+                        "method": "audio-and-dubias-v1",
                         "audio": "pass",
                         "behavior": "pass",
                         "fingerprint": {
-                            "bank": quality::dubias::BANK,
-                            "candidates": quality::dubias::BANK_SIZE,
+                            "bank": dubias::BANK,
+                            "candidates": dubias::BANK_SIZE,
                             "valid": 3,
                             "code": "match",
                             "prediction": "gpt-6.3-astra",
@@ -1612,7 +1670,7 @@ mod tests {
                 last_probe_detail: Some("最高概率 GPT-6.3 Astra (99.1%)".into()),
                 last_model: Some("gpt-6.3-astra".into()),
                 last_signals: Some(json!({
-                    "method": quality::dubias::METHOD,
+                    "method": dubias::METHOD,
                     "top_model": "gpt-6.3-astra",
                     "top_display_name": "GPT-6.3 Astra",
                     "top_probability": 0.991,
@@ -1632,30 +1690,35 @@ mod tests {
             Arc::new(|| 1_800_000_000_000),
             "manual".into(),
             Some("gpt-slot-02".into()),
-            false,
-            DubiasFingerprintConfig::default(),
-            vec![OpenAiSlotInfo {
-                id: "gpt-slot-02".into(),
-                name: "02".into(),
-                email: None,
-                status: "running".into(),
-                schedulable: true,
-                proxy_id: None,
-                proxy_host: None,
-                proxy_port: None,
-                proxy_label: None,
-                schedule_level: None,
-                plan_type: None,
-                binding: None,
-            }],
-            existing,
+            PreparedRun {
+                enabled: false,
+                cfg: DubiasFingerprintConfig::default(),
+                targets: vec![OpenAiSlotInfo {
+                    id: "gpt-slot-02".into(),
+                    name: "02".into(),
+                    email: None,
+                    status: "running".into(),
+                    schedulable: true,
+                    proxy_id: None,
+                    proxy_host: None,
+                    proxy_port: None,
+                    proxy_label: None,
+                    schedule_level: None,
+                    plan_type: None,
+                    binding: None,
+                }],
+                existing_states: existing,
+            },
         )
         .await
         .unwrap();
         assert_eq!(out.results[0]["preserved_previous"], true);
         let saved = world.0.lock().states["gpt-slot-02"].clone();
         assert_eq!(saved.status, "normal");
-        assert_eq!(saved.last_signals.as_ref().unwrap()["top_model"], "gpt-6.3-astra");
+        assert_eq!(
+            saved.last_signals.as_ref().unwrap()["top_model"],
+            "gpt-6.3-astra"
+        );
         assert!(saved.last_error.is_some());
     }
 }

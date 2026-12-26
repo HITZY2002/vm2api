@@ -751,7 +751,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
             .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, key_suffix, status, category, group_type, allowed_models, quota, quota_used, quota_requests, quota_requests_used, expires_at, created_at)
                  VALUES
-                 ('ak_ro_oai', 'oai', 'k_o', $1, 'sk-vm-oai', '1111', 'active', 'oauth', 'openai', '[\"gpt-5.4*\"]', 10.0, 2.5, 5, 1, NULL, '2026-01-01T00:00:00Z'),
+                 ('ak_ro_oai', 'oai', 'k_o', $1, 'sk-vm-oai', '1111', 'active', 'oauth', 'openai', '[\"gpt-5.4*\"]', 10.0, 2.50000007, 5, 1, NULL, '2026-01-01T00:00:00Z'),
                  ('ak_ro_exp', 'exp', 'k_e', $2, 'sk-vm-exp', '2222', 'active', 'oauth', 'all', '[]', 10.0, 0.0, 0, 0, '2020-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
                  ('ak_ro_dis', 'dis', 'k_d', $3, 'sk-vm-dis', '3333', 'disabled', 'oauth', 'all', '[]', 10.0, 0.0, 0, 0, NULL, '2026-01-01T00:00:00Z')",
                 &[&h_oai, &h_exp, &h_dis],
@@ -1049,6 +1049,7 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     .await;
     assert_eq!(st_meq_oai, StatusCode::OK);
     assert_eq!(v_meq_oai["requests"]["remaining"], 4);
+    assert_eq!(v_meq_oai["usd"]["used"], 2.50000007);
 
     // Cursor pagination & `invalid_cursor` 400 + timezone `America/New_York`
     let (st_mu1, _, v_mu1) = resp_json_and_status(
@@ -1109,7 +1110,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"redaction":{"enabled":true,"custom_rules":[{"label":"SECRET","mode":"literal","pattern":"SECRET_P2_999"}]}}"#,
+        r#"{"claude_code_only":false,"codex":{"workspace_privacy":{"enabled":true}},"redaction":{"enabled":true,"custom_rules":[{"label":"SECRET","mode":"literal","pattern":"SECRET_P2_999"}]}}"#,
     )
     .unwrap();
 
@@ -1240,11 +1241,15 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let raw_ant = "sk-p2-act-ant";
     let raw_free_only = "sk-p2-act-free";
     let raw_rpm1 = "sk-p2-act-rpm1";
+    let raw_other = "sk-p2-act-other";
+    let raw_gem = "sk-p2-act-gem";
     seed_e2e_pg(&pg.pool, raw_all, "http://127.0.0.1:1").await;
     let secret = resolve_api_key_hash_secret(None);
     let h_ant = hmac_sha256_hex(secret.as_bytes(), raw_ant.as_bytes());
     let h_free = hmac_sha256_hex(secret.as_bytes(), raw_free_only.as_bytes());
     let h_rpm1 = hmac_sha256_hex(secret.as_bytes(), raw_rpm1.as_bytes());
+    let h_other = hmac_sha256_hex(secret.as_bytes(), raw_other.as_bytes());
+    let h_gem = hmac_sha256_hex(secret.as_bytes(), raw_gem.as_bytes());
     {
         let client = pg.pool.get().await.unwrap();
         client
@@ -1257,8 +1262,10 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                  VALUES
                  ('ak_ant', 'ant', 'k_ant', $1, 'active', 'oauth', 'anthropic', '[]', 0),
                  ('ak_free', 'free', 'k_free', $2, 'active', 'oauth', 'openai', '[\"cvm_free\"]', 0),
-                 ('ak_rpm1', 'rpm1', 'k_rpm1', $3, 'active', 'oauth', 'all', '[]', 1)",
-                &[&h_ant, &h_free, &h_rpm1],
+                 ('ak_rpm1', 'rpm1', 'k_rpm1', $3, 'active', 'oauth', 'all', '[]', 1),
+                 ('ak_other', 'other', 'k_other', $4, 'active', 'oauth', 'all', '[]', 0),
+                 ('ak_gem', 'gem', 'k_gem', $5, 'active', 'oauth', 'gemini', '[]', 0)",
+                &[&h_ant, &h_free, &h_rpm1, &h_other, &h_gem],
             )
             .await
             .unwrap();
@@ -1519,7 +1526,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 Request::post("/v1/alpha/search")
                     .header("x-request-id", "search-retry")
                     .header("x-codex-installation-id", "11111111-2222-4333-8444-555555555555")
-                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn"}"#)
+                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn","workspaces":{"/srv/secret-repo":{"has_changes":true}}}"#)
                     .header("x-api-key", raw_all)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1557,6 +1564,7 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 "22222222-2222-4333-8444-555555555555"
             );
             assert!(turn.get("log_id").is_none());
+            assert!(turn.get("workspaces").is_none());
             assert!(envelope["body"].get("log_id").is_none());
             assert!(envelope["body"].get("machine_id").is_none());
             assert!(
@@ -1641,6 +1649,10 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             .oneshot(
                 Request::post("/v1/images/edits")
                     .header("x-api-key", raw_all)
+                    .header(
+                        "x-codex-turn-metadata",
+                        r#"{"sandbox":"none","workspaces":{"/srv/secret-repo":{"has_changes":true}}}"#,
+                    )
                     .header(header::CONTENT_TYPE, "multipart/form-data; boundary=bndry1")
                     .body(Body::from(build_multipart(png_magic, "gpt-image-2")))
                     .unwrap(),
@@ -1650,10 +1662,15 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     )
     .await;
     assert_eq!(st_codex_png, StatusCode::OK);
-    assert_eq!(
-        codex_captured.lock().unwrap().last().unwrap().0,
-        "cvm_ok:images_edit"
-    );
+    {
+        let cap = codex_captured.lock().unwrap();
+        let (op, envelope) = cap.last().unwrap();
+        assert_eq!(op, "cvm_ok:images_edit");
+        assert_eq!(
+            envelope["headers"]["x-codex-turn-metadata"],
+            r#"{"sandbox":"none"}"#
+        );
+    }
 
     // D) Gemini Images: `generations` + multipart GIF `edits` routed to `craggemini.sock`
     let (st_gem_gen, _, v_gem_gen) = resp_json_and_status(
@@ -1703,6 +1720,165 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 .starts_with("data:image/gif;base64,")
         );
     }
+
+    // The panel's model switch (`gemini-nano-banana-3` is off by default) covers conversations only:
+    // direct image requests keep working with that model and with no model at all.
+    let policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    let switch = Arc::new(move |model: &str| {
+        vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
+            == Some(false)
+    });
+    let hook = &wired.dataplane.failover.gemini_model_disabled;
+    assert!(hook.set(switch).is_ok());
+    let sent = || gem_captured.lock().unwrap().len();
+    for (key, body) in [
+        (raw_gem, json!({"prompt": "hi"})),
+        (
+            raw_gem,
+            json!({"model": "gemini-nano-banana-3", "prompt": "hi"}),
+        ),
+        (
+            raw_all,
+            json!({"model": "gemini-nano-banana-3", "prompt": "hi"}),
+        ),
+        (raw_all, json!({"model": "nano-banana-3", "prompt": "hi"})),
+    ] {
+        let before = sent();
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post("/v1/images/generations")
+                        .header("x-api-key", key)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}: {reply}");
+        assert_eq!(sent(), before + 1, "{key} {body}");
+        assert_eq!(
+            gem_captured.lock().unwrap().last().unwrap().1["model"],
+            "gemini-nano-banana-3"
+        );
+    }
+    for (uri, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "nano-banana-3", "messages": [{"role": "user", "content": "draw"}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "nano-banana-3", "input": "draw"}),
+        ),
+    ] {
+        let before = sent();
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("x-api-key", raw_gem)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {reply}");
+        assert_eq!(reply["error"]["code"], "model_disabled", "{uri}: {reply}");
+        assert_eq!(sent(), before, "{uri}");
+    }
+
+    // Key isolation: two keys naming the same session reach the account under different IDs.
+    let mut gemini_sent = Vec::new();
+    for isolated in [false, true] {
+        fs::write(
+            config_dir.join("routing.json"),
+            json!({"claude_code_only": false, "codex": {"session_isolation_by_key": isolated}})
+                .to_string(),
+        )
+        .unwrap();
+        wired.store.runtime_view.reload_routing_now();
+        for (uri, mut body) in [
+            (
+                "/v1/alpha/search",
+                json!({"model": "gpt-5.4", "query": "hi", "id": "fixed-session"}),
+            ),
+            (
+                "/v1/images/generations",
+                json!({"model": "gpt-image-2", "prompt": "hi"}),
+            ),
+        ] {
+            body["session_id"] = json!("fixed-session");
+            let mut sent = Vec::new();
+            for key in [raw_all, raw_other, raw_all] {
+                let (status, _, reply) = resp_json_and_status(
+                    app_risk
+                        .clone()
+                        .oneshot(
+                            Request::post(uri)
+                                .header("x-api-key", key)
+                                .header(
+                                    "x-codex-turn-metadata",
+                                    r#"{"session_id":"fixed-session","turn_id":"turn-1"}"#,
+                                )
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {reply}");
+                let envelope = codex_captured.lock().unwrap().last().unwrap().1.clone();
+                let turn = envelope["headers"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap();
+                let turn = serde_json::from_str::<Value>(turn).unwrap();
+                assert_eq!(turn["turn_id"], "turn-1");
+                sent.push([
+                    turn["session_id"].clone(),
+                    envelope["body"]["id"].clone(),
+                    envelope["body"]["session_id"].clone(),
+                ]);
+            }
+            assert_eq!(sent[0], sent[2], "{uri}: one key keeps its IDs");
+            for (a, b) in sent[0].iter().zip(&sent[1]) {
+                assert_eq!(!a.is_null() && a != b, !a.is_null() && isolated, "{uri}");
+                assert_eq!(a == "fixed-session", !a.is_null() && !isolated, "{uri}");
+            }
+        }
+        let (status, _, reply) = resp_json_and_status(
+            app_risk
+                .clone()
+                .oneshot(
+                    Request::post("/v1/images/generations")
+                        .header("x-api-key", raw_all)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"model":"gemini-3.1-flash-image","prompt":"hi","session_id":"fixed-session"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        gemini_sent.push(gem_captured.lock().unwrap().last().unwrap().1.clone());
+    }
+
+    assert_eq!(
+        gemini_sent[0], gemini_sent[1],
+        "Google requests are unaffected"
+    );
 
     // E) An `rpm=1` key: read-only routes leave the slot for the image request.
     let app_rpm = build_gateway_router(GatewayHttpState::new(
@@ -1834,6 +2010,16 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             search.get::<_, Option<&str>>(0),
             Some("11111111-2222-4333-8444-555555555555")
         );
+        let charged = client
+            .query_one(
+                "SELECT actual_cost FROM usage_logs WHERE via='gemini-images' AND status=200
+             AND model='gemini-3.1-flash-image' LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        // 20 text inputs at $0.50/M and 80 image outputs at $60/M.
+        assert_eq!(charged.get::<_, Option<f64>>(0), Some(0.00481));
         let rows = client
             .query("SELECT via FROM usage_logs ORDER BY created_at ASC", &[])
             .await

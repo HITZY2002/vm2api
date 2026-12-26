@@ -168,6 +168,7 @@ impl EnvCatalog for UnportedCatalog {
         };
         let models = list("models");
         ModelProjection {
+            testable: Vec::new(),
             raw_enabled: models.clone(),
             visible: models,
             call_visible: env

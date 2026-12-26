@@ -8,8 +8,9 @@ use super::unified_http::{
 };
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_extract_request_defaults,
-    ws_frame_body_session_fields, ws_http_error_to_frame,
+    normalize_ws_responses_input, peek_ws_control_frame_kind, response_interrupt_accepted_frame,
+    ws_extract_request_defaults, ws_frame_body_session_fields, ws_http_error_to_frame,
+    ws_rendered_error_frame,
 };
 use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
@@ -1856,4 +1857,17 @@ fn ws_connection_replay_recognizes_tool_search_call_as_prior_assistant_turn() {
     assert_eq!(expanded.len(), 3);
     assert_eq!(expanded[1]["type"], "tool_search_call");
     assert_eq!(expanded[2]["type"], "tool_search_output");
+}
+
+
+#[test]
+fn normalize_ws_responses_input_borrows_arrays_without_cloning() {
+    let arr = serde_json::json!([{ "type": "message", "role": "user", "content": "hi" }]);
+    let norm = normalize_ws_responses_input(Some(&arr));
+    assert!(matches!(norm, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(norm.len(), 1);
+    let txt = serde_json::json!("hello");
+    let norm_txt = normalize_ws_responses_input(Some(&txt));
+    assert!(matches!(norm_txt, std::borrow::Cow::Owned(_)));
+    assert_eq!(norm_txt.len(), 1);
 }

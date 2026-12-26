@@ -928,6 +928,7 @@ impl SlotSync for GeminiSlotSync {
             let mut batch = SlotReadBatch {
                 identities: HashMap::new(),
                 lifecycles: HashMap::new(),
+                billing_restarted: Default::default(),
                 format_lifecycle: |row, now| {
                     vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
                         row, now as f64,
@@ -1187,10 +1188,12 @@ impl EnvCatalog for GeminiEnvCatalog {
                 .collect()
         });
         let model_efforts = vm2_catalog::gemini_policy::loopback::env_model_efforts(&policy, env);
+        let testable = visible.clone();
         ModelProjection {
             raw_enabled,
             visible,
             call_visible,
+            testable,
             model_efforts,
         }
     }

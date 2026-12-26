@@ -216,6 +216,7 @@ export function SystemPromptPage() {
         <QueryGate
           loading={routing.isLoading}
           error={routing.error}
+          onRetry={() => void routing.refetch()}
           skeleton={<SettingsSkeleton />}
         >
           <div

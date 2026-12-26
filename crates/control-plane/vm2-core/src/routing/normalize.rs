@@ -727,12 +727,81 @@ pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     })
 }
 
+pub const MAX_ANTHROPIC_THINKING_SIGNATURES: usize = 2048;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS: usize = 32_768;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS: usize = 512;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS: usize = 128;
+
+pub fn is_valid_anthropic_thinking_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS
+        && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !sig.chars().any(char::is_whitespace)
+}
+
+pub fn is_valid_anthropic_thinking_signature_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS
+        && !id.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !id.chars().any(char::is_whitespace)
+}
+
+pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
+    let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let enabled = is_true(prop(src, "enabled"));
+    let mut signatures: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "signatures") {
+        for item in items {
+            if signatures.len() >= MAX_ANTHROPIC_THINKING_SIGNATURES {
+                break;
+            }
+            let Some(raw_sig) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_sig.trim();
+            if !is_valid_anthropic_thinking_signature(trimmed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                signatures.push(trimmed.to_owned());
+            }
+        }
+    }
+    let mut account_ids: Vec<String> = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "account_ids") {
+        for item in items {
+            if account_ids.len() >= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+                break;
+            }
+            let Some(raw_id) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_id.trim();
+            if !is_valid_anthropic_thinking_signature_account_id(trimmed) {
+                continue;
+            }
+            if seen_accounts.insert(trimmed.to_owned()) {
+                account_ids.push(trimmed.to_owned());
+            }
+        }
+    }
+    json!({
+        "enabled": enabled,
+        "signatures": signatures,
+        "account_ids": account_ids,
+    })
+}
+
 /// protocol/anthropic-brand-sanitizer.mjs:428 `normalizeAnthropicRouting`.
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
     let bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
     set(&mut out, "brand_sanitizer", bs);
+    let tsp = normalize_anthropic_thinking_signature_pool(prop(src, "thinking_signature_pool"));
+    set(&mut out, "thinking_signature_pool", tsp);
     Value::Object(out)
 }
 
@@ -871,19 +940,13 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
+/// `routing.vm.default_computer_os` when absent or legacy/invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
-pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
-/// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
-
-/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
-        "macos" | "darwin" => Some("macos"),
         "linux" => Some("linux"),
-        "windows" | "win32" => Some("windows"),
-        "auto" => Some("auto"),
         _ => None,
     }
 }
@@ -1251,17 +1314,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+    fn vm_config_default_computer_os_coerces_legacy_values_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
-        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
-        assert_eq!(pick(json!({})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
+        assert_eq!(pick(json!({})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "macos"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
-        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "auto"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "linux");
     }
 
     #[test]
