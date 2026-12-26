@@ -317,6 +317,14 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "prefer_degraded_for_images" => {
+                    if !v.is_boolean() {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.prefer_degraded_for_images must be a boolean",
+                        ));
+                    }
+                }
                 "limit_5h" | "limit_7d" => {
                     let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.is_finite() && (0.3..=1.0).contains(&f)));
                     if !ok {

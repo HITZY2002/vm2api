@@ -241,7 +241,7 @@ pub fn desktop_unsupported(vm: Option<&Value>, native: bool) -> Option<Refusal> 
         return DesktopSlot::Missing.unsupported();
     };
     let js = vm2_slot::json_bridge::from_serde(vm);
-    if vm2_slot::kind::is_codex_vm(&js) {
+    if vm2_slot::kind::is_host_runtime(&js) {
         return DesktopSlot::NoContainer.unsupported();
     }
     if vm2_slot::kind::is_kvm_runtime(&js) {
@@ -580,7 +580,7 @@ impl DesktopConsole for SlotDesktop {
             return DesktopSlot::Missing;
         };
         let js = vm2_slot::json_bridge::from_serde(&vm);
-        if vm2_slot::kind::is_codex_vm(&js) {
+        if vm2_slot::kind::is_host_runtime(&js) {
             return DesktopSlot::NoContainer;
         }
         if vm2_slot::kind::is_kvm_runtime(&js) {

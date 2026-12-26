@@ -36,7 +36,7 @@ impl TailOutput {
         let mut observed_stop_reason = None;
         let mut noop_mask = GenericStreamMaskState::default();
         flush_stream_tail(
-            tx,
+            &mut native_terminal::DecodedDelivery::new(tx, false, false, false),
             events,
             None,
             &mut self.restorer,

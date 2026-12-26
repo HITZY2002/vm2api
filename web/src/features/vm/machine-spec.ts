@@ -11,7 +11,6 @@ import {
   VM_LOCALES,
   VM_REGION_AUTO,
   VM_REGIONS,
-  isCragDebian13Kernel,
 } from '@/features/vm/create-options'
 
 export const VM_KERNEL_OPTIONS = KERNELS.map((k) => k.id)
@@ -80,11 +79,11 @@ export const TCG_WARNING = '当前为 TCG 软件模拟，速度很慢，仅供�
 export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'macos'
 
 export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
-  default_platform: 'anthropic',
+  default_platform: 'openai',
   default_dataplane: 'wrap',
   default_runtime: 'docker',
   default_computer_os: DEFAULT_COMPUTER_OS,
-  default_kernel: KERNELS[0].id,
+  default_kernel: 'debian-12',
   default_region: VM_REGION_AUTO,
   default_locale: VM_LOCALES[0][0],
   memory: '512m',
@@ -131,13 +130,12 @@ export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
 export function isDefaultDataplane(
   value: unknown
 ): value is VmDefaultDataplane {
-  return value === 'wrap' || value === 'crag'
+  return value === 'wrap'
 }
 
 function normalizeKernelId(value: unknown): string {
   if (typeof value !== 'string') return ''
-  const raw = value.trim()
-  return raw === 'debian-13' ? 'crag-debian13' : raw
+  return value.trim()
 }
 
 export function isDefaultKernel(value: unknown): value is string {
@@ -190,29 +188,11 @@ function textOf(value: unknown, fallback: string): string {
 export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
   const src = asRecord(raw) || {}
   const smbios = asRecord(src.smbios) || {}
-  const default_platform: VmDefaultPlatform = isDefaultPlatform(
-    src.default_platform
-  )
-    ? src.default_platform
-    : VM_CONFIG_DEFAULTS.default_platform
-  const parsedKernel = isDefaultKernel(src.default_kernel)
+  const default_platform = VM_CONFIG_DEFAULTS.default_platform
+  const default_dataplane = VM_CONFIG_DEFAULTS.default_dataplane
+  const default_kernel = isDefaultKernel(src.default_kernel)
     ? normalizeKernelId(src.default_kernel)
     : VM_CONFIG_DEFAULTS.default_kernel
-  const default_kernel =
-    default_platform === 'openai' && isCragDebian13Kernel(parsedKernel)
-      ? VM_CONFIG_DEFAULTS.default_kernel
-      : parsedKernel
-  const rawDataplane: VmDefaultDataplane = isDefaultDataplane(
-    src.default_dataplane
-  )
-    ? src.default_dataplane
-    : VM_CONFIG_DEFAULTS.default_dataplane
-  const default_dataplane: VmDefaultDataplane =
-    default_platform === 'openai'
-      ? 'wrap'
-      : isCragDebian13Kernel(default_kernel)
-        ? 'crag'
-        : rawDataplane
   const default_region = isDefaultRegion(src.default_region)
     ? String(src.default_region).trim()
     : VM_CONFIG_DEFAULTS.default_region
@@ -222,9 +202,7 @@ export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
   return {
     default_platform,
     default_dataplane,
-    default_runtime: isRuntimeType(src.default_runtime)
-      ? src.default_runtime
-      : VM_CONFIG_DEFAULTS.default_runtime,
+    default_runtime: 'docker',
     default_computer_os:
       normalizeComputerOs(src.default_computer_os) ?? DEFAULT_COMPUTER_OS,
     default_kernel,
@@ -282,15 +260,15 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   const errors: VmConfigFieldErrors = {}
   if (
     src.default_platform != null &&
-    !isDefaultPlatform(src.default_platform)
+    src.default_platform !== 'openai'
   ) {
-    errors.default_platform = '默认平台须为 Claude 或 GPT'
+    errors.default_platform = '此版本使用官方 Codex App Server'
   }
   if (
     src.default_dataplane != null &&
     !isDefaultDataplane(src.default_dataplane)
   ) {
-    errors.default_dataplane = '默认推理内核须为 cli-node 或 CRAG'
+    errors.default_dataplane = '该运行方式已退役'
   }
   if (src.default_kernel != null && !isDefaultKernel(src.default_kernel)) {
     errors.default_kernel = '默认系统不在允许列表'
@@ -301,17 +279,8 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   if (src.default_locale != null && !isDefaultLocale(src.default_locale)) {
     errors.default_locale = '默认语言不在允许列表'
   }
-  if (src.default_platform === 'openai' && src.default_dataplane === 'crag') {
-    errors.default_dataplane = 'GPT 平台不支持 CRAG 推理内核'
-  }
-  if (
-    src.default_platform === 'openai' &&
-    isCragDebian13Kernel(String(src.default_kernel || ''))
-  ) {
-    errors.default_kernel = 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
-  }
-  if (src.default_runtime != null && !isRuntimeType(src.default_runtime)) {
-    errors.default_runtime = '默认形态须为容器或虚拟机'
+  if (src.default_runtime != null && src.default_runtime !== 'docker') {
+    errors.default_runtime = '当前版本使用本机 Docker 容器'
   }
   if (
     src.default_computer_os != null &&

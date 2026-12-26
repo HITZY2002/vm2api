@@ -131,7 +131,9 @@ export function CredentialPanel({
   showConvert?: boolean
 }) {
   if (importSurfaceFor(vm) === 'codex') {
-    return <CodexCredentialPanel vm={vm} onCommitted={onCommitted} />
+    return (
+      <CodexCredentialPanel key={vm.id} vm={vm} onCommitted={onCommitted} />
+    )
   }
   return (
     <ClaudeCredentialPanel

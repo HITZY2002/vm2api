@@ -730,7 +730,7 @@ pub fn parse_codex_credits_headers(
     })
 }
 
-fn unix_ms_to_iso(ms: u64) -> String {
+pub(crate) fn unix_ms_to_iso(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
     let millis = (ms % 1000) as u32;
     let days = secs.div_euclid(86_400);

@@ -28,16 +28,10 @@ import {
   vmRunning,
 } from '@/lib/vm-status'
 import { closedWindowHint, formatWindowSpend } from '@/lib/vm-usage'
-import {
-  kernelHopReady,
-  kernelProcessUp,
-  wrapHealthLabel,
-} from '@/lib/wrap-health'
 import { StatusMark } from '@/components/status-mark'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CodexKernelHealthFields } from '@/features/vm/codex-kernel-health-card'
-import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
 import { CircuitField } from '@/features/vm/detail-circuit-field'
 import {
   Field,
@@ -54,17 +48,11 @@ import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
-import { slotReason } from '@/features/vm/vm-brief-model'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  codexWindowMode,
-  vmListState,
-  vmWindows,
-} from '@/features/vm/vm-rack-model'
+import { slotReason } from './vm-brief-model'
+import { codexWindowMode, vmListState, vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
-import { telemetryEnabled } from './telemetry-policy'
-import { telemetryStatusLabel } from './telemetry-status'
 
 type Props = {
   vm: Vm
@@ -107,20 +95,13 @@ type Verdict = {
   notes: string[]
 }
 
-/**
- * 可服务跟账号 `availability` / 凭证死活走。
- * wrap `rust_health.reachable` 是 hop 就绪（process_up 且 ready_slots>=1），
- * 不能当成槽不可用。
- */
 function slotVerdict(
   vm: Vm,
-  kernel: VmKernelSnapshot | null | undefined,
   proxy: VmProxySnap,
   now: number
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
     !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
@@ -163,9 +144,6 @@ function slotVerdict(
   // 降智账号调度侧可能没有受限标记，原因和色调跟列表保持一致。
   const degraded = !notes.length && vmListState(vm) === 'restricted'
   if (degraded) notes.push(slotReason(vm, now))
-  if (hop && kernelProcessUp(hop) && !kernelHopReady(hop)) {
-    notes.push('CLI 未就绪')
-  }
   return {
     tone: {
       key: 'ok',
@@ -183,12 +161,6 @@ function workerLabel(value: unknown) {
   return raw || '—'
 }
 
-function topologyLabel(
-  topology: VmKernelSnapshot['process_topology'] | undefined
-) {
-  if (topology?.rust_pid1) return 'kernel PID1'
-  return '未知'
-}
 
 function money(value: unknown): number {
   const n = Number(value)
@@ -211,7 +183,7 @@ export function VmStatusBoard(props: Props) {
     today,
     billing,
   } = props
-  const verdict = slotVerdict(vm, kernel, proxy, now)
+  const verdict = slotVerdict(vm, proxy, now)
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)
@@ -237,16 +209,6 @@ export function VmStatusBoard(props: Props) {
       : live5
   const spend7 = formatWindowSpend(cost7, vm.estimate_7d)
   const spendFable = formatWindowSpend(fableCost, vm.estimate_fable)
-  const telemetry = kernel?.telemetry
-  const topology = kernel?.process_topology
-  const route = kernelRouteLabel(
-    vm.resolved_dataplane,
-    vm.resolved_crag_kernel_version
-  )
-  const rust = wrapHealthLabel(
-    kernel?.rust_health,
-    vm.resolved_dataplane === 'crag' ? route : 'cli-hop'
-  )
 
   return (
     <section className='rounded-lg border bg-card'>
@@ -583,32 +545,11 @@ export function VmStatusBoard(props: Props) {
                 </Field>
               </>
             )}
-            {isCodexVm(vm) ? (
-              <CodexKernelHealthFields health={kernel?.codex_health} />
-            ) : (
-              <>
-                <Field
-                  label={vm.resolved_dataplane === 'crag' ? route : 'cli-hop'}
-                  compact
-                >
-                  {rust}
-                </Field>
-                <Field label='内核' compact>
-                  {kernelRouteLabel(
-                    vm.resolved_dataplane,
-                    vm.resolved_crag_kernel_version
-                  )}
-                </Field>
-                <Field label='拓扑' compact>
-                  {topologyLabel(topology)}
-                </Field>
-                <Field label='遥测' compact>
-                  {telemetryStatusLabel(
-                    telemetry,
-                    telemetryEnabled(vm.seed_policy)
-                  )}
-                </Field>
-              </>
+            {isCodexVm(vm) && (
+              <CodexKernelHealthFields
+                health={kernel?.codex_health}
+                runtime={vm.native_runtime}
+              />
             )}
           </div>
         </div>

@@ -1,5 +1,8 @@
 //! Upstream attempt dispatch (API-direct HTTP, UDS/WS/CRAGGemini transport execution).
 
+mod native_callback;
+pub use native_callback::NativeWsCallback;
+
 use super::{
     AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
     Bytes, CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
@@ -28,6 +31,7 @@ use super::{
 };
 
 impl FailoverRunner {
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_api_direct_http(
         &self,
@@ -127,11 +131,14 @@ impl FailoverRunner {
         slot_ctx: &SlotContext,
         vm_rec: Option<&gateway_store::VmRuntimeRecord>,
         codex_response_owner: Option<&super::CodexResponseOwner>,
+        local_callback: Option<&NativeWsCallback>,
+        quota_grant: Option<&scheduler_proto::CodexGrant>,
         ep_rec: Option<&ApiEndpointRecord>,
         selected_sub_key: Option<&SelectedSubKey>,
         eff_cfg: &FailoverConfig,
         routing_raw: &Value,
         fallback_session_seed: Option<&str>,
+        execution_session_is_subagent: bool,
         stood_in: bool,
         reset_generation: u64,
         capture_outbound: bool,
@@ -678,26 +685,13 @@ impl FailoverRunner {
                 let slot_epoch = vm_rec
                     .map_or(0, |v| v.slot_epoch)
                     .saturating_add(reset_generation);
-                let raw_codex_caller = draft
-                    .facts()
-                    .session_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        draft
-                            .passthrough()
-                            .prompt_cache_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        fallback_session_seed
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or("");
+                let (subagent_scheduler_session, raw_codex_caller) =
+                    codex_execution_session_caller(
+                        execution_session_is_subagent,
+                        fallback_session_seed,
+                        draft.facts().session_key.as_deref(),
+                        draft.passthrough().prompt_cache_key.as_deref(),
+                    );
                 let user_agent = ctx
                     .headers
                     .get(http::header::USER_AGENT)
@@ -767,11 +761,28 @@ impl FailoverRunner {
                 // `codex_uds.rs::inject_codex_identity_options` fills per-slot
                 // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
-                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                let native_only = std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1");
+                let local_delta = local_callback
+                    .filter(|_| native_only)
+                    .map(|cb| cb.delta(inbound_val))
+                    .transpose()?;
+                let callback = native_callback::dispatch_view(
+                    native_only,
+                    codex_response_owner.is_some(),
+                    draft,
+                    slot_ctx,
+                    local_delta.as_ref().or(inbound_val),
+                    local_delta.is_some(),
+                )?;
+                if local_delta.is_some() && callback.is_none() {
+                    return Err(native_callback::conflict());
+                }
+                let wire_draft = callback.as_ref().unwrap_or(draft);
+                let raw_codex_inbound_body = if wire_draft.facts().inbound_proto
                     == WireProtocol::OpenAiResponses
-                    && !draft.passthrough().responses_prev_expanded
+                    && !wire_draft.passthrough().responses_prev_expanded
                 {
-                    inbound_val.cloned()
+                    local_delta.or_else(|| inbound_val.cloned())
                 } else {
                     None
                 };
@@ -786,9 +797,13 @@ impl FailoverRunner {
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
-                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
+                let mut outbound = builder.fill(wire_draft, slot_ctx).map_err(|e| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
                 })?;
+                // A policy that requires rebuilding may not turn a callback into a new turn.
+                if callback.is_some() && !outbound.payload.is_raw_passthrough() {
+                    return Err(native_callback::conflict());
+                }
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
                 // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
                 // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
@@ -804,10 +819,68 @@ impl FailoverRunner {
                 {
                     outbound
                         .payload
-                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
+                        .set_prompt_cache_key(Some(codex_session_id.clone()), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
-                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let mut envelope =
+                    builder.build_kernel_envelope(wire_draft, slot_ctx, outbound.payload);
+                drop(callback);
+                if native_only {
+                    // Bind account-wide telemetry to the LEASE, never to a user header
+                    // or to a later lookup of the mutable fleet. An anonymous grant
+                    // may use the adapter, but cannot publish window readings.
+                    envelope.headers.retain(|k, _| {
+                        !k.eq_ignore_ascii_case("x-vm2-quota-owner")
+                            && !k.eq_ignore_ascii_case("x-vm2-native-grant")
+                            && !k.eq_ignore_ascii_case("x-vm2-native-session")
+                            && !k.eq_ignore_ascii_case("x-vm2-native-owner")
+                            && !k.eq_ignore_ascii_case("x-vm2-native-probe")
+                    });
+                    if let Some(grant) = quota_grant
+                        && grant.account_key.starts_with("openai:")
+                    {
+                        envelope.headers.insert(
+                            "x-vm2-quota-owner".into(),
+                            grant.account_key.to_string(),
+                        );
+                        envelope.headers.insert("x-vm2-native-grant".into(),
+                            grant.version.map_or_else(|| "unversioned".into(), |v| v.to_string()));
+                    }
+                    // Without an explicit session the gateway can generate a new outbound
+                    // ID per request. Bind the one-use call ID to the authenticated caller
+                    // and any explicit session. This field never leaves the UDS envelope.
+                    let explicit = ["session_id", "session-id", "x-session-id", "conversation_id"]
+                        .iter()
+                        .filter_map(|name| ctx.headers.get(*name)?.to_str().ok())
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let owner = codex_native_owner_seed(
+                        ctx.api_key.id.as_str(),
+                        slot_ctx.slot_id.as_str(),
+                        explicit,
+                        subagent_scheduler_session,
+                    );
+                    envelope
+                        .headers
+                        .insert("x-vm2-native-session".into(), codex_session_id.clone());
+                    envelope
+                        .headers
+                        .insert("x-vm2-native-owner".into(), owner.to_string());
+                    // Dispatch rewrites session IDs per slot. Classify the original
+                    // inbound session before that identity is lost at the UDS boundary.
+                    let probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                        &ctx.headers,
+                        draft.facts().session_key.as_deref(),
+                    ) || crate::codex_degraded::is_openai_degraded_audio_probe(
+                        &ctx.headers,
+                        Some(explicit),
+                    );
+                    envelope.headers.insert(
+                        "x-vm2-native-probe".into(),
+                        if probe { "1" } else { "0" }.into(),
+                    );
+                }
                 *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(
                     envelope
@@ -872,6 +945,11 @@ impl FailoverRunner {
                         Some(direct_ws_cancel.clone()),
                     )
                     .await?;
+                // No account digest in outbound debug captures.
+                if native_only {
+                    envelope.headers.remove("x-vm2-quota-owner");
+                    envelope.headers.remove("x-vm2-native-grant");
+                }
                 attempt_meta.codex_kernel_account = envelope.account;
                 attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
@@ -1535,5 +1613,88 @@ impl FailoverRunner {
                 }
             }
         }
+    }
+}
+
+fn codex_execution_session_caller<'a>(
+    execution_session_is_subagent: bool,
+    fallback_session_seed: Option<&'a str>,
+    session_key: Option<&'a str>,
+    prompt_cache_key: Option<&'a str>,
+) -> (Option<&'a str>, &'a str) {
+    let subagent_scheduler_session = execution_session_is_subagent
+        .then_some(fallback_session_seed)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_codex_caller = subagent_scheduler_session
+        .or_else(|| session_key.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| prompt_cache_key.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| fallback_session_seed.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    (subagent_scheduler_session, raw_codex_caller)
+}
+
+fn codex_native_owner_seed(
+    api_key_id: &str,
+    slot_id: &str,
+    explicit_header: &str,
+    subagent_scheduler_session: Option<&str>,
+) -> CompactString {
+    if let Some(sub_sid) = subagent_scheduler_session {
+        uuid_from_seed(&format!(
+            "vm2-native-owner:{api_key_id}:{slot_id}:subagent:{sub_sid}"
+        ))
+    } else {
+        uuid_from_seed(&format!(
+            "vm2-native-owner:{api_key_id}:{slot_id}:{explicit_header}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod native_subagent_tests {
+    use super::*;
+
+    #[test]
+    fn subagents_get_distinct_execution_sessions_and_owners_under_shared_root() {
+        let root = "01a287db-3187-7f61-0000-000000000001";
+        let sub_a = "e255f7b0-0653-4792-0000-000000000002";
+        let sub_b = "286bf50f-8fd5-4890-0000-000000000003";
+
+        let (main_sub, main_caller) =
+            codex_execution_session_caller(false, Some(root), Some(root), Some(root));
+        let (a_sub, a_caller) =
+            codex_execution_session_caller(true, Some(sub_a), Some(root), Some(root));
+        let (b_sub, b_caller) =
+            codex_execution_session_caller(true, Some(sub_b), Some(root), Some(root));
+
+        assert_eq!(main_sub, None);
+        assert_eq!(main_caller, root);
+        assert_eq!(a_sub, Some(sub_a));
+        assert_eq!(a_caller, sub_a);
+        assert_eq!(b_sub, Some(sub_b));
+        assert_eq!(b_caller, sub_b);
+
+        let main_owner = codex_native_owner_seed("key-1", "gpt-slot-10", root, main_sub);
+        let a_owner = codex_native_owner_seed("key-1", "gpt-slot-10", root, a_sub);
+        let b_owner = codex_native_owner_seed("key-1", "gpt-slot-10", root, b_sub);
+        assert_eq!(
+            main_owner,
+            uuid_from_seed(&format!("vm2-native-owner:key-1:gpt-slot-10:{root}"))
+        );
+        assert_ne!(main_owner, a_owner);
+        assert_ne!(main_owner, b_owner);
+        assert_ne!(a_owner, b_owner);
+        // Same subagent id is deterministic across continuation turns.
+        assert_eq!(
+            a_owner,
+            codex_native_owner_seed("key-1", "gpt-slot-10", root, Some(sub_a))
+        );
+        // Non-subagent with a different fallback seed keeps legacy precedence.
+        let (fallback_sub, fallback_caller) =
+            codex_execution_session_caller(false, Some("sched-other"), Some(root), None);
+        assert_eq!(fallback_sub, None);
+        assert_eq!(fallback_caller, root);
     }
 }

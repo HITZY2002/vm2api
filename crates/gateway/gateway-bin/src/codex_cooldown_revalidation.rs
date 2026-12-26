@@ -1430,6 +1430,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_overlay_parallel_429_uses_original_grant_and_does_not_refresh_usage() {
+        // Don't mutate process-wide environment variables under parallel tests.
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() != Ok("1") {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("VM2_NATIVE_ONLY", "1")
+                .args(["native_overlay_parallel_429_uses_original_grant_and_does_not_refresh_usage", "--nocapture"])
+                .output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        use gateway_upstream::failover::{CodexRuntimePersistHook, FailoverRunner};
+        let mut vm = codex_vm_with_account("fixture-owner");
+        vm["codex"]["_token_version"] = json!(7);
+        let (engine, clock) = boot_codex_engine_from_records(&vm, None);
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        assert_eq!(grant.version, Some(7));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hook: CodexRuntimePersistHook = std::sync::Arc::new(move |ev| tx.send(ev).unwrap());
+        // A long diagnostic consumes the full window. The tool continuation on
+        // a second stream gets just a 429 and the non-replayable marker 319ms later.
+        let engine = std::sync::Arc::new(engine);
+        let (mut tap, _) = FailoverRunner::codex_rate_limit_tap_on(
+            engine.clone(), Some(hook.clone()), NODE_KEY.into(), "vm-test", grant.clone(),
+        );
+        let primary = json!({"used_percent":100,"window_minutes":300,"reset_at":CLOCK_T0/1000+7_659});
+        let secondary = json!({"used_percent":68,"window_minutes":10080,"reset_at":CLOCK_T0/1000+350_000});
+        let frame = json!({"type":"codex.rate_limits", "limit_id":"codex",
+            "rate_limits":{"primary":primary,"secondary":secondary}});
+        tap.observe(format!("event: codex.rate_limits\ndata: {frame}\n\n").as_bytes());
+        let frame_event = rx.try_recv().expect("first stream supplies the only quota sample");
+        assert_eq!(frame_event.used_5h_pct, Some(100.));
+        let before = engine.codex_quota_origins(NODE_KEY);
+        let mut headers = http::HeaderMap::new();
+        for (k,v) in [("x-codex-transport","app-server"), ("x-kin-upstream-sent","1"),
+            ("x-should-failover","false"), ("retry-after","60")] {
+            headers.insert(k, http::HeaderValue::from_static(v));
+        }
+        let fail = |g: &scheduler_proto::CodexGrant, h: &http::HeaderMap| {
+            FailoverRunner::apply_codex_response_on(&engine, Some(&hook), NODE_KEY.into(),
+                ("vm-test", g), http::StatusCode::TOO_MANY_REQUESTS, h,
+                Some(r#"{"error":{"code":"native_rate_limited"}}"#))
+        };
+        clock.set(CLOCK_T0+319);
+        let evidence = fail(&grant, &headers).unwrap();
+        let parked = rx.try_recv().unwrap();
+        let expected = CLOCK_T0 + 7_659_000;
+        assert_eq!(parked.limited_until_ms, Some(expected));
+        assert!(parked.used_5h_pct.is_none() && parked.used_7d_pct.is_none());
+        assert!(evidence.skip_live_telemetry && evidence.rejected_5h && !evidence.rejected_7d);
+        assert_eq!(evidence.resets_at_ms, Some(expected));
+        assert_eq!(engine.codex_quota_origins(NODE_KEY), before);
+        let (row, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &frame_event, CLOCK_T0);
+        let (row, _) = crate::wiring::apply_codex_runtime_event_to_record(Some(row), &parked, CLOCK_T0+319);
+        assert_eq!(row.extra["codex_5h_sampled_at"], CLOCK_T0);
+        assert_eq!(row.limited_until_ms, Some(expected as i64));
+        let mut stale = grant.clone();
+        stale.version = Some(6);
+        assert!(fail(&stale, &headers).is_none());
+        assert!(rx.try_recv().is_err());
+        clock.set(CLOCK_T0+20_001);
+        assert!(!fail(&grant, &headers).is_some_and(|q| q.rejected_5h));
+        assert_eq!(rx.try_recv().unwrap().limited_until_ms, Some(CLOCK_T0+80_001));
+        push_traffic_headers(&engine, &codex_rate_limit_headers("100", "62"));
+        headers.remove("x-kin-upstream-sent");
+        assert!(!fail(&grant, &headers).is_some_and(|q| q.rejected_5h));
+        assert_eq!(rx.try_recv().unwrap().limited_until_ms, Some(CLOCK_T0+80_001));
+    }
+
     fn codex_bootstrap_request() -> scheduler_proto::BootstrapRequest {
         scheduler_proto::BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-quota-reval-test"),

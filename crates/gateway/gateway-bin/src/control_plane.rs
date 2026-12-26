@@ -40,7 +40,7 @@ use crate::cp_wire::p6::FullReload;
 use crate::cp_wire::p6r::{AccountQuotaBook, P6Inputs, P6Runtime};
 use crate::cp_wire::p10live::apply_boot_routing_defaults;
 use crate::cp_wire::panel::{
-    PanelInputs, build_shop_auth, resolve_panel_max_body_bytes, slot_account_id,
+    PanelInputs, resolve_panel_max_body_bytes, slot_account_id,
 };
 use crate::cp_wire::panel_facts::spawn_event_forwarder;
 use crate::cp_wire::panelwb::GatewayPriceEngine;
@@ -639,8 +639,6 @@ impl ControlPlaneRuntime {
         // 6. Real `HostPlane` attached to `SlotPlane` + model policy attachment.
         let slots_cache_for_tags = Arc::clone(&slots_cache_slot);
         let trigger_for_tags = Arc::clone(&trigger);
-        let routing_for_persist = Arc::clone(&routing);
-        let handle_for_persist = tokio_handle.clone();
         let policy_for_host = Arc::clone(&policy_store);
         let host_plane = Arc::new(
             crate::cp_wire::host::assemble(HostInputs {
@@ -649,21 +647,12 @@ impl ControlPlaneRuntime {
                 store: &vm2_store,
                 plane: &slot_plane,
                 routing: Arc::clone(&live_routing),
-                routing_file: cfg.routing_file.clone(),
                 sched: Arc::clone(&engine),
                 health: Arc::clone(&worker_health),
                 codex_supervisor: Arc::clone(&codex_supervisor),
                 model_policy_models: vm2_hostports::execution::ModelPolicyModels(Some(Arc::new(
                     move || Some(policy_for_host.claude_models()),
                 ))),
-                persist_patch: Some(Arc::new(move |patch: &Value| {
-                    let rt = Arc::clone(&routing_for_persist);
-                    let body = patch.clone();
-                    let handle = handle_for_persist.clone();
-                    tokio::task::block_in_place(move || {
-                        handle.block_on(async move { rt.persist_patch(&body).await })
-                    })
-                })),
                 tags_on_change: Some(Arc::new(move || {
                     if let Some(cache) = slots_cache_for_tags.get() {
                         cache.invalidate();
@@ -753,7 +742,6 @@ impl ControlPlaneRuntime {
         );
         let update_degraded = wired.degraded_update_callback();
         let p6_runtime = P6Runtime::new(P6Inputs {
-            update_degraded: Arc::clone(&update_degraded),
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             engine: Arc::clone(&engine),
@@ -828,7 +816,7 @@ impl ControlPlaneRuntime {
             *usage_deps.usage_cache_stats.write() = Some(Arc::new(move || uc.stats()));
         }
 
-        // 8. Shared `BillingStats` + `PanelShopAuth` + full `GeminiPlane` (`cp_wire::gemini`).
+    // Billing and the Gemini panel.
         let billing = vm2_panel::billing_stats::BillingStats::new(Arc::clone(&usage_deps));
         let _ = p6_runtime.billing.set(Arc::clone(&billing));
         {
@@ -864,7 +852,6 @@ impl ControlPlaneRuntime {
                     .collect()
             }));
         }
-        let shop_auth = build_shop_auth(&env_map, &vm2_store);
         let gemini_plane = Arc::new(
             crate::cp_wire::gemini::build(GeminiInputs {
                 supplier_tags: extensions.gemini_tags.take(),
@@ -886,7 +873,6 @@ impl ControlPlaneRuntime {
                 loopback_router: loopback_router.clone(),
                 panel_state: Arc::clone(&panel_state_slot),
                 billing: Arc::clone(&billing),
-                shop_auth: Some(Arc::clone(&shop_auth)),
             })
             .await,
         );
@@ -1023,9 +1009,7 @@ impl ControlPlaneRuntime {
             gemini_host: Arc::clone(&gemini_plane.host),
             gemini_terminal: Arc::clone(&gemini_terminal),
             gemini_prefs: Some(Arc::clone(&gemini_plane.prefs)),
-            gemini_shop: gemini_plane.shop.clone(),
             billing,
-            shop_auth,
             monitors: Arc::clone(&late_monitors),
             plugins: Arc::clone(&late_plugins),
             panel_state_slot,
@@ -1130,6 +1114,7 @@ impl ControlPlaneRuntime {
         }
 
         let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
+            decisions: Arc::clone(&p6_runtime.degraded_decisions),
             slots: Arc::clone(&slot_plane),
             update_degraded,
             monitors_shared: monitors.shared.clone(),
@@ -1195,7 +1180,6 @@ impl ControlPlaneRuntime {
                 usage_plane,
                 codex_cred,
                 backup: Arc::clone(&panel_parts.backup),
-                shop: panel_parts.shop.clone(),
                 gemini_plane: &gemini_plane,
                 monitors: Arc::clone(&monitors),
                 lifecycle_flusher: lifecycle_flusher.clone(),
@@ -1213,8 +1197,6 @@ impl ControlPlaneRuntime {
             Arc::new(ProcessPorts {
                 store: vm2_store.clone(),
                 p10: panel_state.p10.clone(),
-                p8: panel_state.p8.clone(),
-                crag_cache: parking_lot::Mutex::new(None),
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
                 data_dir: cfg.data_dir.to_string_lossy().into_owned(),
@@ -1363,6 +1345,47 @@ impl ControlPlaneRuntime {
             h.abort();
         }
 
+        // The stock reconcile only brings up shared ABI 2. Reuse the supervisor for
+        // previously running local Docker slots on this image, without any model calls.
+        if !self.crs_mock
+            && self.codex_supervisor.mode() == crate::codex_supervisor::CodexKernelMode::PerSlot
+            && std::env::var("VM2_NATIVE_WARMUP").as_deref() == Ok("1")
+        {
+            let supervisor = Arc::clone(&self.codex_supervisor);
+            let slot_runtime = Arc::clone(&self.slots.runtime);
+            let role = Arc::clone(&self.role);
+            let slots = collect_local_codex_vms(&self.vm_store);
+            let routing = (*self.routing.current()).clone();
+            handles.push(tokio::spawn(async move {
+                let mut started = 0;
+                let mut failed = 0;
+                let mut egress_unconfirmed = 0;
+                for slot in slots.iter().filter(|vm| native_warmup_eligible(vm)) {
+                    if !role.is_leader() {
+                        return;
+                    }
+                    if let Some(local) = slot_runtime.local.get() {
+                        let result = local.egress.ensure_for_vm(slot).await;
+                        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+                            egress_unconfirmed += 1;
+                        }
+                    } else {
+                        egress_unconfirmed += 1;
+                    }
+                    if supervisor
+                        .ensure_per_slot_codex_kernel(slot, &routing)
+                        .await
+                        .is_ok()
+                    {
+                        started += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                info!(started, failed, egress_unconfirmed, "Codex per-slot kernel startup complete");
+            }));
+        }
+
         let boot_store = self.vm2_store.clone();
         let boot_state = self.panel_state.clone();
         handles.push(tokio::spawn(async move {
@@ -1381,19 +1404,6 @@ impl ControlPlaneRuntime {
                     warn!(error = %e, "[cluster] start failed");
                 }
                 cluster.restore_slot_relays().await;
-            }));
-        }
-
-        if !self.crs_mock {
-            let subscription = Arc::clone(&self.host.subscription);
-            handles.push(tokio::spawn(async move {
-                if let Err(e) = subscription.recover(false).await {
-                    warn!(
-                        target: "crag-subscription",
-                        code = %e.code,
-                        "startup recovery deferred; use the administrator panel to retry"
-                    );
-                }
             }));
         }
 
@@ -1674,6 +1684,46 @@ impl ControlPlaneRuntime {
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }
+}
+
+pub(crate) fn native_warmup_eligible(vm: &Value) -> bool {
+    let Some(id) = vm.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    vm2_slot::kind::native_slot_index(id).is_some_and(|n| n > 1)
+        && vm.get("status").and_then(Value::as_str) == Some("running")
+        && vm.pointer("/runtime/type").and_then(Value::as_str) == Some("docker")
+        && vm.get("node_id").and_then(Value::as_str).is_none_or(str::is_empty)
+        && vm.pointer("/runtime/container").and_then(Value::as_str)
+            .is_none_or(|name| name == format!("kin-{id}"))
+}
+
+#[cfg(test)]
+#[test]
+fn native_warmup_only_running_local_docker_with_canonical_slot_id() {
+    let vm = serde_json::json!({
+        "id": "gpt-slot-22", "status": "running", "runtime": {"type": "docker"}
+    });
+    assert!(native_warmup_eligible(&vm));
+    for (pointer, value) in [
+        ("/id", "gpt-slot-00"),
+        ("/id", "gpt-slot-01"),
+        ("/id", "gpt-slot-001"),
+        ("/id", "gpt-slot-1000000"),
+        ("/id", "gpt-slot-../../other"),
+        ("/status", "stopped"),
+        ("/runtime/type", "kvm"),
+    ] {
+        let mut other = vm.clone();
+        *other.pointer_mut(pointer).unwrap() = Value::from(value);
+        assert!(!native_warmup_eligible(&other));
+    }
+    let mut other = vm.clone();
+    other["node_id"] = Value::from("remote");
+    assert!(!native_warmup_eligible(&other));
+    other = vm;
+    other["runtime"]["container"] = Value::from("kin-gpt-slot-03");
+    assert!(!native_warmup_eligible(&other));
 }
 
 pub(crate) fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {

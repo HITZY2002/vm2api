@@ -163,6 +163,14 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
       raw.total_members != null ? Number(raw.total_members) : undefined,
     healthy_members:
       raw.healthy_members != null ? Number(raw.healthy_members) : undefined,
+    available_members:
+      typeof raw.available_members === 'number'
+        ? raw.available_members
+        : undefined,
+    restricted_members:
+      typeof raw.restricted_members === 'number'
+        ? raw.restricted_members
+        : undefined,
     inflight: raw.inflight != null ? Number(raw.inflight) : undefined,
     max_concurrency:
       raw.max_concurrency != null ? Number(raw.max_concurrency) : undefined,

@@ -50,9 +50,13 @@ pub const SLOT_ENV_KEYS: &[&str] = &[
     "VM2API_CLUSTER_DOCKER_COMPUTER_HOSTNAME",
     // Codex host vs Docker/KVM runtime mode
     "KIN_CODEX_REQUIRE_VM",
+    "VM2_NATIVE_ONLY",
 ];
 
 impl SlotEnv {
+    pub fn native_only(&self) -> bool {
+        self.get("VM2_NATIVE_ONLY") == Some("1")
+    }
     pub fn empty() -> Self {
         Self::default()
     }

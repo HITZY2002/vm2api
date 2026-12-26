@@ -227,11 +227,16 @@ it('降智账号在现状和调度状态里写受限原因，不说「可以接�
     },
   })
   expect(restricted).not.toContain('这槽现在可以接推理')
-  expect(restricted).toContain('受限 · 模型降级')
+  expect(restricted).toContain('受限 · 常规密钥受限')
+  const at = new Date().toISOString()
   const degraded = board({
     ...codex,
-    openai_degradation: { status: 'degraded', consecutive_degraded: 1 },
+    openai_degradation: {
+      status: 'degraded', consecutive_degraded: 1, last_probe_at: at,
+      detection_source: 'audio_probe', last_probe_result: 'degraded', last_model: 'test',
+      last_signals: { audio_check: { at, model: 'test', result: 'degraded' } },
+    },
   })
-  expect(degraded).toContain('受限 · 降级，仍在接单')
+  expect(degraded).toContain('受限 · 复核异常，仍在接单')
   expect(board(codex)).toContain('这槽现在可以接推理')
 })

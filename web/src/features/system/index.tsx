@@ -14,8 +14,6 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
-import { CragGeminiPanel } from '@/features/system/craggemini-panel'
-import { cragGeminiPromptProblem } from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
 import {
   compatibilityPatch,
@@ -155,10 +153,8 @@ export function SystemPromptPage() {
     serverJson !== null &&
     Object.keys(draft).length > 0 &&
     JSON.stringify(draft) !== serverJson
-  const googleProblem = cragGeminiPromptProblem(
-    draft.compatibility as Record<string, unknown> | undefined
-  )
-  const blocked = Boolean(googleProblem)
+  const googleProblem: string | undefined = undefined
+  const blocked = false
 
   const discard = () => {
     pendingSaveRef.current = null
@@ -255,19 +251,7 @@ export function SystemPromptPage() {
             hidden={brand !== 'google'}
             className={brand === 'google' ? 'animate-prompt-pane-in' : 'hidden'}
           >
-            <CragGeminiPanel
-              server={
-                routing.data?.compatibility as
-                  Record<string, unknown> | undefined
-              }
-              compat={
-                (draft.compatibility as Record<string, unknown> | undefined) ||
-                {}
-              }
-              onChange={(next) =>
-                setDraft((prev) => ({ ...prev, compatibility: next }))
-              }
-            />
+            <p className='text-sm text-muted-foreground'>Google 提示词兼容组件已移除。</p>
           </div>
         </QueryGate>
       </div>

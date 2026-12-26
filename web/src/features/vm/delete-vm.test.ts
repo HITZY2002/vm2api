@@ -22,10 +22,10 @@ beforeEach(() => {
 
 afterEach(() => client.clear())
 
-it('warns that a deleted H1 binding remains pending and awaits the refreshed subscription', async () => {
-  const key = ['crag-host-subscription']
-  const before = { available_seats: 0, reclaim_pending_count: 0 }
-  const after = { available_seats: 0, reclaim_pending_count: 1 }
+it('warns on legacy pending cleanup and awaits VM inventory', async () => {
+  const key = ['panel', 'vms']
+  const before = { count: 2 }
+  const after = { count: 1 }
   client.setQueryData(key, before)
   let finish: (value: typeof after) => void = () => {}
   const observer = new QueryObserver(client, {
@@ -48,7 +48,7 @@ it('warns that a deleted H1 binding remains pending and awaits the refreshed sub
     })
     expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
       '已切换活跃到 slot-b 并删除 slot-a',
-      { description: 'CRAG 绑定额度待回收确认；旧订阅需先启用槽位回收。' }
+      { description: '旧版本的资源回收尚未确认，请检查删除结果。' }
     )
     expect(toast.success).not.toHaveBeenCalled()
     await Promise.resolve()
@@ -62,11 +62,10 @@ it('warns that a deleted H1 binding remains pending and awaits the refreshed sub
   }
 })
 
-it('invalidates VM and subscription counts after a confirmed deletion', async () => {
+it('invalidates VM and dashboard counts after a confirmed deletion', async () => {
   const affected = [
     ['panel', 'vms'],
     ['panel', 'dashboard'],
-    ['crag-host-subscription'],
   ]
   for (const key of [...affected, ['unrelated']]) client.setQueryData(key, {})
   await completeVmDeletion(client, { deleted: 'slot-a' })
@@ -111,20 +110,20 @@ it('offers force delete only for a slot whose node is missing or offline', () =>
   expect(vmDeletePath('slot-a', true)).toBe('/api/panel/vms/slot-a?force=1')
 })
 
-it('warns with deferred reclaim copy when Gemini deletion leaves seat reclamation pending', async () => {
+it('retains legacy cleanup warnings without contacting any license service', async () => {
   const geminiKey = ['panel', 'gemini-environments']
-  const subKey = ['panel', 'gemini-environments', 'crag-subscription']
+  const subKey = ['panel', 'retired']
   client.setQueryData(geminiKey, {})
   client.setQueryData(subKey, {})
   client.setQueryData(['unrelated'], {})
 
   await completeGeminiDeletion(client, { reclaim_pending: true }, 'gem-01')
   expect(toast.warning).toHaveBeenCalledExactlyOnceWith('已删除 gem-01', {
-    description: 'CRAG 授权名额已加入待回收队列，权威端恢复后将自动补释放。',
+    description: '旧版本的资源回收尚未确认，请检查删除结果。',
   })
   expect(toast.success).not.toHaveBeenCalled()
   expect(client.getQueryState(geminiKey)?.isInvalidated).toBe(true)
-  expect(client.getQueryState(subKey)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(subKey)?.isInvalidated).toBe(false)
   expect(client.getQueryState(['unrelated'])?.isInvalidated).toBe(false)
 })
 

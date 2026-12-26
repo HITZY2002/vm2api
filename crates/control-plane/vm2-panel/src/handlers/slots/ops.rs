@@ -2054,13 +2054,16 @@ pub async fn test_chat(
             .or_else(|| b.get(b2).filter(|v| truthy(Some(v))))
             .cloned()
     };
-    let args = json!({
+    let mut args = json!({
         "model": pick("model", "model_id").unwrap_or(json!("")),
         "prompt": pick("prompt", "message").unwrap_or(json!("")),
         "max_tokens": b.get("max_tokens").cloned().unwrap_or(Value::Null),
         "reasoning_effort": pick("reasoning_effort", "effort").unwrap_or(Value::Null),
         "timeout_ms": pick("timeout_ms", "timeoutMs").unwrap_or(Value::Null),
     });
+    if let Some(meta) = b.get("fingerprint") {
+        args["fingerprint"] = meta.clone();
+    }
     ok(rt.test_chat(&seg4(&meta.path), &args).await)
 }
 

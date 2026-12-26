@@ -436,9 +436,6 @@ impl GeminiPanel {
             }
             _ => {}
         }
-        if let Some(a) = action.filter(|a| a.starts_with("crag-license")) {
-            return self.crag_license_route(req, id, a, run_id).await.map(Some);
-        }
         match (method, action, run_id) {
             ("GET", Some("onboarding"), None) => {
                 return self.onboarding_status(id).await.map(Some);
@@ -524,19 +521,13 @@ impl GeminiPanel {
                 let mut payload = Map::new();
                 payload.insert("id".into(), Value::from(id));
                 payload.extend(target);
-                let mut result = self
+                let result = self
                     .deps
                     .host
                     .call("models", Value::Object(payload))
                     .await?;
                 if result["token_refreshed"] == true {
                     self.retest(id, None, None).await?;
-                }
-                if env.get("auth_method").and_then(Value::as_str) == Some("oauth")
-                    && let Some(sub) = self.deps.subscription.as_ref()
-                    && sub.ensure_environment_seat(id, &result).await
-                {
-                    result = self.deps.host.call("get", id_payload(id)).await?;
                 }
                 self.sync_slot(&result, false, None, None, None);
                 self.deps.catalog_sync.sync_discovered_models(&result);
@@ -568,10 +559,6 @@ impl GeminiPanel {
             }
             ("DELETE", None) => {
                 self.cancel_auto_stop(id, &actor, "env_deleted", None, None, true);
-                let mut seat_release: Option<Value> = None;
-                if let Some(sub) = self.deps.subscription.as_ref() {
-                    seat_release = Some(sub.release_environment(id, true, true).await?);
-                }
                 self.deps.host.call("delete", id_payload(id)).await?;
                 // Invalidate the old inventory before removing PG ownership can wake a rebuild.
                 sched.invalidate_catalog_cache();
@@ -604,22 +591,9 @@ impl GeminiPanel {
                 sched.sync_config_now("gemini_delete").await;
                 let mut m = Map::new();
                 m.insert("deleted".into(), Value::Bool(true));
-                if let Some(r) = seat_release.filter(truthy) {
-                    m.insert(
-                        "seat_released".into(),
-                        Value::Bool(r.get("released") == Some(&Value::Bool(true))),
-                    );
-                    if r.get("reclaim_pending").is_some_and(truthy) {
-                        m.insert("reclaim_pending".into(), Value::Bool(true));
-                    }
-                }
                 Ok(Some(ok(Value::Object(m))))
             }
             ("POST", Some("disable")) => {
-                let mut seat_release: Option<Value> = None;
-                if let Some(sub) = self.deps.subscription.as_ref() {
-                    seat_release = sub.release_environment(id, true, false).await.ok();
-                }
                 self.deps.host.call("disable", id_payload(id)).await?;
                 self.deps
                     .prefs
@@ -641,12 +615,6 @@ impl GeminiPanel {
                 sched.sync_config_now("gemini_disable").await;
                 let mut m = Map::new();
                 m.insert("disabled".into(), Value::Bool(true));
-                if let Some(r) = seat_release.filter(truthy) {
-                    m.insert(
-                        "seat_released".into(),
-                        Value::Bool(r.get("released") == Some(&Value::Bool(true))),
-                    );
-                }
                 Ok(Some(ok(Value::Object(m))))
             }
             ("POST", Some("enable")) => self.enable(id, &actor).await.map(Some),
@@ -1185,7 +1153,7 @@ impl GeminiPanel {
     async fn enable(&self, id: &str, actor: &str) -> Result<PanelAnswer, PanelError> {
         let owner = self.env_owner_of(id);
         let enable_res = self.deps.host.call("enable", id_payload(id)).await?;
-        let mut env = match enable_res.get("environment") {
+        let env = match enable_res.get("environment") {
             Some(e @ (Value::Object(_) | Value::Array(_))) => e.clone(),
             _ => self.deps.host.call("get", id_payload(id)).await?,
         };
@@ -1198,11 +1166,6 @@ impl GeminiPanel {
             Some(owner.clone()),
             true,
         );
-        if let Some(sub) = self.deps.subscription.as_ref()
-            && sub.ensure_environment_seat(id, &env).await
-        {
-            env = self.deps.host.call("get", id_payload(id)).await?;
-        }
         self.deps.catalog_sync.sync_discovered_models(&env);
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps.scheduler.sync_config_now("gemini_enable").await;
@@ -1266,17 +1229,11 @@ impl GeminiPanel {
         let mut payload = Map::new();
         payload.insert("id".into(), Value::from(id));
         payload.extend(target);
-        let mut refreshed = self
+        let refreshed = self
             .deps
             .host
             .call("refresh", Value::Object(payload))
             .await?;
-        if environment.get("auth_method").and_then(Value::as_str) == Some("oauth")
-            && let Some(sub) = self.deps.subscription.as_ref()
-            && sub.ensure_environment_seat(id, &refreshed).await
-        {
-            refreshed = self.deps.host.call("get", id_payload(id)).await?;
-        }
         self.retest(id, None, None).await?;
         let refresh_ok = self.model_available(id);
         self.deps.slot_sync.lifecycle_event(obj([

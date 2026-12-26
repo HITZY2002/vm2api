@@ -307,6 +307,12 @@ pub fn can_bind_proxy_to_vm(proxy_owner: Option<&str>, vm_owner: Option<&str>, r
 }
 
 impl CreateEnv for HostCreateEnv {
+    fn native_only(&self) -> bool {
+        std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1")
+    }
+    fn codex_requires_vm(&self) -> bool {
+        vm2_slot::env::SlotEnv::from_process().trimmed("KIN_CODEX_REQUIRE_VM") == "1"
+    }
     fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let r = self.kvm.probe(&(self.routing)(), false).await;

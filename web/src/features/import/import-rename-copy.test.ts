@@ -13,13 +13,13 @@ describe('import rename wording', () => {
       false,
       0
     )
-    expect(progress?.detail).toContain('slot-1 已占用，落到 slot-2')
+    expect(progress?.detail).toContain('已为 slot-1 分配新编号 slot-2')
     expect(progress?.detail).toContain('启动失败')
   })
 })
 
-describe('Codex package import host mode', () => {
-  it('detects GPT packages as host service by default and applies runtime overrides cleanly', () => {
+describe('Codex package import Docker mode', () => {
+  it('defaults GPT packages to isolated Docker and applies explicit runtime overrides', () => {
     const codexDoc = {
       type: 'vm2api-vm-package',
       version: 1,
@@ -37,8 +37,8 @@ describe('Codex package import host mode', () => {
     if (facts?.ok) {
       expect(facts.isCodex).toBe(true)
       expect(facts.runtimeType).toBeNull()
-      expect(facts.runtime).toBe('宿主机服务')
-      expect(facts.kernel).toBe('宿主机（无容器镜像）')
+      expect(facts.runtime).toBe('容器 (Docker)')
+      expect(facts.kernel).toBe('Debian 12')
     }
 
     const overridden = applyPackageRuntimeOverride(codexDoc, 'docker') as {

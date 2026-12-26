@@ -49,7 +49,7 @@ test('discovery remains blocked by explicit authorization or proxy failures', ()
   expect(modelPullDisabled({ proxy_ready: false })).toBe(true)
 })
 
-test('unbound CRAGGemini seat warns before OAuth test chat without blocking model discovery', () => {
+test('retired runtimes cannot start OAuth test chat or expose activation controls', () => {
   const unbound: GeminiEnvironment = {
     ...environment,
     crag_license: {
@@ -66,7 +66,8 @@ test('unbound CRAGGemini seat warns before OAuth test chat without blocking mode
       <GeminiTestPanel environment={unbound} />
     </QueryClientProvider>
   )
-  expect(html).toContain('请先在「账号」绑定 CRAGGemini 订阅授权名额')
+  expect(html).toContain('旧运行组件已退役')
+  expect(html).not.toMatch(/绑定 CRAG|兑换|续费/)
 })
 
 test('defaults test prompt to hello and prefers Gemini 4 neon model when available', () => {

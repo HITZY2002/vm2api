@@ -84,20 +84,11 @@ impl GeminiPanel {
         self: &Arc<Self>,
         req: &PanelRequest,
         id: &str,
-        mut completed: Value,
+        completed: Value,
         owner: Option<String>,
         load_source: &str,
         import: Option<&Value>,
     ) -> Result<crate::answer::PanelAnswer, PanelError> {
-        if let Some(sub) = self.deps.subscription.as_ref()
-            && sub.ensure_environment_seat(id, &completed).await
-        {
-            completed = self
-                .deps
-                .host
-                .call("get", obj([("id", Value::from(id))]))
-                .await?;
-        }
         let actor = req.identity.actor();
         let import_email = import
             .and_then(|i| i.get("principal_email"))

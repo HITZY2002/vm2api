@@ -94,7 +94,7 @@ describe('panel route guard', () => {
   })
 
   it('stays quiet while preloading a link', async () => {
-    const options = await redirectOf(guard(client(TENANT), '/wrap', true))
+    const options = await redirectOf(guard(client(TENANT), '/settings', true))
     expect(options).toMatchObject({ to: '/vm' })
     expect(toastError).not.toHaveBeenCalled()
   })

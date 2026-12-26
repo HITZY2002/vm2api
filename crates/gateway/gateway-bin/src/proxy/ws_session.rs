@@ -4,8 +4,9 @@ use super::ws_codec::{
     codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
-    ws_extract_request_defaults, ws_frame_body_session_fields, ws_frame_body_session_id,
-    ws_http_error_to_frame, ws_previous_not_found, ws_upgrade_header_session_id,
+    ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
+    ws_frame_body_session_id, ws_previous_not_found, ws_rendered_error_frame, ws_retry_after,
+    ws_upgrade_header_session_id,
 };
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
@@ -33,6 +34,35 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
+
+async fn send_active_native_ping(socket: &mut WebSocket) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.send(WsMessage::Ping(Bytes::new())),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+// A native Responses stream may end on a truncated private UDS. A new
+// response.create cannot resolve a client still waiting for the old terminal.
+// Close only the selected Codex stream; normal interrupts have their own end.
+pub(super) fn native_ws_missing_terminal(
+    native_only: bool,
+    metadata: &ResponseMetadata,
+    selected_node: Option<&str>,
+    cancelled: bool,
+    observer: &WsTurnObserver,
+) -> bool {
+    native_only
+        && !cancelled
+        && observer.terminal.is_none()
+        && metadata.codex_owner.as_ref().is_some_and(|owner| {
+            !owner.node_key.is_empty() && selected_node == Some(owner.node_key.as_str())
+        })
+}
 
 async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = socket
@@ -615,6 +645,18 @@ async fn run_responses_ws_session(
             }
         }
 
+        // Keep only the callback bounds. Routing, policy, accounting and the next
+        // snapshot still see the entire connection-expanded history. A callback
+        // requires a successful local owner check below, including when the client
+        // implicitly refers to the latest turn on this socket.
+        let native_heartbeat = std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1");
+        let local_callback = if native_heartbeat && !is_warmup {
+            replay.local_previous_id(&body_map).and_then(|id| {
+                gateway_upstream::NativeWsCallback::capture(id, &body_map)
+            })
+        } else {
+            None
+        };
         let WsTurnReplayResolution {
             mut ws_chain_session_id,
             used_prev_store_fallback,
@@ -862,12 +904,20 @@ async fn run_responses_ws_session(
             device_id: device_id.clone(),
         };
 
-        let mut exec_fut = Box::pin(
-            dp.failover
-                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
-        );
+        let local_callback = local_callback.filter(|_| {
+            !used_prev_store_fallback && metadata.is_some()
+        });
+        let mut exec_fut = Box::pin(dp.failover.execute_unified_with_ws_context(
+            u_ctx, None, None, None, None, metadata, local_callback,
+            false,
+        ));
         let mut client_closed = false;
         let mut turn_cancelled = false;
+        // A native tool can buffer arguments for minutes. Use transport-only
+        // pings while the turn is active, without committing a synthetic reply.
+        let period = std::time::Duration::from_secs(15);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let exec_outcome = loop {
             tokio::select! {
                 biased;
@@ -891,6 +941,12 @@ async fn run_responses_ws_session(
                             client_closed = true;
                             break None;
                         }
+                    }
+                }
+                _ = tick.tick(), if native_heartbeat => {
+                    if !send_active_native_ping(&mut socket).await {
+                        client_closed = true;
+                        break None;
                     }
                 }
                 res = &mut exec_fut => {
@@ -979,6 +1035,12 @@ async fn run_responses_ws_session(
                         } => {
                             break;
                         }
+                        _ = tick.tick(), if native_heartbeat && !stream_cancelled => {
+                            if !send_active_native_ping(&mut socket).await {
+                                stream_closed = true;
+                                break;
+                            }
+                        }
                         maybe_chunk = stream_resp.body_rx.recv() => {
                             let Some(chunk) = maybe_chunk else {
                                 break;
@@ -1025,6 +1087,22 @@ async fn run_responses_ws_session(
                 if stream_closed {
                     break;
                 }
+                if native_ws_missing_terminal(
+                    native_heartbeat,
+                    &stream_resp.response_metadata,
+                    stream_resp.selected_node.as_deref(),
+                    stream_cancelled,
+                    &observer,
+                ) {
+                    // Do not fabricate a terminal, remember this response, or
+                    // replay the request. Let the peer decide how to recover.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        close_ws_with_code(&mut socket, 1011, "stream ended without terminal event"),
+                    )
+                    .await;
+                    break;
+                }
                 if stream_cancelled {
                     if let Some(end) = observer.interrupt() {
                         if socket.send(WsMessage::Text(end.into())).await.is_err() {
@@ -1051,8 +1129,7 @@ async fn run_responses_ws_session(
             }
             Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
                 drop(conc_permit);
-                let err_frame =
-                    ws_http_error_to_frame(rendered.status.as_u16(), &rendered.body).to_string();
+                let err_frame = ws_rendered_error_frame(&rendered).to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await
@@ -1075,7 +1152,7 @@ async fn run_responses_ws_session(
                 );
                 let err_frame =
                     if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
-                        ws_error_frame(
+                        let mut frame = ws_error_frame_value(
                             429,
                             "rate_limit_error",
                             "pool_overloaded",
@@ -1083,10 +1160,18 @@ async fn run_responses_ws_session(
                             None,
                             Some(json!({ "retry_after_sec": sec })),
                             None,
-                        )
+                        );
+                        ws_retry_after(&mut frame, Some(sec));
+                        frame.to_string()
                     } else {
+                        let is_queue_full = matches!(
+                            &sched_err,
+                            scheduler_proto::ScheduleError::PoolQueueFull { .. }
+                        );
                         let (status, err_type, code_str) = if is_model_unsupported {
                             (404u16, "invalid_request_error", "model_not_found")
+                        } else if is_queue_full {
+                            (429u16, "overloaded_error", "pool_capacity_exhausted")
                         } else {
                             let st = sched_err.http_status_code();
                             let ty = match st {
@@ -1097,10 +1182,11 @@ async fn run_responses_ws_session(
                             };
                             (st, ty, sched_err.code().as_str())
                         };
-                        let details = sched_err
+                        let retry = sched_err
                             .retry_after_sec()
-                            .map(|sec| json!({ "retry_after_sec": sec }));
-                        ws_error_frame(
+                            .or_else(|| is_queue_full.then_some(1));
+                        let details = retry.map(|sec| json!({ "retry_after_sec": sec }));
+                        let mut frame = ws_error_frame_value(
                             status,
                             err_type,
                             code_str,
@@ -1108,9 +1194,10 @@ async fn run_responses_ws_session(
                             None,
                             details,
                             None,
-                        )
-                    }
-                    .to_string();
+                        );
+                        ws_retry_after(&mut frame, retry);
+                        frame.to_string()
+                    };
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await

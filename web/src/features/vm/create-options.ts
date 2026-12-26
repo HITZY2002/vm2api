@@ -6,46 +6,30 @@ export const KERNELS = [
     name: 'Ubuntu 24.04',
     base: 'kin-os/ubuntu:24.04',
     size: '标准机',
-    feats: ['LTS', 'apt', 'cli-hop wrap/crag', 'host-net'],
+    feats: ['LTS', 'apt'],
   },
   {
     id: 'debian-12',
     name: 'Debian 12',
     base: 'kin-os/debian:12',
     size: '标准机',
-    feats: ['glibc', 'apt', 'cli-hop wrap/crag', 'host-net'],
+    feats: ['稳定版', 'apt'],
   },
   {
     id: 'archlinux',
     name: 'Arch Linux',
     base: 'kin-os/arch:latest',
     size: '标准机',
-    feats: ['rolling', 'pacman', 'cli-hop wrap/crag', 'host-net'],
+    feats: ['滚动更新', 'pacman'],
   },
   {
     id: 'fedora-41',
     name: 'Fedora 41',
     base: 'kin-os/fedora:41',
     size: '标准机',
-    feats: ['dnf', 'glibc', 'cli-hop wrap/crag', 'host-net'],
-  },
-  {
-    id: 'crag-debian13',
-    name: 'CRAG Debian 13',
-    base: 'kin-os/debian:13-baked',
-    size: 'CRAG 专用机',
-    feats: ['Debian 13', '使用会占用 CRAG 槽位', 'RO 共享仓', 'KVM EROFS'],
+    feats: ['dnf', 'glibc'],
   },
 ]
-
-export const CRAG_DEBIAN13_SLOT_NOTICE =
-  '使用会占用 CRAG 槽位：该系统仅支持 CRAG 推理数据面，开机启用后占用 1 个 CRAG 授权槽位；授权额度不足时可先创建为已停止待激活。'
-
-export function isCragDebian13Kernel(id?: string | null): boolean {
-  const raw = String(id || '').trim()
-  return raw === 'crag-debian13' || raw === 'debian-13'
-}
-
 export type KernelProfile = {
   id: string
   name: string
@@ -56,11 +40,10 @@ export type KernelProfile = {
 
 export function kernelProfile(id?: string | null): KernelProfile | null {
   const raw = String(id || '').trim()
-  const k = raw === 'debian-13' ? 'crag-debian13' : raw
-  const known = KERNELS.find((x) => x.id === k)
+  const known = KERNELS.find((x) => x.id === raw)
   if (known) return known
   if (!raw) return null
-  return { id: raw, name: raw, base: '', size: '', feats: ['自定义内核'] }
+  return { id: raw, name: raw, base: '', size: '', feats: ['历史镜像'] }
 }
 
 /**

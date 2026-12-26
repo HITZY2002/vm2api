@@ -535,8 +535,6 @@ impl EngineSlotRuntime {
             return json!({ "ok": false, "status": 503, "code": SLOT_RUNTIME_UNWIRED });
         };
         let mut v = val(vm);
-        let sub = host.subscription.clone();
-        let bind = opts.bind_subscription;
         let desired = v.clone();
         let attach = crate::cp_wire::inference::AttachOpts {
             allow_missing_credential: opts.allow_missing_credential,
@@ -627,26 +625,29 @@ impl EngineSlotRuntime {
             }
             out
         };
-        admitted(host, &sub, &desired, bind, run).await
+        admitted(host, &desired, run).await
     }
 }
 
-/// `withCragRuntimeAdmission` (slot-runtime-admission.mjs:16): only a slot whose resolved data
-/// plane is CRAG goes through the subscription's runtime admission.
+/// Old records may still name a retired execution mode. Refuse them before
+/// starting a container. Codex records resolve independently of this setting.
 async fn admitted<F: std::future::Future<Output = Value>>(
     host: &HostPlane,
-    sub: &vm2_crag::subscription::HostSubscription,
     vm: &Value,
-    bind: bool,
     run: F,
 ) -> Value {
-    let crag =
-        vm2_slot::engine::resolve_kernel_dataplane(&from_serde(vm), &from_serde(&(host.routing)()))
-            == Some("crag");
-    if !crag {
-        return run.await;
+    if host.env.native_only()
+        && let Err((code, error)) = vm2_slot::kind::native_slot_check(&from_serde(vm), false)
+    {
+        return json!({ "ok": false, "status": 409, "code": code, "error": error });
     }
-    sub.with_runtime_admission(vm, false, bind, || run).await
+    if vm2_slot::engine::resolve_kernel_dataplane(&from_serde(vm), &from_serde(&(host.routing)()))
+        == Some("crag")
+    {
+        return json!({ "ok": false, "status": 410, "code": "dataplane_retired",
+            "error": "This slot requires an execution mode unavailable in this build." });
+    }
+    run.await
 }
 
 impl SlotRuntime for EngineSlotRuntime {
@@ -851,7 +852,7 @@ impl SlotRuntime for EngineSlotRuntime {
                 }
                 out
             };
-            let r = admitted(host, &host.subscription, &desired, false, run).await;
+            let r = admitted(host, &desired, run).await;
             Reloaded {
                 ok: r["ok"] == true,
                 code: r["code"].as_str().map(str::to_owned),
@@ -905,26 +906,7 @@ impl SlotRuntime for EngineSlotRuntime {
                     return n.destroy(vm, reclaim_seat).await;
                 }
             }
-            let r = match (reclaim_seat, self.host.get()) {
-                (true, Some(host)) => {
-                    let cb =
-                        vm2_kernelops::teardown::destroy_callback(self.engine.clone(), v.clone());
-                    match host.subscription.teardown(&v, cb).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return Destroy {
-                                ok: false,
-                                http_status: Some(e.status.unwrap_or(500)),
-                                code: Some(e.code),
-                                error: Some(e.message),
-                                action: String::new(),
-                                reclaim_pending: false,
-                            };
-                        }
-                    }
-                }
-                _ => vm2_kernelops::teardown::destroy_confirmed(self.engine.as_ref(), &v).await,
-            };
+            let r = vm2_kernelops::teardown::destroy_confirmed(self.engine.as_ref(), &v).await;
             let ok = r.ok && r.teardown_confirmed;
             Destroy {
                 ok,
@@ -950,16 +932,8 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
-    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
-        Box::pin(async move {
-            let Some(host) = self.host.get() else {
-                return;
-            };
-            let id = s(&val(vm), "id");
-            if let Err(e) = host.subscription.release_stopped_seat(&id).await {
-                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "stopped slot seat not released yet");
-            }
-        })
+    fn release_stopped_seat<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, ()> {
+        Box::pin(async move {})
     }
 
     /// `diagnoseSlotServices`: the container and the kernel's authenticated `/health`.
@@ -1088,11 +1062,7 @@ impl SlotRuntime for EngineSlotRuntime {
         .unwrap_or("")
         .to_owned();
         let r = host.license.check_license(&v, &dp, true);
-        // A slot whose seat was released by its stop takes one again in the start admission.
-        let rebinds = r["code"]
-            .as_str()
-            .is_some_and(|c| host.subscription.rebinds_on_start(&s(&v, "id"), c));
-        if r.get("ok") == Some(&Value::Bool(false)) && !rebinds {
+        if r.get("ok") == Some(&Value::Bool(false)) {
             return Err(StepError::new(
                 r["status"].as_u64().map_or(409, |n| n as u16),
                 r["code"].as_str().unwrap_or("crag_license_required"),

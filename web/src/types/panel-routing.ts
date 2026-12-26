@@ -474,7 +474,6 @@ export type NotifyEvents = {
   server_resource_high?: boolean
   subscription_expiring?: boolean
   api_key_expiring?: boolean
-  crag_license_expiring?: boolean
 }
 
 export type NotifyQuietHoursConfig = {
@@ -504,7 +503,6 @@ export type NotifyThresholdsConfig = {
   disk_pct: number
   subscription_expiry_warn_days?: number
   api_key_expiry_warn_days?: number
-  crag_license_expiry_warn_days?: number
 }
 
 export type NotifyReportSchedule = {

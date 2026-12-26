@@ -165,7 +165,6 @@ const EVENTS: readonly [keyof NotifyEvents, string][] = [
   ['server_resource_high', '服务器资源紧张'],
   ['subscription_expiring', '账号订阅快到期'],
   ['api_key_expiring', 'API Key 快到期'],
-  ['crag_license_expiring', 'CRAG 授权快到期'],
   ['digest', '定期汇总'],
 ]
 

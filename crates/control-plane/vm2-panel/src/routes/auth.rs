@@ -8,6 +8,7 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/2fa/enable").done(),
     post("/api/panel/2fa/recovery").done(),
     post("/api/panel/2fa/setup").done(),
+    post("/api/panel/auth/sub2api-sso").public().done(),
     post("/api/panel/login").public().done(),
     post("/api/panel/login/totp").public().done(),
     post("/api/panel/logout").public().done(),

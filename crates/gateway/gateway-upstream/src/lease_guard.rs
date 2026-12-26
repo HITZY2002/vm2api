@@ -87,6 +87,13 @@ impl LeaseGuard {
         quota_headers: Option<QuotaHeaders>,
         retry_after_sec: Option<u64>,
     ) -> (Option<QuotaHeaders>, Option<u64>) {
+        // A native limit already reconciled against the latest account sample
+        // must not be downgraded by an older frame from this request.
+        if quota_headers.as_ref().is_some_and(|q| q.skip_live_telemetry
+            && (q.rejected_5h || q.rejected_7d) && q.resets_at_ms.is_some())
+        {
+            return (quota_headers, retry_after_sec);
+        }
         let Some(obs) = self.frame_observation() else {
             return (quota_headers, retry_after_sec);
         };

@@ -185,13 +185,10 @@ export function GeminiTestPanel({
         : !environment.proxy_id || environment.proxy_ready === false
           ? '请在「代理」绑定可用的 SOCKS5 / HTTP 代理。'
           : null
-  const licenseBlocked =
-    !unavailable &&
-    isOAuth &&
-    environment.crag_license &&
-    environment.crag_license.valid === false
-      ? '请先在「账号」绑定 CRAGGemini 订阅授权名额，再发起 OAuth 测试对话。'
-      : null
+  const retiredRuntime = !unavailable && isOAuth && environment.crag_license &&
+    (environment.crag_license.seat_required || environment.crag_license.valid === false)
+    ? '旧运行组件已退役，无法使用该环境测试对话。'
+    : null
   const pull = useGeminiMutation({
     mutationFn: () =>
       api<GeminiEnvironment>(`${resource}/models`, { method: 'POST' }),
@@ -234,7 +231,7 @@ export function GeminiTestPanel({
   const inputDisabled = busy || !!unavailable
   const startDisabled =
     inputDisabled ||
-    Boolean(licenseBlocked) ||
+    Boolean(retiredRuntime) ||
     !selected ||
     !trimmedPrompt ||
     promptTooLong
@@ -267,9 +264,9 @@ export function GeminiTestPanel({
                 ? '使用当前环境的 Google OAuth 授权与绑定代理发起真实测试对话，验证凭证、代理出口与模型可用性（会消耗少量配额）。'
                 : '使用当前环境的 Gemini API Key 与绑定代理发起真实测试对话，验证密钥权限、代理出口与模型可用性（会消耗少量配额）。'}
             </p>
-            {unavailable || licenseBlocked ? (
+      {unavailable || retiredRuntime ? (
               <p role='status' className='text-sm text-muted-foreground'>
-                {unavailable || licenseBlocked}
+          {unavailable || retiredRuntime}
               </p>
             ) : null}
             {eligibilityNotice ? (

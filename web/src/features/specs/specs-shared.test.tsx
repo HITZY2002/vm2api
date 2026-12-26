@@ -166,23 +166,17 @@ function render(role: 'admin' | 'user' | 'super') {
   return { html, qc }
 }
 
-describe('SpecsPage by role (shared store)', () => {
+describe('SpecsPage role boundaries', () => {
   beforeEach(() => apiMock.mockReset())
 
   it.each(['user', 'super'] as const)(
-    '%s sees and edits the shared sections without touching /routing',
+    '%s sees the Docker summary without touching /routing',
     (role) => {
       const { html, qc } = render(role)
-      expect(html).toContain('自定义规格（全员共享）')
-      expect(html).toContain('共享真机数据库')
-      expect(html).toContain('Alice 的 Air')
-      expect(html).toContain('共 3 条模板')
-      // Everyone may change the shared items: no read-only markers, no share toggle.
-      expect(html).toContain('编辑')
-      expect(html).not.toContain('只读')
-      expect(html).not.toContain('共享给所有用户')
-      // The admin-only defaults form is neither rendered nor queried.
-      expect(html).not.toContain('默认形态')
+      expect(html).toContain('独立 Docker 容器')
+      expect(html).toContain('默认规格由管理员设置')
+      expect(html).not.toContain('默认规格配置')
+      expect(html).not.toContain('自定义规格（全员共享）')
       expect(qc.getQueryCache().find({ queryKey: ['panel', 'routing'] })).toBe(
         undefined
       )
@@ -196,11 +190,12 @@ describe('SpecsPage by role (shared store)', () => {
     }
   )
 
-  it('admin gets the global defaults plus the same shared sections', () => {
+  it('admin gets local Docker defaults without the legacy hardware editors', () => {
     const { html } = render('admin')
-    expect(html).toContain('默认形态')
-    expect(html).toContain('自定义规格（全员共享）')
-    expect(html).toContain('共享真机数据库')
+    expect(html).toContain('默认规格配置')
+    expect(html).toContain('官方 Codex App Server')
+    expect(html).toContain('本机独立 Docker 容器')
+    expect(html).not.toContain('共享真机数据库')
   })
 })
 

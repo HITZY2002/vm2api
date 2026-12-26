@@ -85,7 +85,7 @@ done
 # setuid/userns sandbox is unavailable; the container is the isolation boundary.
 supervise chromium chromium --no-sandbox --disable-dev-shm-usage --disable-gpu \
   --no-first-run --no-default-browser-check --start-maximized --password-store=basic \
-  --user-data-dir="$PROFILE" &
+  --user-data-dir="$PROFILE" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 &
 # X11VNC_AVOID_WINDOWS=never: since 0.9.9 x11vnc defers creating its own
 # windows until 8 seconds after the last viewer has gone away (and never
 # before the first viewer connects), so as not to be killed by display

@@ -1,11 +1,12 @@
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
-import { accountUsable, vmCredDead } from '@/lib/vm-status'
+import { accountUsable, hasQualityRestriction, vmCredDead } from '@/lib/vm-status'
 import { geminiResource } from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import {
   clearVmRestriction,
+  qualityHint,
   restrictionTitle,
 } from '@/features/vm/clear-restriction'
 import {
@@ -37,7 +38,12 @@ export function partitionBatchTargets(
   for (const vm of selected) {
     if (action === 'recover') {
       if (restrictionTitle(vm) != null) eligible.push(vm)
-      else skipped.push({ vm, reason: '当前无冷却或熔断' })
+      else {
+        skipped.push({
+          vm,
+          reason: hasQualityRestriction(vm) ? qualityHint : '当前无冷却或熔断',
+        })
+      }
       continue
     }
     if (action === 'enable') {
@@ -244,7 +250,7 @@ function deleteWarningOf(
   if (!result) return undefined
   const notes = [
     result.reclaim_pending &&
-      'CRAG 绑定额度待回收确认；旧订阅需先启用槽位回收。',
+      '旧版本的资源回收尚未确认，请检查删除结果。',
     result.remote_teardown === 'skipped' &&
       '节点不可达，节点上的容器没有清理。',
   ].filter(Boolean)

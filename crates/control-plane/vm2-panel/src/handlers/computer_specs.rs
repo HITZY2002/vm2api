@@ -375,7 +375,6 @@ mod tests {
             role: Some(role.into()),
             user_id: Some(user_id.into()),
             vm_create_quota: None,
-            buyer_owner: None,
             token: String::new(),
         }
     }

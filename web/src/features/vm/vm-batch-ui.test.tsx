@@ -3,11 +3,16 @@ import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { hasQualityRestriction } from '@/lib/vm-status'
 import {
   clearVmRestriction,
+  qualityHint,
   recoverCopy,
+  recoveryDescription,
+  recoveryHint,
   restrictionTitle,
 } from './clear-restriction'
+import { partitionBatchTargets, quickSelectIds } from './vm-batch-model'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-selection'
 import { VmBriefList } from './vm-brief-list'
@@ -49,6 +54,96 @@ function wrap(node: React.ReactNode) {
 }
 
 describe('VM batch UI components', () => {
+  const manual: Vm = {
+    id: 'gpt-slot-12',
+    platform: 'openai',
+    has_token: true,
+    schedule_state: 'restricted',
+    openai_degradation: {
+      restricted: true,
+      manual_hold: true,
+      status: 'degraded',
+      consecutive_degraded: 2,
+    },
+  }
+
+  it('skips quality-only holds on single and batch recovery without sending a write', async () => {
+    const request = vi.mocked(api)
+    request.mockReset()
+    const flagged: Vm = {
+      ...manual,
+      id: 'flag',
+      openai_degradation: null,
+      restricted: true,
+      restrict_reasons: ['openai_degraded'],
+    }
+    for (const vm of [manual, flagged]) {
+      expect(restrictionTitle(vm)).toBeNull()
+      expect(recoveryHint(vm)).toContain('手动恢复')
+      await expect(clearVmRestriction(vm)).rejects.toThrow(qualityHint)
+    }
+    expect(request).not.toHaveBeenCalled()
+    const slots = [manual, flagged, sampleVms[0]]
+    expect(quickSelectIds(slots, 'restricted')).toEqual([sampleVms[0].id])
+    expect(partitionBatchTargets('recover', slots)).toEqual({
+      eligible: [sampleVms[0]],
+      skipped: [manual, flagged].map((vm) => ({ vm, reason: qualityHint })),
+    })
+    const html = wrap(
+      <VmBatchBar
+        visibleVms={slots}
+        selectedVms={slots}
+        hiddenSelectedCount={0}
+        perms={batchActionPermissions('admin')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(html).toContain('恢复状态 (1)')
+    expect(html).toContain(qualityHint)
+  })
+
+  it('clears runtime cooldowns without calling plugin recovery on mixed holds', async () => {
+    const request = vi.mocked(api)
+    request.mockReset()
+    request.mockResolvedValue({ ok: true })
+    const vm = { ...manual, cooldown_until: Date.now() + 60_000 }
+    expect(partitionBatchTargets('recover', [vm]).eligible).toEqual([vm])
+    expect(recoveryDescription(vm)).toContain('保留质量限制')
+    expect(recoveryDescription(vm, true)).toContain('本地封禁标记')
+    await clearVmRestriction(vm)
+    expect(request.mock.calls).toEqual([
+      ['/api/panel/vms/gpt-slot-12/cooldown/clear', { method: 'POST', body: '{}' }],
+    ])
+    expect(restrictionTitle({ ...vm, cooldown_until: Date.now() - 1 })).toBeNull()
+  })
+
+  it('keeps active health cooldowns actionable and ignores expired or inconclusive evidence', () => {
+    const vm: Vm = {
+      ...manual,
+      health_verdict: {
+        credential: { kind: 'valid' },
+        path: { kind: 'ok' },
+        capacity: [{ kind: 'overloaded', until_ms: Date.now() + 60_000 }],
+        schedulability: { kind: 'eligible' },
+        findings: [],
+      },
+    }
+    expect(restrictionTitle(vm)).toBe('额度或负载冷却中')
+    vm.health_verdict!.capacity = [{ kind: 'overloaded', until_ms: 1 }]
+    expect(restrictionTitle(vm)).toBeNull()
+    const hint: Vm = {
+      ...manual,
+      schedule_state: 'on',
+      openai_degradation: { status: 'degraded', consecutive_degraded: 3 },
+    }
+    expect(hasQualityRestriction(hint)).toBe(false)
+    expect(restrictionTitle(hint)).toBeNull()
+    expect(recoveryDescription(hint)).not.toContain('手动恢复')
+  })
+
   it('recovers kernel faults before clearing cooldown and circuit, without rebooting ordinary cooldowns', async () => {
     const request = vi.mocked(api)
     request.mockReset()
@@ -257,28 +352,25 @@ describe('VM batch UI components', () => {
     ).toBe('代理受限中')
   })
 
-  it('says 解除受限 for degradation-restricted accounts and keeps the cooldown copy otherwise', () => {
+  it('keeps plugin restrictions on runtime recovery and offers a model recheck on Gemini', () => {
     const degraded: Vm['openai_degradation'] = {
       status: 'degraded',
       consecutive_degraded: 3,
       restricted: true,
     }
     const only = recoverCopy({ id: 'codex-1', openai_degradation: degraded })
-    expect(only.title).toBe('解除受限')
-    expect(only.confirmText).toBe('解除受限')
-    expect(only.done).toBe('已解除受限')
-    expect(only.desc).toContain('重新接普通请求')
-    expect(only.desc).toContain('再次受限')
-    expect(only.desc).not.toContain('冷却')
+    expect(only.title).toBe('清除冷却 / 熔断')
+    expect(only.desc).toContain('手动恢复')
+    expect(only.done).not.toContain('解除受限')
 
     const withCooldown = recoverCopy({
       id: 'codex-2',
       openai_degradation: degraded,
       cooldown_until: Date.now() + 60_000,
     })
-    expect(withCooldown.title).toBe('解除受限')
-    expect(withCooldown.desc).toContain('冷却 / 熔断也会一并清除')
-    expect(withCooldown.done).toBe('已解除受限，并清除冷却 / 熔断')
+    expect(withCooldown.title).toBe('清除冷却 / 熔断')
+    expect(withCooldown.desc).toContain('保留质量限制')
+    expect(withCooldown.done).toContain('保留质量限制')
 
     const withCircuit = recoverCopy({
       id: 'codex-3',
@@ -291,7 +383,7 @@ describe('VM batch UI components', () => {
         open_ms: 60_000,
       },
     })
-    expect(withCircuit.desc).toContain('冷却 / 熔断也会一并清除')
+    expect(withCircuit.desc).toContain('保留质量限制')
 
     const cooled = recoverCopy({
       id: 'codex-4',

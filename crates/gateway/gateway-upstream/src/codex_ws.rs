@@ -89,7 +89,9 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        let _ = self.tx.send(true);
+        // Cancellation is sticky even between polls, when cancelled() holds
+        // no watch receiver. Sender::send would silently lose that signal.
+        self.tx.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {

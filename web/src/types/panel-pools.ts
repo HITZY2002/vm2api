@@ -129,6 +129,8 @@ export type SchedulerPoolMemberInput = {
 export type SchedulerPoolMetrics = {
   total_members?: number
   healthy_members?: number
+  available_members?: number
+  restricted_members?: number
   active_members?: number
   inflight?: number
   max_concurrency?: number
@@ -197,6 +199,8 @@ export type SchedulerPool = {
   // Flat summary aliases (tolerant of backend variations)
   total_members?: number
   healthy_members?: number
+  available_members?: number
+  restricted_members?: number
   inflight?: number
   max_concurrency?: number
   bound_keys_count?: number

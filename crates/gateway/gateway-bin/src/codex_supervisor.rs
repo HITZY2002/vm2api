@@ -45,11 +45,7 @@ use self::config::{
 };
 #[cfg(test)]
 use self::config::{local_egress_proxy_url_from, looks_like_uuid};
-pub use self::selection::{
-    CODEX_KERNEL_BIN, CodexKernelSelectionState, bundled_codex_kernel_path, codex_kernel_bin_path,
-    codex_maintenance_dir, codex_maintenance_supported, codex_selection_path, installed_codex_path,
-    is_codex_digest, selected_codex_kernel_state, write_codex_selection,
-};
+pub use self::selection::{CODEX_KERNEL_BIN, codex_kernel_bin_path};
 
 // ============================================================================
 // Constants & Selection (`codex-kernel-selection.mjs`)
@@ -2445,6 +2441,10 @@ impl CodexKernelSupervisor {
         vm: &Value,
         routing: &Value,
     ) -> Result<CodexKernelHandle, String> {
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1") {
+            vm2_slot::kind::native_slot_check(&vm2_slot::json_bridge::from_serde(vm), false)
+                .map_err(|(code, message)| format!("{code}: {message}"))?;
+        }
         let vm_id = vm
             .get("id")
             .and_then(Value::as_str)

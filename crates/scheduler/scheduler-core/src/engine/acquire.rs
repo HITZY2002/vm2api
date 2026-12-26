@@ -1815,6 +1815,8 @@ impl SchedulerEngine {
                     }
                 }
                 let strategy = cur_pool.intra_tier_strategy.canonical();
+                let prefer_degraded_for_images = req.protocol == "openai.images"
+                    && snap.raw.codex_quota.prefer_degraded_for_images;
                 let mut skip_machine_stage = session_gate_overflow_node.is_some();
                 let mut preserve_machine_home =
                     is_downgraded || session_gate_overflow_node.is_some();
@@ -1949,6 +1951,16 @@ impl SchedulerEngine {
                                         && p.restricted_band == 0
                                         && p.metrics.has_free_slot()
                                 });
+                            let borrow_degraded_for_image = prefer_degraded_for_images
+                                && !(cand.node_type == NodeType::CodexVm
+                                    && cand.openai_degraded_restricted)
+                                && admitted.iter().any(|p| {
+                                    p.node_key != cand.node_key
+                                        && p.node_type == NodeType::CodexVm
+                                        && p.openai_degraded_restricted
+                                        && p.restricted_band == 0
+                                        && p.metrics.has_free_slot()
+                                });
                             // R7: quality escape (voluntary, checked before trying the L1 node,
                             // like sub2api) unless an existing migration or session-gate overflow
                             // already leaves/borrows it, the session is in escape cooldown, or the
@@ -1979,7 +1991,11 @@ impl SchedulerEngine {
                                     &self.quality,
                                 )
                             };
-                            if migrate_off_429_sink || migrate_off_standby {
+                            if borrow_degraded_for_image {
+                                borrow_session_pin = true;
+                                skip_machine_stage = true;
+                                spill_exclude.push(cand.node_key.clone());
+                            } else if migrate_off_429_sink || migrate_off_standby {
                                 if !dry_run {
                                     self.release_l1_for_switch(
                                         &s_key,
@@ -2076,13 +2092,14 @@ impl SchedulerEngine {
                                             AffinityWhy::SessionNodeUnavailable,
                                             &home_node_key,
                                         );
-                                        let ranked_peers = tier_rank::rank_candidates_with_context(
+                                        let ranked_peers = tier_rank::rank_candidates_with_policy(
                                             cur_pool,
                                             &escape_peers,
                                             &self.swrr_states,
                                             machine_home_node_key.as_ref(),
                                             &occupancy,
                                             Some(&mut peer_explain),
+                                            prefer_degraded_for_images,
                                         );
                                         for peer in ranked_peers {
                                             if !dry_run
@@ -2611,13 +2628,14 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
-                let mut ranked = tier_rank::rank_candidates_with_context(
+                let mut ranked = tier_rank::rank_candidates_with_policy(
                     cur_pool,
                     &eligible,
                     &self.swrr_states,
                     machine_home_node_key.as_ref(),
                     &occupancy,
                     Some(&mut explain),
+                    prefer_degraded_for_images,
                 );
 
                 // An unscoped 008 hint can only break ties among eligible peers.
@@ -2649,13 +2667,19 @@ impl SchedulerEngine {
                     let first = ranked[tier_start];
                     let group_key = (
                         first.restricted_band,
+                        tier_rank::degraded_image_rank(first, prefer_degraded_for_images),
                         first.member_role,
                         first.effective_weight_tier,
                     );
                     let mut tier_end = tier_start + 1;
                     while tier_end < ranked.len() {
                         let c = ranked[tier_end];
-                        if (c.restricted_band, c.member_role, c.effective_weight_tier) != group_key
+                        if (
+                            c.restricted_band,
+                            tier_rank::degraded_image_rank(c, prefer_degraded_for_images),
+                            c.member_role,
+                            c.effective_weight_tier,
+                        ) != group_key
                         {
                             break;
                         }

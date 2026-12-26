@@ -2,7 +2,6 @@
 //!
 //! | Node | job | cadence |
 //! |---|---|---|
-//! | `maintainGeminiSub` (subscription recover + expired-quota refresh) | `gemini_subscription_maintain` | 15 s, first run at activation |
 //! | `warmGemini` (`warmGeminiEnvironments` + scheduler reconcile) | `gemini_prewarm` | 30 s, first run at activation |
 //! | `runStartupGeminiWarm` (bounded retries 5/10/20 s until the host lists environments) | inside `gemini_prewarm` | once per activation |
 //! | `checkGemini` (`checkGeminiAccounts`) | `gemini_account_check` | 60 s, first run one period after activation |
@@ -32,16 +31,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use vm2_jobs::{JobCtx, JobFuture, JobOutcome, JobRunner, JobSpec};
 
-pub const SUBSCRIPTION_EVERY: Duration = Duration::from_secs(15);
 pub const PREWARM_EVERY: Duration = Duration::from_secs(30);
 pub const ACCOUNT_CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const USAGE_PROBE_TICK: Duration = Duration::from_secs(1);
 pub const STARTUP_RETRY_DELAYS_MS: [u64; 3] = [5_000, 10_000, 20_000];
 
-/// Jobs Node runs once right at leader activation (`maintainGeminiSub()` after `setInterval`):
-/// integration calls `JobRunner::trigger` for these from its activation hook. Prewarm and the
-/// usage-probe driver tick every second and detect activation themselves.
-pub const ACTIVATION_JOBS: &[&str] = &["gemini_subscription_maintain"];
 
 fn obj(entries: Vec<(&str, Value)>) -> Value {
     let mut m = Map::new();
@@ -804,17 +798,6 @@ fn probe_err(e: PanelError) -> ProbeError {
     }
 }
 
-/// The Gemini CRAG subscription as the maintenance job drives it.
-#[async_trait]
-pub trait SubscriptionMaintenance: Send + Sync {
-    fn has_sync_pending(&self) -> bool;
-    fn has_deferred_releases(&self) -> bool;
-    async fn recover(&self) -> Result<(), PanelError>;
-    async fn refresh_expired_entitlement(&self) -> Result<(), PanelError>;
-    /// Seats for the bound Google OAuth environments that lack one.
-    async fn reconcile_seats(&self) -> Result<(), PanelError>;
-}
-
 /// Prewarm's startup retry state (`runStartupGeminiWarm`'s bounded retries).
 #[derive(Default)]
 struct StartupWarm {
@@ -829,32 +812,9 @@ struct StartupWarm {
 pub fn register(
     runner: &Arc<JobRunner>,
     bg: Background,
-    subscription: Option<Arc<dyn SubscriptionMaintenance>>,
     monitor: Arc<UsageProbeMonitor>,
     crs_mock: bool,
 ) {
-    if let Some(sub) = subscription {
-        runner.register(
-            JobSpec::leader("gemini_subscription_maintain", SUBSCRIPTION_EVERY)
-                .initial_delay(Duration::ZERO)
-                .timeout(Duration::from_secs(120)),
-            move |_ctx: JobCtx| -> JobFuture {
-                let sub = sub.clone();
-                Box::pin(async move {
-                    if (sub.has_sync_pending() || sub.has_deferred_releases()) && sub.recover().await.is_err() {
-                        tracing::warn!(target: "crag-gemini-subscription", "background sync-pending recovery deferred");
-                    }
-                    if sub.refresh_expired_entitlement().await.is_err() {
-                        tracing::warn!(target: "crag-gemini-subscription", "expired quota refresh deferred");
-                    }
-                    if let Err(e) = sub.reconcile_seats().await {
-                        tracing::warn!(target: "crag-gemini-subscription", code = e.code(), "environment seats not reconciled");
-                    }
-                    Ok(JobOutcome::Done)
-                })
-            },
-        );
-    }
     if crs_mock {
         return;
     }

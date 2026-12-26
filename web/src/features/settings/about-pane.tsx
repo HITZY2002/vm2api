@@ -16,8 +16,9 @@ import {
   type ChangelogEntry,
   type ReleaseStatus,
 } from '@/features/settings/queries'
-import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 
+const upstreamBuild = import.meta.env.VITE_VM2_UPSTREAM as string | undefined
+const localUpgrade = 'git pull && docker compose up -d --build'
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
 
@@ -38,6 +39,9 @@ export function AboutPane() {
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
   const data = version.data
+  const upgradeCommand = upstreamBuild
+    ? localUpgrade
+    : data?.upgrade_command || DEFAULT_UPGRADE_COMMAND
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
   // A 502 / dropped connection while the control plane restarts is expected, but only for a while: `upgradeTarget`
   // is cleared only when the backend answers again, so a control plane that never comes back would otherwise be
@@ -218,11 +222,6 @@ export function AboutPane() {
               </AlertDescription>
             </Alert>
           ) : null}
-          {!updateRunning &&
-          (data?.upgrade?.state === 'succeeded' ||
-            data?.upgrade?.state === 'failed') ? (
-            <GeminiHostUpgradeNotice />
-          ) : null}
           {data?.needs_wrap_cli_sync ? (
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
@@ -250,23 +249,29 @@ export function AboutPane() {
 
       <Card>
         <CardHeader>
-          <CardTitle>一键更新</CardTitle>
+          <CardTitle>{upstreamBuild ? '保留定制更新' : '一键更新'}</CardTitle>
         </CardHeader>
         <CardContent className='space-y-3'>
           <p className='text-sm text-muted-foreground'>
+            {upstreamBuild ? (
+              <>上游正式版 · <code>{upstreamBuild}</code>。在服务器上执行下方命令。系统会在独立目录合并更新并运行测试，验证通过后才替换主服务。</>
+            ) : (
+              <>
             在宿主机执行。保留 .env / vms / data。本地槽同步 kernel 与
             CLI；集群槽按同一份 kernel、cli-node 与 kin-egress
             重建镜像并换容器，不改凭证和指纹。
+              </>
+            )}
           </p>
           <pre className='overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs'>
-            {data?.upgrade_command || DEFAULT_UPGRADE_COMMAND}
+            {upgradeCommand}
           </pre>
           <div className='flex flex-wrap gap-2'>
             <Button
               size='sm'
               variant='outline'
               onClick={async () => {
-                const command = data?.upgrade_command || DEFAULT_UPGRADE_COMMAND
+                const command = upgradeCommand
                 const ok = await copyText(command)
                 if (ok) toast.success('已复制')
                 else toast.error('复制失败')
@@ -275,7 +280,7 @@ export function AboutPane() {
               <Copy aria-hidden='true' />
               复制命令
             </Button>
-            <Button
+            {!upstreamBuild && <Button
               size='sm'
               disabled={
                 checkFailed ||
@@ -287,13 +292,15 @@ export function AboutPane() {
             >
               <ArrowUpCircle />
               从面板发起
-            </Button>
+            </Button>}
           </div>
           <p className='text-xs text-muted-foreground'>
-            提示：镜像安装下「从面板发起」仅替换控制面镜像，不更新{' '}
+            {upstreamBuild
+              ? '遇到代码冲突或数据库结构变化时会停止发布。直接安装官方镜像会覆盖定制功能。'
+              : <>提示：镜像安装下「从面板发起」仅替换控制面镜像，不更新{' '}
             <code className='font-mono'>docker-compose.yml</code>
             ，重启期间短暂 502
-            属正常现象。若刚发版镜像尚未就绪或跨版本新增了依赖服务，请在宿主机执行上方一键命令。
+            属正常现象。若刚发版镜像尚未就绪或跨版本新增了依赖服务，请在宿主机执行上方一键命令。</>}
           </p>
         </CardContent>
       </Card>

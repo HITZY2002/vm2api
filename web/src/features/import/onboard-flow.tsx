@@ -5,11 +5,9 @@ import type { Vm } from '@/types/panel-vm'
 import { Check, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { credTypeOf } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import { cn } from '@/lib/utils'
-import { isCodexVm, isHostRuntimeVm, vmHasAccount } from '@/lib/vm-kind'
-import { siwcTone } from '@/lib/vm-status'
+import { isHostRuntimeVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
@@ -17,12 +15,7 @@ import { StatusMark } from '@/components/status-mark'
 import { JumpBar } from '@/features/mobile/jump-bar'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
-import { routingQueryOptions } from '@/features/settings/queries'
-import {
-  CRAG_DEBIAN13_SLOT_NOTICE,
-  isCragDebian13Kernel,
-  kernelProfile,
-} from '@/features/vm/create-options'
+import { kernelProfile } from '@/features/vm/create-options'
 import {
   CreateVmForm,
   SpecSheet,
@@ -31,23 +24,16 @@ import {
   useCreateVmDraft,
   type SpecRow,
 } from '@/features/vm/create-vm-form'
+import { CredentialPanel } from '@/features/vm/credential-panel'
 import {
-  CredentialPanel,
-  type CommitResult,
-} from '@/features/vm/credential-panel'
+  availableForOnboarding,
+  localCodexDocker,
+} from '@/features/vm/dataplane-contract'
 import { runtimeTypeOf } from '@/features/vm/machine-spec'
 import { NodeChip } from '@/features/vm/node-chip'
-import {
-  OfficialCcFacts,
-  OfficialCcTrack,
-  officialCcErrorHint,
-  officialCcStepLabel,
-} from '@/features/vm/official-cc-card'
-import { officialCcBootstrapQueryOptions } from '@/features/vm/queries'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ImportProxyStep } from './import-proxy-step'
 
-type Bootstrap = { scheduled?: boolean; reason?: string } | null
 type Source = 'new' | 'existing'
 
 const STEPS = [
@@ -64,28 +50,6 @@ function canImportOauth(vm: Vm | null): boolean {
   return !!(vm.proxy?.host || vm.proxy_id)
 }
 
-function bootstrapOk(bs: Bootstrap) {
-  if (!bs) return false
-  if (bs.scheduled) return true
-  return bs.reason === 'already_initialized'
-}
-
-function bootstrapReason(bs: Bootstrap) {
-  const reason = bs?.reason || 'unknown'
-  const map: Record<string, string> = {
-    disabled: '官方初装在路由配置中被关闭',
-    already_running: '该槽已有初装任务在跑',
-    credential_edit: '本次只改了凭证，未触发初装',
-    // 同名码在「手动初装 400」与「刷新凭证 400」下语义不同，
-    // 这里只解释「导入成功后自动调度被跳过」这一种来源。
-    credential_mode_unsupported:
-      '此槽为 Setup Token / Console API Key 凭证，官方初装仅支持完整 OAuth',
-    mock: '网关处于 mock 模式',
-    'vmId required': '网关未收到槽位 ID',
-  }
-  return map[reason] || `原因：${reason}`
-}
-
 export function slotSpecRows(vm: Vm): SpecRow[] {
   const runtime = runtimeTypeOf(vm)
   const isHost = runtime === 'host'
@@ -95,7 +59,7 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
     {
       label: '形态',
       value: isHost
-        ? '宿主机服务（无容器 / KVM）'
+        ? '宿主机服务（历史记录）'
         : runtime === 'kvm'
           ? '虚拟机 (KVM)'
           : '容器 (Docker)',
@@ -104,9 +68,7 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
       ? [
           {
             label: '系统',
-            value: isCragDebian13Kernel(vm.kernel)
-              ? `${kernelProfile(vm.kernel)?.name || vm.kernel}（占用 CRAG 槽位）`
-              : kernelProfile(vm.kernel)?.name || vm.kernel || '—',
+            value: kernelProfile(vm.kernel)?.name || vm.kernel || '—',
           },
           {
             label: '规格',
@@ -134,7 +96,7 @@ export function slotSpecRows(vm: Vm): SpecRow[] {
       label: '账号',
       value: vm.email || (
         <span className='text-muted-foreground'>
-          {vmHasAccount(vm) ? '已导入' : '未导入'}
+          {vm.has_token ? '已导入' : '未导入'}
         </span>
       ),
     },
@@ -321,14 +283,6 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
           {kernelProfile(vm.kernel)?.name || vm.kernel}
         </span>
       ) : null}
-      {!isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel) ? (
-        <span
-          className='text-xs text-[color:var(--status-caution)]'
-          title={CRAG_DEBIAN13_SLOT_NOTICE}
-        >
-          使用会占用 CRAG 槽位
-        </span>
-      ) : null}
       {onChange ? (
         <Button
           size='sm'
@@ -346,16 +300,18 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
 
 export function OnboardFlow() {
   const dash = useQuery(dashboardQueryOptions())
-  const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
 
   const [source, setSource] = useState<Source>('new')
-  const [vmId, setVmId] = useState('')
-  /** 换票成功后钉住的槽：留在本页看初装与开机。 */
+  const [vmId, setSelection] = useState('')
+  const selected = useRef('')
+  function setVmId(id: string) {
+    selected.current = id
+    setSelection(id)
+  }
+  /** Keep the account selection stable across post-authorization refreshes. */
   const [pinnedId, setPinnedId] = useState('')
   const [backTo, setBackTo] = useState<number | null>(null)
-  const [pendingBootstrap, setPendingBootstrap] = useState('')
-  const bootSeen = useRef('')
 
   const draft = useCreateVmDraft({
     pinnedAfter: 'idle',
@@ -365,11 +321,10 @@ export function OnboardFlow() {
     },
   })
 
-  const vms: Vm[] = dash.data?.vms || []
-  const empty = vms.filter((v) => !vmHasAccount(v))
+  const vms = (dash.data?.vms || []).filter(localCodexDocker)
+  const empty = vms.filter(availableForOnboarding)
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
-  const current = pinned || vms.find((v) => v.id === vmId) || null
-  const activeId = pinned ? pinnedId : current ? vmId : ''
+  const current = pinned || empty.find((v) => v.id === vmId) || null
   const hasProxy = canImportOauth(current)
 
   const natural = pinned
@@ -378,7 +333,7 @@ export function OnboardFlow() {
       ? 1
       : !hasProxy
         ? 2
-        : vmHasAccount(current)
+        : current.has_token
           ? 4
           : 3
   const step = backTo != null && backTo < natural ? backTo : natural
@@ -387,64 +342,16 @@ export function OnboardFlow() {
     if (backTo != null && natural <= backTo) setBackTo(null)
   }, [natural, backTo])
 
-  // 选中的槽被别处导入了凭证 / 被删了，就从选中态退出来。
-  // pinned 分支放行：换票成功的那一刻本槽正好会从 empty 里消失。
-  const stillEmpty =
-    !!vmId && vms.some((v) => v.id === vmId && !vmHasAccount(v))
-  useEffect(() => {
-    if (pinnedId) return
-    if (vmId && !stillEmpty) setVmId('')
-  }, [pinnedId, vmId, stillEmpty])
-
-  const boot = useQuery(
-    officialCcBootstrapQueryOptions(
-      activeId,
-      !!activeId && !!current?.has_token && !isCodexVm(current)
-    )
+  // Only a fresh dashboard snapshot can invalidate an empty selection. A newly
+  // created slot may not have appeared in the inventory yet. Unavailable slots
+  // never mount the credential form, even if the last selection is retained.
+  const noLongerEmpty = vms.some(
+    (vm) => vm.id === vmId && !availableForOnboarding(vm)
   )
-  const bootStatus = boot.data?.status || null
-  const bootDone = bootStatus?.status === 'ok'
-
   useEffect(() => {
-    const st = bootStatus?.status
-    if (!st || st === 'running') {
-      if (st === 'running') bootSeen.current = 'running'
-      return
-    }
-    if (bootSeen.current !== 'running') return
-    bootSeen.current = st
-    if (st === 'ok') {
-      toast.success(
-        '官方初装完成' +
-          (bootStatus?.account_tier ? ` · ${bootStatus.account_tier}` : '') +
-          (bootStatus?.telemetry_official ? ' · 遥测已对齐' : '')
-      )
-    } else if (st === 'error') {
-      const hint = officialCcErrorHint(bootStatus?.error)
-      toast.error(
-        (bootStatus?.error || '官方初装失败') + (hint ? `。${hint}` : '')
-      )
-    }
-  }, [bootStatus])
-
-  const bootstrap = useMutation({
-    mutationFn: (target: string) =>
-      api<Bootstrap>(
-        `/api/panel/vms/${encodeURIComponent(target)}/official-cc-bootstrap`,
-        { method: 'POST', body: JSON.stringify({ force: true, manual: true }) }
-      ),
-    onSuccess: async (data) => {
-      if (bootstrapOk(data)) {
-        setPendingBootstrap('')
-        toast.success('已重新触发官方初装')
-      } else {
-        toast.error(`官方初装仍未启动。${bootstrapReason(data)}`)
-      }
-      await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
-      await boot.refetch()
-    },
-    onError: (error: Error) => toast.error(importErrorMessage(error)),
-  })
+    if (!pinnedId && noLongerEmpty && !dash.isFetching && !dash.isError)
+      setVmId('')
+  }, [pinnedId, noLongerEmpty, dash.isFetching, dash.isError])
 
   const start = useMutation({
     mutationFn: (target: string) =>
@@ -458,39 +365,20 @@ export function OnboardFlow() {
     onError: (error: Error) => toast.error(importErrorMessage(error)),
   })
 
-  async function afterCommit(data: CommitResult, target: string, ok: string) {
-    const vm = vms.find((item) => item.id === target) || current
-    setBackTo(null)
-    setPinnedId(target)
-    if (isCodexVm(vm ?? undefined)) {
-      setPendingBootstrap('')
-      toast.success(ok)
-      await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+  function afterCommit(target: string, ok: string) {
+    if (selected.current !== target) {
+      toast.success(target + ' · ' + ok)
       return
     }
-    const bs = data?.official_cc_bootstrap ?? null
-    if (bootstrapOk(bs)) {
-      setPendingBootstrap('')
-      toast.success(ok)
-    } else if (bs?.reason === 'credential_mode_unsupported') {
-      setPendingBootstrap('')
-      toast.success(`${ok}。${bootstrapReason(bs)}`)
-    } else {
-      setPendingBootstrap(target)
-      toast.warning(`${ok}，但官方初装未启动。${bootstrapReason(bs)}`)
-    }
-    await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
-    await qc.invalidateQueries({
-      queryKey: officialCcBootstrapQueryOptions(target).queryKey,
-    })
+    setBackTo(null)
+    setPinnedId(target)
+    toast.success(ok)
   }
 
   function restart() {
     setPinnedId('')
     setVmId('')
     setBackTo(null)
-    setPendingBootstrap('')
-    bootSeen.current = ''
   }
 
   function finishWithoutImport() {
@@ -511,17 +399,7 @@ export function OnboardFlow() {
     setBackTo(n === natural ? null : n)
   }
 
-  const credType = credTypeOf(current ?? undefined)
-  const autoOff =
-    (routing.data?.official_cc as { enabled?: boolean } | undefined)
-      ?.enabled === false
   const running = pinned?.status === 'running'
-
-  const bootTone = bootDone
-    ? { key: 'bootstrap', text: '初装完成', cls: 'ok' }
-    : bootStatus?.status === 'error'
-      ? { key: 'bootstrap', text: '初装失败', cls: 'bad' }
-      : { key: 'bootstrap', text: '初装进行中', cls: 'warn' }
 
   const captions: Record<number, ReactNode> = {
     1: current
@@ -530,14 +408,8 @@ export function OnboardFlow() {
         ? '新建一台'
         : '从空槽里选',
     2: current ? (hasProxy ? '已绑出口' : '待绑定') : null,
-    3: pinned || vmHasAccount(current) ? current?.email || '已导入' : null,
-    4: pinned
-      ? isCodexVm(pinned) || credType !== 'oauth'
-        ? running
-          ? '运行中'
-          : '待开机'
-        : bootTone.text
-      : null,
+    3: pinned || current?.has_token ? current?.email || '已导入' : null,
+    4: pinned ? (running ? '运行中' : '待开机') : null,
   }
 
   const sheetRows = current
@@ -568,8 +440,8 @@ export function OnboardFlow() {
             current
               ? undefined
               : source === 'new'
-                ? '新建一台空槽：定平台与运行形态（GPT 默认宿主机服务，无需容器 / KVM）。账号在后面两步再接。'
-                : '只列出还没有账号的槽。'
+                ? '为这个 Codex 账号新建独立的 Docker 容器，随后绑定出口并授权。'
+                : '只列出本机尚未绑定账号的 Codex Docker 容器。'
           }
         >
           {current ? (
@@ -582,7 +454,11 @@ export function OnboardFlow() {
               <Segmented
                 label='槽位来源'
                 value={source}
-                onChange={setSource}
+                onChange={(value) => {
+                  setVmId('')
+                  setSource(value)
+                }}
+                disabled={draft.create.isPending}
                 options={[
                   { value: 'new', label: '新建' },
                   {
@@ -603,13 +479,8 @@ export function OnboardFlow() {
                   <JumpBar
                     items={[
                       { id: 'jump-slot-platform', label: '平台' },
-                      ...(draft.platform === 'anthropic' ||
-                      draft.runtimeType !== 'host'
-                        ? [
-                            { id: 'jump-slot-os', label: '系统' },
-                            { id: 'jump-slot-size', label: '规格' },
-                          ]
-                        : []),
+                      { id: 'jump-slot-os', label: '系统' },
+                      { id: 'jump-slot-size', label: '规格' },
                       { id: 'jump-slot-env', label: '环境' },
                       { id: 'jump-slot-name', label: '名称和创建' },
                     ]}
@@ -636,13 +507,8 @@ export function OnboardFlow() {
                       </span>
                     ),
                     detail: [
-                      isHostRuntimeVm(vm)
-                        ? '宿主机服务（无容器 / KVM）'
-                        : kernelProfile(vm.kernel)?.name || vm.kernel,
-                      !isHostRuntimeVm(vm) && isCragDebian13Kernel(vm.kernel)
-                        ? '使用会占用 CRAG 槽位'
-                        : null,
-                      !isHostRuntimeVm(vm) && vm.machine
+                      kernelProfile(vm.kernel)?.name || vm.kernel,
+                      vm.machine
                         ? machineLine(
                             runtimeTypeOf(vm),
                             vm.machine.memory,
@@ -660,7 +526,7 @@ export function OnboardFlow() {
                 <div className='rounded-lg border border-dashed px-4 py-6 text-center'>
                   <p className='text-sm'>没有空槽</p>
                   <p className='mt-1 text-xs text-muted-foreground'>
-                    每台槽都已有账号。新建一台，或在虚拟机页卸下某台的凭证。
+                    当前没有可用的空容器。可为新账号单独创建一台。
                   </p>
                   <Button
                     size='sm'
@@ -697,22 +563,21 @@ export function OnboardFlow() {
         <Step
           n={3}
           step={step}
-          done={!!pinned || vmHasAccount(current)}
-          title={current && isCodexVm(current) ? '导入 GPT 账号' : '账号'}
+          done={!!pinned || !!current?.has_token}
+          title='授权 Codex 账号'
           lead={
             !current || !hasProxy
-              ? '出口绑好后在这里换票：Cookie、授权链接或官方 Claude Code。'
-              : isCodexVm(current)
-                ? 'Codex OAuth、账号文件（auth.json），或用 ChatGPT 登录（SIWC）。不要用 Setup Token / Console Key。'
-                : 'Cookie、授权链接或官方 Claude Code，都经刚绑的出口。成功后留在本页看初装。'
+              ? '绑定出口后即可授权。'
+              : '使用 Codex OAuth 或导入账号文件（auth.json）。'
           }
         >
           {current && hasProxy && !pinned ? (
             <div className='space-y-3'>
               <CredentialPanel
+                key={current.id}
                 vm={current}
-                onCommitted={(data, target, what) =>
-                  void afterCommit(data, target, what)
+                onCommitted={(_data, target, what) =>
+                  void afterCommit(target, what)
                 }
               />
               <Button size='sm' variant='ghost' onClick={finishWithoutImport}>
@@ -730,7 +595,7 @@ export function OnboardFlow() {
           lead={
             pinned
               ? undefined
-              : '账号写入后：Claude OAuth 槽自动跑官方初装，完成即可调度。'
+              : '授权后启动容器，在账号详情中核对官方 App Server 的就绪状态。'
           }
         >
           {pinned ? (
@@ -745,8 +610,7 @@ export function OnboardFlow() {
                   }
                 />
                 <span className='min-w-0 text-sm break-all'>
-                  {pinned.email ||
-                    (isCodexVm(pinned) ? 'GPT OAuth 已写入' : '凭证已写入')}
+                  {pinned.email || 'Codex 凭证已写入'}
                 </span>
                 <div className='ms-auto flex items-center gap-2'>
                   {!running ? (
@@ -763,71 +627,10 @@ export function OnboardFlow() {
                 </div>
               </div>
 
-              {pinned.siwc ? (
-                <p className='text-xs text-muted-foreground'>
-                  {siwcTone(pinned)?.text}
-                </p>
-              ) : isCodexVm(pinned) ? (
-                <p className='text-xs text-muted-foreground'>
-                  {isHostRuntimeVm(pinned)
-                    ? 'GPT 宿主机服务槽无需容器 / KVM，也不跑 Claude 官方初装。'
-                    : 'GPT 槽不跑 Claude 官方初装。'}
-                </p>
-              ) : credType === 'oauth' ? (
-                <div className='space-y-2 rounded-lg border p-3'>
-                  {autoOff ? (
-                    <p className='text-xs text-muted-foreground'>
-                      设置里关闭了换票后自动初装，可在下面手动执行。
-                    </p>
-                  ) : null}
-                  <div className='flex items-center gap-2'>
-                    <StatusMark tone={bootTone} variant='pill' />
-                    {bootStatus?.step ? (
-                      <span className='text-xs text-muted-foreground'>
-                        {officialCcStepLabel(bootStatus.step)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <OfficialCcTrack cc={bootStatus} />
-                  <OfficialCcFacts cc={bootStatus} />
-                  {bootStatus?.error ? (
-                    <div className='space-y-1 text-xs'>
-                      <p className='text-[color:var(--status-bad)]'>
-                        {bootStatus.error}
-                      </p>
-                      {officialCcErrorHint(bootStatus.error) ? (
-                        <p className='text-muted-foreground'>
-                          {officialCcErrorHint(bootStatus.error)}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  {pendingBootstrap || bootStatus?.status === 'error' ? (
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      onClick={() =>
-                        bootstrap.mutate(pendingBootstrap || pinnedId)
-                      }
-                      disabled={bootstrap.isPending}
-                      loading={bootstrap.isPending}
-                    >
-                      重试官方初装
-                    </Button>
-                  ) : null}
-                  {boot.error ? (
-                    <p className='text-xs text-[color:var(--status-bad)]'>
-                      {importErrorMessage(boot.error)}
-                    </p>
-                  ) : null}
-                </div>
-              ) : (
-                <p className='text-xs text-muted-foreground'>
-                  {credType === 'apikey'
-                    ? 'Console Key 不跑官方初装。'
-                    : 'Setup Token 不跑官方初装。'}
-                </p>
-              )}
+              <p className='text-xs text-muted-foreground'>
+                开机后可在槽位详情查看官方 App Server
+                和额度。首次请求前可能仅显示已预热。
+              </p>
 
               <div className='flex flex-wrap items-center gap-2 border-t pt-4'>
                 <Button size='sm' onClick={restart}>

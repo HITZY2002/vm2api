@@ -10,16 +10,10 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
-  AutoStopSummary,
-  CredentialHealthMode,
-  CredentialLifecycleAggregate,
-  CredentialLifecycleSummary,
-  HealthVerdict,
-  LiveModelCooldown,
-  Vm,
-  VmCircuit,
-  VmProxySnap,
-} from '@/types/panel-vm'
+  GeminiEnvironment,
+  GeminiOnboarding,
+  QuotaReading,
+} from '@/types/panel-accounts'
 import {
   Check,
   Copy,
@@ -32,9 +26,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
-import type { GeminiPanelEvidence } from '@/lib/gemini-account-status'
 import {
-  type GeminiModelCatalogEntry,
   geminiAccountErrorText,
   geminiAuthorizationLabel,
   geminiEligibilityNotice,
@@ -66,8 +58,6 @@ import {
   type LoginTerminalHandle,
   WsTerminal,
 } from '@/components/ws-terminal-lazy'
-import type { SupplierTag } from '@/features/afo/types'
-import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
   buildNodePoolsIndex,
   NodePoolBadges,
@@ -92,7 +82,6 @@ import { GeminiImportProxy } from './gemini-import-proxy'
 import {
   GeminiOnboardingNotice,
   GeminiOnboardingProgress,
-  type GeminiOnboarding,
 } from './gemini-onboarding'
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
@@ -145,274 +134,15 @@ const GeminiTestPanel = lazy(() =>
   import('./gemini-test-panel').then((m) => ({ default: m.GeminiTestPanel }))
 )
 
-type QuotaReading = {
-  remaining_fraction: number | null
-  reset_at: string | null
-}
-
-export type GeminiInferenceStatus = {
-  state: 'running' | 'completed' | 'failed' | 'cancelled'
-  model: string
-  started_at: string
-  finished_at: string | null
-  error_code: string | null
-  error_detail?: string | null
-  upstream_reason?: string | null
-  validation_url?: string | null
-  appeal_url?: string | null
-}
-
-export type GeminiCragLicense = {
-  product: string
-  status: string
-  valid: boolean
-  seat_required?: boolean
-  scope?: string | null
-  seat?: number | null
-  payload_key_id?: string | null
-  sync_pending?: boolean
-  expires_at?: number | null
-  code?: string | null
-  message?: string | null
-}
-
-export type GeminiCragSubscription = {
-  configured: boolean
-  active: boolean
-  product: string
-  host_id: string | null
-  sync_pending: boolean
-  version: number | null
-  revision: number | null
-  issued_at: number | null
-  expires_at: number | null
-  slot_limit: number | 'unlimited'
-  used_slots: number | null
-  available_slots: number | null
-  reclaim_supported: boolean
-}
-
-export type GeminiEnvironmentUsage = {
-  today_cost: number
-  today_requests: number
-  today_tokens: number
-  today_input_tokens: number
-  today_output_tokens: number
-  today_cache_read_tokens: number
-  today_cache_creation_tokens: number
-  cache_hit_rate: number | null
-  window_5h_cost: number
-  window_5h_requests: number
-  window_5h_tokens: number
-  window_7d_cost: number
-  window_7d_requests: number
-  window_7d_success: number
-  window_7d_errors: number
-  window_7d_tokens: number
-  requests?: number
-  total_cost: number
-  total_tokens: number
-  health_24h: Array<[number, number]> | null
-}
-
-export type GeminiEnvironmentRestriction = {
-  reason: string
-  text: string
-  until: number | null
-}
-
-export type GeminiEnvironmentUnschedulable = {
-  reason: string
-  detail?: string
-  at?: string
-  upstream_status?: number
-  error_code?: string
-  upstream_reason?: string | null
-  validation_url?: string | null
-  appeal_url?: string | null
-  permanent?: boolean
-}
-
-export type GeminiComputerGeo = {
-  country?: string | null
-  iso3166?: string | null
-  region?: string | null
-  region_code?: string | null
-  city?: string | null
-  timezone?: string | null
-  locale?: string | null
-  source?: string | null
-}
-
-export type GeminiComputerProfile = {
-  schema_version?: number | null
-  platform?: string | null
-  fingerprint_rev?: number | null
-  created_at?: string | null
-  updated_at?: string | null
-  egress?: {
-    bound_ip?: string | null
-    request_ip_address?: string | null
-    use_client_ip_as_quota_user?: boolean | null
-    block_in_embargoed_countries?: boolean | null
-    geo?: GeminiComputerGeo | null
-  } | null
-  device?: {
-    hostname?: string | null
-    mac_address?: string | null
-    machine_id?: string | null
-    hardware_uuid?: string | null
-    hardware_identifier?: string | null
-    device_fingerprint?: string | null
-    installation_id?: string | null
-    clearcut_device_id?: string | null
-    source_profile?: string | null
-    os_name?: string | null
-    os_version?: string | null
-    timezone?: string | null
-    locale?: string | null
-  } | null
-  account?: {
-    principal_email?: string | null
-    oauth_client_id?: string | null
-    tos_accepted?: boolean | null
-    is_gcp_tos?: boolean | null
-    has_firebase_id_token?: boolean | null
-  } | null
-  telemetry?: {
-    enabled?: boolean | null
-    mode?: string | null
-    clearcut_per_device_sampling?: boolean | null
-  } | null
-}
-
-export type GeminiEnvironment = GeminiPanelEvidence & {
-  /** 服务端隐藏了订阅类型（受限视图）。 */
-  plan_hidden?: boolean
-  /** 服务端附带的代理快照（受限视图没有代理池可查时用）。 */
-  proxy_view?: VmProxySnap | null
-  id: string
-  slot_code?: string | null
-  slot_seq?: number | null
-  email?: string | null
-  name: string
-  proxy_id: string | null
-  telemetry_enabled?: boolean | null
-  effective_telemetry_enabled?: boolean
-  computer_profile?: GeminiComputerProfile | null
-  owner_user_id?: string | null
-  supplier?: SupplierTag | null
-  supplier_id?: string | null
-  supplier_name?: string | null
-  subscription_expires_at?: string | null
-  subscription_expires_source?: 'manual' | 'oauth' | null
-  mock?: boolean
-  experimental?: boolean
-  status?: string | null
-  google_account_status?: string | null
-  account_health?:
-    import('@/lib/gemini-account-status').GeminiAccountHealth | null
-  operator_disabled?: boolean
-  schedule_state?: 'on' | 'off' | 'unschedulable'
-  validation_url?: string | null
-  appeal_url?: string | null
-  disabled_reason?: string | null
-  schedule_disabled_reason?: string | null
-  last_error?: string | null
-  schedulable?: boolean
-  availability_state?: 'available' | 'unavailable'
-  restricted?: boolean
-  restrict_reasons?: string[]
-  unavailable_reasons?: string[]
-  health_mode?: CredentialHealthMode | null
-  health_verdict?: HealthVerdict | null
-  model_cooldowns?: LiveModelCooldown[]
-  schedule_level?: number
-  schedule_level_mode?: 'auto' | 'manual'
-  weight?: number
-  unschedulable?: GeminiEnvironmentUnschedulable | null
-  unschedulable_reason?: string | null
-  unschedulable_detail?: string | null
-  unschedulable_at?: string | null
-  restriction?: GeminiEnvironmentRestriction | null
-  circuit?: VmCircuit | null
-  auth_state:
-    'unverified' | 'authorizing' | 'authorized' | 'reauth_required' | 'disabled'
-  runtime_ready: boolean
-  billing_ready: boolean
-  proxy_ready?: boolean
-  auth_method: 'oauth' | 'api_key'
-  oauth_imported?: boolean
-  kernel_version: string | null
-  max_concurrency?: number
-  concurrency_override?: boolean
-  max_sessions?: number
-  max_sessions_override?: boolean
-  effective_max_concurrency?: number
-  sticky_overflow?: number
-  sticky_overflow_usable?: number
-  sticky_overflow_limit?: Vm['sticky_overflow_limit']
-  active_slots?: number
-  active_sessions?: number
-  inflight?: number
-  queue_depth?: number
-  rpm?: number
-  usage?: GeminiEnvironmentUsage | null
-  lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
-  credential_lifecycle?: CredentialLifecycleSummary | null
-  credential_aggregate?: CredentialLifecycleAggregate | null
-  credential_history?: CredentialLifecycleSummary[]
-  auto_stop?: AutoStopSummary | null
-  created_at: string | null
-  updated_at: string | null
-  models: string[]
-  models_discovered?: boolean
-  model_efforts?: Record<
-    string,
-    { supported_efforts: string[]; default_effort: string }
-  >
-  last_inference?: GeminiInferenceStatus | null
-  crag_license?: GeminiCragLicense | null
-  /** Post-login onboarding (absent on environments authorized before it existed). */
-  onboarding?: GeminiOnboarding | null
-  account: {
-    state: 'ok' | 'partial' | 'error' | 'reauth_required'
-    checked_at: string | null
-    data_at?: string | null
-    usage_source?: string | null
-    email: string | null
-    principal_email?: string | null
-    project_id: string | null
-    region: string | null
-    plan: string | null
-    plan_id?: string | null
-    expires_at: string | null
-    eligibility?:
-      | 'verification_required'
-      | 'location_unsupported'
-      | 'client_unsupported'
-      | 'ineligible'
-      | null
-    upstream_reason?: string | null
-    validation_url?: string | null
-    appeal_url?: string | null
-    error_code?: string | null
-    error_message?: string | null
-    http_status?: number | null
-    model_catalog?: GeminiModelCatalogEntry[]
-    quotas: (QuotaReading & { model: string })[]
-    quota_groups?: {
-      name: string
-      windows: (QuotaReading & { id: string; period: '5h' | 'weekly' })[]
-    }[]
-    usage_groups?: {
-      name: string
-      description?: string | null
-      buckets: unknown[]
-    }[]
-    credits: { type: string; amount: string }[]
-  } | null
-}
+export type {
+  GeminiInferenceStatus,
+  GeminiEnvironmentUsage,
+  GeminiEnvironmentRestriction,
+  GeminiEnvironmentUnschedulable,
+  GeminiComputerGeo,
+  GeminiComputerProfile,
+  GeminiEnvironment,
+} from '@/types/panel-accounts'
 
 export type GeminiInventory = {
   available: boolean
@@ -433,26 +163,7 @@ export type GeminiInventory = {
   payload_issue?: keyof typeof PAYLOAD_ISSUES | null
   release_activated?: boolean | null
   oauth_runtime_issue?: keyof typeof OAUTH_ISSUES | null
-  crag_subscription?: GeminiCragSubscription | null
   environments: GeminiEnvironment[]
-}
-
-const CRAG_LICENSE_SANDBOX_CODES = new Set([
-  'gemini_sandbox_apparmor_restricted',
-  'gemini_sandbox_unavailable',
-])
-
-/** Host FD exhaustion (EMFILE/ENFILE) — not a seat/license binding problem. */
-const CRAG_LICENSE_HOST_RESOURCE_CODES = new Set([
-  'gemini_host_resource_exhausted',
-])
-
-function cragLicenseSeatActionBlocked(code?: string | null) {
-  if (!code) return false
-  return (
-    CRAG_LICENSE_SANDBOX_CODES.has(code) ||
-    CRAG_LICENSE_HOST_RESOURCE_CODES.has(code)
-  )
 }
 
 const OAUTH_ISSUES = {
@@ -460,7 +171,7 @@ const OAUTH_ISSUES = {
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress。',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪。',
   gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
+    '宿主机 AppArmor 限制了非特权 user namespace，隔离进程无法启动。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
 }
@@ -483,43 +194,11 @@ export function GeminiStartupStatus({
   return (
     <div className='space-y-1 text-sm'>
       {payloadIssue ? <p role='status'>{payloadIssue}</p> : null}
-      {inventory.payload_state === 'awaiting_redemption' ? (
+      {inventory.payload_state === 'awaiting_redemption' ||
+      inventory.payload_mode === 'crag_subscription' ? (
         <p role='status'>
-          CRAGGemini 内核已安装，等待兑换。请前往{' '}
-          <Link to='/crag-subscription' className='text-primary underline'>
-            订阅 CRAG
-          </Link>{' '}
-          兑换当前版本的 CRAGGemini 内核。
+          此实例使用的旧运行组件已退役，无法启动。已有凭据保留。
         </p>
-      ) : null}
-      {inventory.payload_state === 'install_on_create' ? (
-        <p role='status'>首次创建时自动校验并安装 Gemini 内核和官方 CLI。</p>
-      ) : null}
-      {inventory.payload_mode === 'crag_subscription' ? (
-        inventory.crag_subscription?.active ? (
-          <p role='status'>
-            CRAGGemini 宿主订阅已激活（授权名额{' '}
-            {inventory.crag_subscription.used_slots ?? 0} /{' '}
-            {inventory.crag_subscription.slot_limit === 'unlimited'
-              ? '不限'
-              : inventory.crag_subscription.slot_limit}
-            ，剩余 {inventory.crag_subscription.available_slots ?? '—'}
-            {inventory.crag_subscription.expires_at
-              ? ` · 到期 ${localTime(new Date(inventory.crag_subscription.expires_at * 1000).toISOString())}`
-              : ''}
-            ）。
-          </p>
-        ) : inventory.crag_subscription?.sync_pending ? (
-          <p role='status'>
-            CRAGGemini
-            宿主订阅正在同步上次变更（已兑换记录仍保留），请点击「继续同步订阅」或稍候自动恢复。
-          </p>
-        ) : (
-          <p role='status'>
-            CRAGGemini 宿主订阅未激活：OAuth
-            环境需先兑换订阅码并绑定授权名额后方可调度与测试。
-          </p>
-        )
       ) : null}
       {inventory.oauth_runtime_issue ? (
         <p role='status'>{OAUTH_ISSUES[inventory.oauth_runtime_issue]}</p>
@@ -1122,28 +801,10 @@ function EnvironmentData({
           </dd>
         ) : null}
       </div>
-      {environment.auth_method === 'oauth' && environment.crag_license ? (
+      {environment.crag_license?.code === 'gemini_host_resource_exhausted' ? (
         <div>
-          <dt className='text-muted-foreground'>CRAGGemini 授权名额</dt>
-          <dd>
-            {environment.crag_license.valid
-              ? environment.crag_license.seat
-                ? `已绑定授权名额 #${environment.crag_license.seat}`
-                : '许可有效'
-              : geminiInferenceErrorLabel(
-                  environment.crag_license.code ?? 'license_required'
-                )}
-          </dd>
-          {!environment.crag_license.valid &&
-          geminiInferenceErrorAction(
-            environment.crag_license.code ?? 'license_required'
-          ) ? (
-            <dd className='mt-0.5 text-xs text-muted-foreground'>
-              {geminiInferenceErrorAction(
-                environment.crag_license.code ?? 'license_required'
-              )}
-            </dd>
-          ) : null}
+          <dt>宿主机资源</dt>
+          <dd>宿主机文件描述符耗尽，请检查服务的文件句柄使用量。</dd>
         </div>
       ) : null}
       <div>
@@ -2355,9 +2016,6 @@ export function GeminiEnvironments({
         | 'delete'
         | 'refresh'
         | 'usage'
-        | 'bind_seat'
-        | 'release_seat'
-        | 'sync_subscription'
       id?: string
       oauthAccount?: GeminiOAuthImportPayload
     }) => {
@@ -2520,12 +2178,6 @@ export function GeminiEnvironments({
         if (updated) await syncGeminiEnvironment(client, updated)
         toast.success('已通过 agy /usage 更新额度')
       }
-      if (action.type === 'bind_seat')
-        await api(`${resource}/crag-license/bind`, { method: 'POST' })
-      if (action.type === 'release_seat')
-        await api(`${resource}/crag-license/release`, { method: 'POST' })
-      if (action.type === 'sync_subscription')
-        await api(`${ROOT}/crag-subscription/sync`, { method: 'POST' })
       if (action.type === 'delete') {
         await api(resource, { method: 'DELETE' })
         toast.success('已删除 Gemini 环境')
@@ -2552,14 +2204,14 @@ export function GeminiEnvironments({
         <GeminiStartupStatus inventory={inventory.data} />
         {perms.admin ? (
           <p className='text-xs text-muted-foreground'>
-            无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
-            独立接入点与独立账号，请前往{' '}
+            如需使用官方 Google AI Plan 独立接入点与独立账号，请前往{' '}
             <Link
-              to='/settings/$tab'
-              params={{ tab: 'google-forward' }}
+              to='/settings'
+              search={{ tab: 'gemini-config' }}
+              hash='gemini-google-ai-plan'
               className='text-primary underline'
             >
-              设置 › Google › 官方转发
+              设置 → Gemini → 官方转发链路
             </Link>
             。
           </p>
@@ -2581,15 +2233,14 @@ export function GeminiEnvironments({
       operation.mutate({ type: 'delete', id: deleteId })
     }
   }
-  const awaitingRedemption =
+  const retiredRuntime =
+    inventory.data.payload_mode === 'crag_subscription' ||
     inventory.data.payload_state === 'awaiting_redemption'
-  const isCragSubscription = inventory.data.payload_mode === 'crag_subscription'
-  const cragSub = inventory.data.crag_subscription
   const payloadReady =
+    !retiredRuntime &&
     inventory.data.payload_state === 'installed' &&
     inventory.data.release_activated !== false
-  const canInstall =
-    payloadReady || inventory.data.payload_state === 'install_on_create'
+  const canInstall = payloadReady
   const terminalUnavailable = environment?.oauth_imported
     ? '已导入 OAuth 凭据，仍需完成官方 Google 授权。'
     : environment?.proxy_ready === false
@@ -2597,8 +2248,8 @@ export function GeminiEnvironments({
       : geminiPayloadIssue(inventory.data) ||
         (inventory.data.oauth_runtime_issue
           ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
-          : awaitingRedemption
-            ? '请先兑换 CRAGGemini 内核。'
+          : retiredRuntime
+            ? '旧运行组件已退役。'
             : null)
 
   const isOAuthInProgress =
@@ -2749,76 +2400,7 @@ export function GeminiEnvironments({
               刷新数据
             </Button>
           ) : null}
-          {isCragSubscription && cragSub?.sync_pending ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy}
-              onClick={() => operation.mutate({ type: 'sync_subscription' })}
-            >
-              继续同步订阅
-            </Button>
-          ) : null}
-          {isCragSubscription &&
-          environment.auth_method === 'oauth' &&
-          !environment.crag_license?.valid &&
-          !cragLicenseSeatActionBlocked(environment.crag_license?.code) ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy || !payloadReady || !cragSub?.active}
-              onClick={() =>
-                operation.mutate({ type: 'bind_seat', id: environment.id })
-              }
-            >
-              {environment.crag_license?.code &&
-              environment.crag_license.code !== 'license_required'
-                ? '重新绑定 CRAG 授权名额'
-                : '绑定 CRAG 授权名额'}
-            </Button>
-          ) : null}
-          {isCragSubscription &&
-          environment.auth_method === 'oauth' &&
-          environment.crag_license?.valid &&
-          environment.crag_license.scope === 'host' &&
-          cragSub?.reclaim_supported ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy}
-              onClick={() =>
-                operation.mutate({ type: 'release_seat', id: environment.id })
-              }
-            >
-              释放 CRAG 授权名额
-            </Button>
-          ) : null}
-          {isCragSubscription && !cragSub?.sync_pending ? (
-            <>
-              <GeminiRedeemDialog
-                mode='crag_subscription'
-                triggerLabel={
-                  cragSub?.active ? '叠加/续费 CRAGGemini 订阅' : undefined
-                }
-                onRedeemed={() => {
-                  void client.invalidateQueries({ queryKey: QUERY_KEY })
-                }}
-              />
-              <Button type='button' size='sm' variant='outline' asChild>
-                <Link
-                  to='/crag-subscription'
-                  search={{ product: 'craggemini' }}
-                >
-                  购买 CRAGGemini 订阅
-                </Link>
-              </Button>
-            </>
-          ) : null}
-          {environment.auth_method !== 'api_key' &&
-          environment.auth_state === 'disabled' ? (
+          {environment.auth_state === 'disabled' ? (
             <Button
               type='button'
               size='sm'
@@ -2943,49 +2525,6 @@ export function GeminiEnvironments({
         </p>
       ) : null}
       <GeminiStartupStatus inventory={inventory.data} />
-      {isImport && isCragSubscription && cragSub?.sync_pending ? (
-        <div>
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={busy}
-            onClick={() => operation.mutate({ type: 'sync_subscription' })}
-          >
-            继续同步订阅
-          </Button>
-        </div>
-      ) : null}
-      {isImport && (awaitingRedemption || isCragSubscription) ? (
-        <div className='flex flex-wrap items-center gap-2'>
-          <GeminiRedeemDialog
-            mode={isCragSubscription ? 'crag_subscription' : 'legacy_release'}
-            triggerVisible={awaitingRedemption || isCragSubscription}
-            onRedeemed={() => {
-              if (!isCragSubscription) {
-                client.setQueryData<GeminiInventory>(
-                  QUERY_KEY,
-                  (current) =>
-                    current && {
-                      ...current,
-                      payload_state: 'installed',
-                      payload_issue: null,
-                      release_activated: true,
-                    }
-                )
-              }
-              void client.invalidateQueries({ queryKey: QUERY_KEY })
-            }}
-          />
-          {isCragSubscription ? (
-            <Button type='button' size='sm' variant='outline' asChild>
-              <Link to='/crag-subscription' search={{ product: 'craggemini' }}>
-                购买 CRAGGemini 订阅
-              </Link>
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
       {isImport ? (
         importCompleted ? (
           <section

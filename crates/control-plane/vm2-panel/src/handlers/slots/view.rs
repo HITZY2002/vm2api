@@ -63,6 +63,8 @@ pub struct ListInputs {
     pub codex_computer_profiles: HashMap<String, Value>,
     /// Persisted `openai-degraded` plugin state per OpenAI/Codex slot id (`plugin_slot_states`).
     pub openai_degradation: HashMap<String, Value>,
+    /// Read-only per-window clocks and verified App Server notifications for the panel.
+    pub native_runtime: HashMap<String, Value>,
     /// `clusterManager.list()`.
     pub cluster_nodes: Vec<Value>,
     /// `supplierTagStore.mapFor('vm')`.
@@ -3099,10 +3101,22 @@ pub fn enrich_vm_with(
     )
     .set(
         "openai_degradation",
-        if is_codex {
+        if is_codex && can_reveal_cluster_nodes(role) {
             v.get("id")
                 .and_then(Value::as_str)
                 .and_then(|id| i.openai_degradation.get(id))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
+    .set(
+        "native_runtime",
+        if is_codex && can_reveal_cluster_nodes(role) {
+            v.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| i.native_runtime.get(id))
                 .cloned()
                 .unwrap_or(Value::Null)
         } else {
@@ -3433,6 +3447,13 @@ mod codex_computer_profile_tests {
             enrich_vm(&codex, &i, "admin", 0.0)["openai_degradation"],
             deg
         );
+        i.native_runtime.insert("vm-c1".into(), json!({"pending_tools":1}));
+        assert_eq!(enrich_vm(&codex, &i, "admin", 0.0)["native_runtime"]["pending_tools"], 1);
+        for role in ["user", "viewer", ""] {
+            let row = enrich_vm(&codex, &i, role, 0.0);
+            assert!(row["native_runtime"].is_null());
+            assert!(row["openai_degradation"].is_null());
+        }
         let unprobed = json!({ "id": "vm-c9", "platform": "openai", "codex": {} });
         assert_eq!(
             enrich_vm(&unprobed, &i, "admin", 0.0)["openai_degradation"],

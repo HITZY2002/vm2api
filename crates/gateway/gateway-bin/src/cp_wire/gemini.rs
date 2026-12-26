@@ -6,7 +6,7 @@
 
 use crate::cp_wire::gemini_loopback::{InProcessGeminiLoopback, loopback_target};
 use crate::cp_wire::host::HostPlane;
-use crate::cp_wire::panel::ShopPgUsers;
+use crate::cp_wire::panel::PanelPgUsers;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use gateway_store::GatewayStore;
@@ -28,13 +28,9 @@ use vm2_gemini_admin::collab::{
 };
 use vm2_gemini_admin::gemini_host::error::GeminiError;
 use vm2_gemini_admin::gemini_host::host::{DEFAULT_GEMINI_HOST_SOCKET, HostClient};
-use vm2_gemini_admin::gemini_host::maintenance::{DEFAULT_MAINTENANCE_SOCKET, MaintenanceClient};
 use vm2_gemini_admin::host_api::HostApi;
-use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps, MaintenanceApi};
+use vm2_gemini_admin::panel::{GeminiPanel, GeminiPanelDeps};
 use vm2_gemini_admin::prefs::{GEMINI_CONFIG_KEY, GEMINI_SLOT_PREFS_KEY, SettingsKv, SlotPrefs};
-use vm2_gemini_admin::subscription::{
-    GResult, GeminiCragSubscription, PackageAuthority, PackageTrust, gfail,
-};
 use vm2_gemini_admin::terminal::{PanelTargets, TargetResolver, TerminalBridge};
 use vm2_gemini_admin::testchat::PolicyTestChatModels;
 use vm2_oauth::lifecycle::{
@@ -50,8 +46,6 @@ pub struct GeminiPlane {
     pub kv: Option<Arc<vm2_hostports::settings::PgSettingsKv>>,
     pub owners_cache: Arc<parking_lot::RwLock<BTreeMap<String, String>>>,
     pub terminal: Arc<TerminalBridge>,
-    pub subscription: Option<Arc<GeminiCragSubscription>>,
-    pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub proxy_view: Arc<ServiceView>,
     pub loopback: Arc<InProcessGeminiLoopback>,
 }
@@ -1208,8 +1202,8 @@ impl EnvCatalog for GeminiEnvCatalog {
     }
 }
 
-/// `PanelUsers` backed by PG `users` table (`ShopPgUsers`).
-pub struct GeminiPanelUsers(pub ShopPgUsers);
+/// `PanelUsers` backed by PG `users` table (`PanelPgUsers`).
+pub struct GeminiPanelUsers(pub PanelPgUsers);
 
 impl PanelUsers for GeminiPanelUsers {
     fn exists(&self, user_id: &str) -> bool {
@@ -1240,243 +1234,6 @@ impl GeoDetect for GeminiGeoDetect {
         let probe = self.0.probe.get()?;
         let out = probe.probe_by_id(proxy_id).await;
         out.get("geo").filter(|g| g.is_object()).cloned()
-    }
-}
-
-// ----------------------------------------------------------------------------- CRAG Gemini subscription & shop
-
-/// `readCragGeminiPackageAuthority(payloadDir, pem, { expectedPublicKeySha256 })` +
-/// `readPinnedCragGeminiPublicKeySha256(projectRoot)`.
-pub struct GeminiPackageTrust {
-    pub project_root: PathBuf,
-    pub payload_dir: PathBuf,
-    pub public_key_file: Option<PathBuf>,
-}
-
-fn read_regular(file: &Path, limit: usize) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.len() < 1 || meta.len() as usize > limit {
-        return None;
-    }
-    std::fs::read(file)
-        .ok()
-        .filter(|b| !b.is_empty() && b.len() <= limit)
-}
-
-impl GeminiPackageTrust {
-    fn pinned_sha(&self) -> Option<String> {
-        let raw = read_regular(
-            &self.project_root.join("deploy").join("payload.json"),
-            256 * 1024,
-        )?;
-        let v: Value = serde_json::from_slice(&raw).ok()?;
-        let sha = v
-            .pointer("/geminiPublicKeyPin/crag-license-public.pem/sha256")
-            .or_else(|| v.pointer("/geminiDefaultLinuxAmd64/assets/crag-license-public.pem/sha256"))
-            .and_then(Value::as_str)?;
-        vm2_crag::license::token::is_hex64(sha).then(|| sha.to_owned())
-    }
-
-    fn read(&self) -> Option<PackageAuthority> {
-        let trusted_pem = match &self.public_key_file {
-            Some(f) => Some(String::from_utf8(read_regular(f, 4096)?).ok()?)
-                .filter(|s| !s.trim().is_empty()),
-            None => None,
-        };
-        if self.public_key_file.is_some() && trusted_pem.is_none() {
-            return None;
-        }
-        let pinned = if trusted_pem.is_none() {
-            Some(self.pinned_sha()?)
-        } else {
-            None
-        };
-        let manifest_bytes = read_regular(&self.payload_dir.join("manifest.json"), 65536)?;
-        let manifest: Value = serde_json::from_slice(&manifest_bytes).ok()?;
-        if manifest.get("family").and_then(Value::as_str) != Some("crag")
-            || manifest.get("encrypted") != Some(&Value::Bool(true))
-        {
-            return None;
-        }
-        let bundled = read_regular(&self.payload_dir.join("crag-license-public.pem"), 4096)?;
-        let bundled_sha = vm2_crag::license::token::sha_hex(&bundled);
-        if pinned.as_deref().is_some_and(|p| p != bundled_sha) {
-            return None;
-        }
-        let bundled_pem = String::from_utf8(bundled).ok()?;
-        let verification_pem = trusted_pem.as_deref().unwrap_or(&bundled_pem);
-        let key = vm2_crag::license::token::ed25519_from_pem(verification_pem)?;
-        let authority = parse_crag_gemini_manifest(&manifest, &key)?;
-        if trusted_pem.is_some() {
-            let bk = vm2_crag::license::token::ed25519_from_pem(&bundled_pem)?;
-            if bk.as_bytes() != key.as_bytes() {
-                return None;
-            }
-        }
-        if manifest
-            .pointer("/sha256/crag-license-public.pem")
-            .and_then(Value::as_str)
-            != Some(bundled_sha.as_str())
-        {
-            return None;
-        }
-        Some(authority)
-    }
-}
-
-fn parse_crag_gemini_manifest(
-    m: &Value,
-    key: &vm2_crag::license::token::VerifyingKey,
-) -> Option<PackageAuthority> {
-    let s = |p: &str| m.pointer(p).and_then(Value::as_str);
-    let version_ok = s("/software_version").is_some_and(|v| {
-        !v.is_empty()
-            && v.len() <= 64
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    });
-    if s("/runtime") != Some("native")
-        || s("/entrypoint") != Some("craggemini")
-        || s("/arch") != Some("amd64")
-        || !version_ok
-        || s("/authorization/scheme") != Some("ed25519-x25519-v1")
-        || s("/authorization/product") != Some("craggemini")
-    {
-        return None;
-    }
-    let raw = key.as_bytes();
-    let issuer = vm2_crag::license::token::sha_hex(raw);
-    let mpub =
-        vm2_crag::license::token::decode_license_bytes(s("/authorization/public_key")?, Some(32))
-            .ok()?;
-    if s("/authorization/public_key_id") != Some(issuer.as_str()) || mpub.as_slice() != raw {
-        return None;
-    }
-    let p = |k: &str| s(&format!("/payload/{k}"));
-    if p("path") != Some("craggemini.payload.enc")
-        || p("format") != Some("CRAGV2E1")
-        || p("algorithm") != Some("aes-256-gcm")
-        || !["key_id", "plaintext_sha256", "ciphertext_sha256"]
-            .iter()
-            .all(|k| p(k).is_some_and(vm2_crag::license::token::is_hex64))
-    {
-        return None;
-    }
-    let statement = json!({
-        "product": "craggemini",
-        "format": p("format"),
-        "algorithm": p("algorithm"),
-        "key_id": p("key_id"),
-        "plaintext_sha256": p("plaintext_sha256"),
-        "ciphertext_sha256": p("ciphertext_sha256"),
-    });
-    let sig = vm2_crag::license::token::decode_license_bytes(p("signature")?, Some(64)).ok()?;
-    let mut msg = b"CRAG-PAYLOAD-V1\0".to_vec();
-    msg.extend_from_slice(statement.to_string().as_bytes());
-    if !vm2_crag::license::token::verify_ed25519(key, &msg, &sig) {
-        return None;
-    }
-    Some(PackageAuthority {
-        public_key: *key,
-        issuer_id: issuer,
-        payload_key_id: p("key_id")?.to_owned(),
-    })
-}
-
-#[async_trait]
-impl PackageTrust for GeminiPackageTrust {
-    fn authority(&self) -> GResult<PackageAuthority> {
-        self.read()
-            .ok_or_else(|| gfail("gemini_subscription_package_unready", 409))
-    }
-
-    async fn supports_wrap_v2(&self) -> bool {
-        let bin = self.payload_dir.join("craggemini");
-        let out = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(&bin)
-                .arg("--license-capabilities")
-                .stdin(std::process::Stdio::null())
-                .output(),
-        )
-        .await;
-        let Ok(Ok(o)) = out else { return false };
-        let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) else {
-            return false;
-        };
-        v.get("product").and_then(Value::as_str) == Some("craggemini")
-            && v.get("wrap_profiles")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|x| x.as_f64() == Some(2.0)))
-    }
-}
-
-/// Gemini subscription adapted to `vm2_crag::shop::ShopSubscription`.
-pub struct GeminiShopSubscription(pub Arc<GeminiCragSubscription>);
-
-fn crag_err(e: PanelError) -> vm2_crag::error::CragError {
-    let mut c = vm2_crag::error::CragError::new(e.code(), e.status().unwrap_or(503))
-        .with_message(&e.inner.message);
-    c.recovery = e.recovery.clone();
-    c.authority_request_id = e.authority_request_id.clone();
-    c
-}
-
-impl vm2_crag::shop::ShopSubscription for GeminiShopSubscription {
-    fn purchase_device_id(&self) -> vm2_crag::error::CragResult<String> {
-        self.0.purchase_device_id().map_err(crag_err)
-    }
-    fn status(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async move { self.0.status(true).await.map_err(crag_err) })
-    }
-    fn sync_credit(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<()>> {
-        Box::pin(async move { self.0.sync_credit().await.map_err(crag_err) })
-    }
-    fn renewal_proof(&self) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<String>> {
-        Box::pin(async move { self.0.renewal_proof().await.map_err(crag_err) })
-    }
-    fn pin_order_target<'a>(
-        &'a self,
-        _vm_id: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<String>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
-    }
-    fn list_order_targets(
-        &self,
-    ) -> Option<vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Vec<String>>>> {
-        None
-    }
-    fn is_redemption_applied(
-        &self,
-        _host_id: &str,
-        _digest: &str,
-    ) -> vm2_crag::error::CragResult<bool> {
-        Err(vm2_crag::error::CragError::unavailable())
-    }
-    fn redeem_device_order<'a>(
-        &'a self,
-        _host_id: &'a str,
-        _voucher: &'a str,
-        _order_id: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<()>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
-    }
-    fn redeem_renewal<'a>(
-        &'a self,
-        voucher: &'a str,
-    ) -> vm2_crag::shop::BoxFut<'a, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async move {
-            self.0
-                .redeem(Some(&Value::from(voucher)))
-                .await
-                .map_err(crag_err)
-        })
-    }
-    fn activate_order(
-        &self,
-        _req: vm2_crag::shop::ActivateOrder,
-    ) -> vm2_crag::shop::BoxFut<'_, vm2_crag::error::CragResult<Value>> {
-        Box::pin(async { Err(vm2_crag::error::CragError::unavailable()) })
     }
 }
 
@@ -1610,23 +1367,6 @@ fn computer_env(env: &vm2_core::EnvMap) -> vm2_slot::env::SlotEnv {
     s
 }
 
-/// Panel deps carrying the release this image ships (Dockerfile copies VERSION into the project
-/// root; Compose never mounts it). The host's own VERSION can lag behind an image-only upgrade,
-/// so the maintenance gate and its warning compare against this one (#4773).
-fn panel_deps(
-    host: Arc<dyn HostApi>,
-    maintenance: Arc<dyn MaintenanceApi>,
-    project_root: &Path,
-) -> GeminiPanelDeps {
-    let mut deps = GeminiPanelDeps::new(host, maintenance);
-    deps.control_plane_version = std::fs::read_to_string(project_root.join("VERSION"))
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty());
-    deps.install_dir = Some(project_root.to_path_buf());
-    deps
-}
-
 /// Inputs of [`build`].
 pub struct GeminiInputs<'a> {
     pub supplier_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
@@ -1648,11 +1388,10 @@ pub struct GeminiInputs<'a> {
     pub loopback_router: axum::Router,
     pub panel_state: Arc<OnceLock<vm2_panel::PanelState>>,
     pub billing: Arc<vm2_panel::billing_stats::BillingStats>,
-    pub shop_auth: Option<Arc<dyn vm2_crag::shop::ShopAuth>>,
 }
 
 /// Assemble the full [`GeminiPlane`] (PG prefs + owners + proxy pool + slot sync + identity +
-/// loopback + CRAG Gemini subscription & shop + terminal tickets).
+/// loopback and terminal tickets).
 pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     let project_root = &i.project_root;
     let host_sock = i
@@ -1661,18 +1400,11 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| DEFAULT_GEMINI_HOST_SOCKET.to_owned());
-    let maint_sock = i
-        .env
-        .get("KIN_GEMINI_MAINTENANCE_SOCKET")
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| DEFAULT_MAINTENANCE_SOCKET.to_owned());
     let host_client: Arc<HostClient> = Arc::new(
         HostClient::new(host_sock)
             .with_platform_check(i.env.get("VM2D_TEST_GEMINI_ANY_PLATFORM") != Some("1")),
     );
     let host: Arc<dyn HostApi> = Arc::clone(&host_client) as Arc<dyn HostApi>;
-    let maintenance = Arc::new(MaintenanceClient::new(maint_sock));
 
     let (kv_pg, kv_dyn): (
         Option<Arc<vm2_hostports::settings::PgSettingsKv>>,
@@ -1700,7 +1432,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
             .unwrap_or_default(),
     ));
 
-    let mut deps = panel_deps(Arc::clone(&host), maintenance, project_root);
+    let mut deps = GeminiPanelDeps::new(Arc::clone(&host));
     deps.billing = Some(Arc::new(GeminiBilling(Arc::clone(&i.billing))));
 
     // Unified computer identity (SlotComputerIdentity + KinComputer).
@@ -1756,7 +1488,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.catalog = Arc::new(GeminiEnvCatalog {
         policy: Arc::clone(&i.policy_store.gemini),
     });
-    deps.panel_users = Some(Arc::new(GeminiPanelUsers(ShopPgUsers(
+    deps.panel_users = Some(Arc::new(GeminiPanelUsers(PanelPgUsers(
         i.store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
     ))));
     deps.pools = Some(Arc::new(GeminiPoolMembership(i.store.clone())));
@@ -1775,46 +1507,6 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         policy: Arc::new(move || policy_of.policy()),
     }));
 
-    // CRAG Gemini subscription.
-    let payload_dir = i
-        .env
-        .get("KIN_GEMINI_PAYLOAD_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project_root.join("share").join("gemini").join("current"));
-    let trust = Arc::new(GeminiPackageTrust {
-        project_root: project_root.clone(),
-        payload_dir,
-        public_key_file: i
-            .env
-            .get("KIN_GEMINI_PUBLIC_KEY_FILE")
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from),
-    });
-    let subscription = match GeminiCragSubscription::new(
-        &i.data_dir,
-        i.env.get("KIN_CRAG_GEMINI_AUTHORITY_URL"),
-        Arc::clone(&i.host.fetch),
-        trust,
-        Arc::clone(&host),
-        i.env
-            .get("KIN_CRAG_HOST_ID_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-        clock.clone(),
-    ) {
-        Ok(s) => Some(Arc::new(s)),
-        Err(e) => {
-            tracing::warn!(code = %e.code(), "[gemini] CRAG subscription unconfigured");
-            None
-        }
-    };
-    if let Some(s) = &subscription {
-        deps.crag = Some(Arc::clone(s));
-        deps.subscription =
-            Some(Arc::clone(s) as Arc<dyn vm2_gemini_admin::collab::GeminiSubscriptionApi>);
-    }
-
     // Terminal bridge + ticket minter wired to `PanelState.tickets`.
     let deferred: Arc<OnceLock<Arc<GeminiPanel>>> = Arc::new(OnceLock::new());
     let targets = Arc::new(DeferredTargets(Arc::clone(&deferred)));
@@ -1829,44 +1521,6 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     // A committed terminal login starts the post-login onboarding (gate stays up until it passes).
     terminal.set_on_login_complete(Some(panel.login_complete_hook()));
 
-    // Gemini CRAG shop.
-    let shop = match (&subscription, &i.shop_auth) {
-        (Some(sub), Some(auth)) => {
-            let host_env = vm2_crag::env::HostEnv::system();
-            let root = i
-                .env
-                .get("VM2D_CRAG_SHOP_SUPPLIER_ROOT")
-                .filter(|v| !v.is_empty())
-                .unwrap_or(vm2_crag::shop::supplier::ROOT)
-                .to_owned();
-            match vm2_crag::shop::supplier::Supplier::new(
-                Arc::clone(&i.host.fetch),
-                &root,
-                "/gemini",
-                &host_env,
-            ) {
-                Ok(supplier) => Some(vm2_crag::shop::ShopService::new(
-                    vm2_crag::shop::ShopConfig::gemini(
-                        i.data_dir.clone(),
-                        i.public_base_url.clone(),
-                    ),
-                    host_env,
-                    vm2_crag::shop::repo::ShopRepo::new(
-                        i.store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
-                    ),
-                    supplier,
-                    Arc::new(GeminiShopSubscription(Arc::clone(sub))),
-                    Arc::clone(auth),
-                )),
-                Err(e) => {
-                    tracing::warn!(error = %e, "[gemini-shop] supplier unavailable");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-
     GeminiPlane {
         panel,
         host_client,
@@ -1875,8 +1529,6 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         kv: kv_pg,
         owners_cache,
         terminal,
-        subscription,
-        shop,
         proxy_view,
         loopback,
     }
@@ -1894,8 +1546,7 @@ impl TargetResolver for DeferredTargets {
     }
 }
 
-/// Register all 4 Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
-/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`).
+/// Register prewarm, account checks and usage probes.
 pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs_mock: bool) {
     let monitor = plane.panel.attach_usage_probe();
     vm2_gemini_admin::background::register(
@@ -1903,10 +1554,6 @@ pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs
         vm2_gemini_admin::background::Background {
             panel: Arc::clone(&plane.panel),
         },
-        plane
-            .subscription
-            .clone()
-            .map(|s| s as Arc<dyn vm2_gemini_admin::background::SubscriptionMaintenance>),
         monitor,
         crs_mock,
     );
@@ -2004,18 +1651,6 @@ mod tests {
     impl NodeList for StubNodes {
         fn nodes(&self) -> Vec<Value> {
             Vec::new()
-        }
-    }
-
-    struct StubMaintenance;
-    #[async_trait]
-    impl MaintenanceApi for StubMaintenance {
-        async fn call(
-            &self,
-            _op: vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp,
-            _body: Value,
-        ) -> Result<Value, GeminiError> {
-            Ok(json!({}))
         }
     }
 
@@ -2133,7 +1768,7 @@ mod tests {
     }
 
     fn make_gemini_panel(svc: Arc<ProxyService>, host: Arc<FakeGeminiHost>) -> Arc<GeminiPanel> {
-        let mut deps = GeminiPanelDeps::new(host, Arc::new(StubMaintenance));
+        let mut deps = GeminiPanelDeps::new(host);
         deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         Arc::new(GeminiPanel::new(deps))
     }
@@ -2146,7 +1781,6 @@ mod tests {
             role: Some("admin".into()),
             user_id: None,
             vm_create_quota: None,
-            buyer_owner: None,
             token: String::new(),
         }
     }
@@ -3027,7 +2661,7 @@ mod tests {
                 .with_retry_delays(Vec::new()),
         );
         let (svc, _pers) = make_proxy_service(Vec::new());
-        let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
+        let mut deps = GeminiPanelDeps::new(host_client.clone());
         deps.proxy_pool = Some(Arc::new(ServiceProxyView::new(svc)));
         deps.catalog = Arc::new(GeminiEnvCatalog {
             policy: Arc::new(vm2_catalog::Live::new(
@@ -3325,131 +2959,4 @@ mod tests {
         assert!(batch["gemini-absent"]["liveNode"].is_null());
     }
 
-    // #4773: only the image was upgraded, so the host bundle and the host VERSION both still say
-    // 2.0.231. The gate must use the image's VERSION and refuse the payload job.
-    #[tokio::test]
-    async fn maintenance_gate_uses_the_image_version_not_the_host_version() {
-        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
-        struct HostOnOldRelease(parking_lot::Mutex<Vec<MaintenanceOp>>);
-        #[async_trait]
-        impl MaintenanceApi for HostOnOldRelease {
-            async fn call(&self, op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
-                self.0.lock().push(op);
-                Ok(json!({
-                    "available": true,
-                    "service": {"installed": true, "active": true},
-                    "payload": {"state": "installed"},
-                    "releases": [],
-                    "checks": [],
-                    "rollback": {"available": false},
-                    "host_bundle_version": "2.0.231",
-                    "control_plane_version": "2.0.231",
-                }))
-            }
-        }
-        let root =
-            std::env::temp_dir().join(format!("vm2-gemini-image-version-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("VERSION"), "2.0.238\n").unwrap();
-        let maint = Arc::new(HostOnOldRelease(parking_lot::Mutex::new(Vec::new())));
-        let host = Arc::new(FakeGeminiHost {
-            env: None,
-            credential: None,
-            fail_create: false,
-            created_payloads: parking_lot::Mutex::new(Vec::new()),
-        });
-        let panel = Arc::new(GeminiPanel::new(panel_deps(
-            host,
-            Arc::clone(&maint) as Arc<dyn MaintenanceApi>,
-            &root,
-        )));
-        let _ = std::fs::remove_dir_all(&root);
-        let path = "/api/panel/gemini/maintenance/jobs";
-        let (status, body) = resp_json(
-            vm2_gemini_admin::axum_routes::dispatch_buffered(
-                &panel,
-                &panel_meta("POST", path),
-                Some(&admin_auth()),
-                "POST",
-                path,
-                br#"{"action":"update_native"}"#.to_vec(),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
-        assert_eq!(*maint.0.lock(), vec![MaintenanceOp::Status]);
-    }
-
-    // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
-    // install directory the panel already sees (`share/` is mounted) tells them apart.
-    #[tokio::test]
-    async fn unreachable_maintenance_says_whether_a_google_host_was_installed() {
-        use vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp;
-        struct Unreachable(&'static str);
-        #[async_trait]
-        impl MaintenanceApi for Unreachable {
-            async fn call(&self, _op: MaintenanceOp, _body: Value) -> Result<Value, GeminiError> {
-                Err(GeminiError::coded(self.0, 503))
-            }
-        }
-        async fn status(root: &Path, code: &'static str) -> Value {
-            let host = Arc::new(FakeGeminiHost {
-                env: None,
-                credential: None,
-                fail_create: false,
-                created_payloads: parking_lot::Mutex::new(Vec::new()),
-            });
-            let panel = Arc::new(GeminiPanel::new(panel_deps(
-                host,
-                Arc::new(Unreachable(code)) as Arc<dyn MaintenanceApi>,
-                root,
-            )));
-            let path = "/api/panel/gemini/maintenance";
-            let (status, body) = resp_json(
-                vm2_gemini_admin::axum_routes::dispatch_buffered(
-                    &panel,
-                    &panel_meta("GET", path),
-                    Some(&admin_auth()),
-                    "GET",
-                    path,
-                    Vec::new(),
-                )
-                .await,
-            )
-            .await;
-            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-            body["data"].clone()
-        }
-        let root =
-            std::env::temp_dir().join(format!("vm2-gemini-host-presence-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let unavailable = "gemini_maintenance_unavailable";
-
-        // Never installed: the directory is plainly absent.
-        assert_eq!(status(&root, unavailable).await["host_installed"], false);
-
-        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
-        let installed = status(&root, unavailable).await;
-        assert_eq!(installed["host_installed"], true, "{installed}");
-        assert_eq!(installed["code"], unavailable);
-        assert_eq!(installed["bootstrap_required"], true);
-        assert!(installed.get("install_dir").is_none(), "{installed}");
-
-        // Any other read error is "cannot tell", never "not installed".
-        std::fs::remove_dir_all(root.join("share")).unwrap();
-        std::fs::write(root.join("share"), "not a directory").unwrap();
-        let unreadable = status(&root, unavailable).await;
-        assert_eq!(
-            unreadable.get("host_installed"),
-            Some(&Value::Null),
-            "{unreadable}"
-        );
-
-        // Other failures keep their old shape.
-        let timeout = status(&root, "gemini_maintenance_timeout").await;
-        assert!(timeout.get("host_installed").is_none(), "{timeout}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

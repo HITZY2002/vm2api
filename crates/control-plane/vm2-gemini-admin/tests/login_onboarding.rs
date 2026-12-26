@@ -351,7 +351,7 @@ impl LoopbackPost for FakeHost {
 }
 
 fn panel(host: Arc<FakeHost>, sched: Arc<Sched>) -> Arc<GeminiPanel> {
-    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    let mut deps = GeminiPanelDeps::new(host.clone());
     deps.loopback_post = Some(host);
     deps.loopback = Some(LoopbackTarget {
         base_url: "http://localhost".into(),
@@ -361,19 +361,6 @@ fn panel(host: Arc<FakeHost>, sched: Arc<Sched>) -> Arc<GeminiPanel> {
     deps.proxy_pool = Some(Arc::new(Pool));
     deps.scheduler = sched;
     Arc::new(GeminiPanel::new(deps))
-}
-
-struct NoMaint;
-
-#[async_trait]
-impl vm2_gemini_admin::panel::MaintenanceApi for NoMaint {
-    async fn call(
-        &self,
-        _op: vm2_gemini_admin::gemini_host::maintenance::MaintenanceOp,
-        _body: Value,
-    ) -> Result<Value, vm2_gemini_admin::gemini_host::GeminiError> {
-        Ok(json!({}))
-    }
 }
 
 /// A browser that sends nothing and records what the bridge sends.
@@ -476,7 +463,7 @@ async fn login_ticket_refuses_api_key_and_oauth_runtime_issue() {
 #[tokio::test]
 async fn panel_route_reads_login_body_and_mints_login_ticket() {
     let host = FakeHost::new(base_env("reauth_required"));
-    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    let mut deps = GeminiPanelDeps::new(host.clone());
     deps.proxy_pool = Some(Arc::new(Pool));
     let deferred: Arc<std::sync::OnceLock<Arc<GeminiPanel>>> = Arc::default();
     struct Late(Arc<std::sync::OnceLock<Arc<GeminiPanel>>>);
@@ -1303,7 +1290,7 @@ async fn failed_init_syncs_email_and_only_exposes_safe_checks() {
         ));
         let slots = Arc::new(Slots::default());
         let sched = Arc::new(Sched::default());
-        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        let mut deps = GeminiPanelDeps::new(host.clone());
         deps.proxy_pool = Some(Arc::new(Pool));
         deps.slot_sync = slots.clone();
         deps.scheduler = sched.clone();
@@ -1359,28 +1346,12 @@ async fn retry_from_init_reruns_everything_and_needs_credential() {
 
 #[tokio::test]
 async fn crag_seat_unavailable_fails_init_without_touching_credential() {
-    struct NoSeat;
-    #[async_trait]
-    impl vm2_gemini_admin::collab::GeminiSubscriptionApi for NoSeat {
-        async fn ensure_environment_seat(&self, _env_id: &str, _env: &Value) -> bool {
-            false
-        }
-        async fn release_environment(
-            &self,
-            _env_id: &str,
-            _ignore_missing: bool,
-            _defer_on_failure: bool,
-        ) -> Result<Value, PanelError> {
-            Ok(json!({}))
-        }
-    }
     let mut env = base_env("authorized");
     env["payload_mode"] = json!("crag_subscription");
     env["crag_license"] = json!({"valid": false, "seat_required": true});
     let host = FakeHost::new(env);
-    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    let mut deps = GeminiPanelDeps::new(host.clone());
     deps.proxy_pool = Some(Arc::new(Pool));
-    deps.subscription = Some(Arc::new(NoSeat));
     let p = Arc::new(GeminiPanel::new(deps));
     login_completes(&p, &host).await;
     wait_until(|| host.onboarding()["status"] == json!("failed")).await;
@@ -1526,7 +1497,7 @@ async fn workspace_team_skips_usage_probe_and_grant_revoked_skips_periodic_check
         envs: json!([revoked_env]),
         calls: Mutex::new(Vec::new()),
     });
-    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    let mut deps = GeminiPanelDeps::new(host.clone());
     deps.proxy_pool = Some(Arc::new(Pool));
     let bg = vm2_gemini_admin::background::Background {
         panel: Arc::new(GeminiPanel::new(deps)),

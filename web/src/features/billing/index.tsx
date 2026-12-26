@@ -23,7 +23,6 @@ import { StatCard } from '@/components/stat-card'
 import { meQueryOptions } from '@/features/auth/queries'
 import { billingQueryOptions } from '@/features/billing/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
-import { CragShopLink } from '@/features/vm/crag-license-editor'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { type BillingPlatform, emptyTotals, splitBilling } from './split'
 
@@ -81,7 +80,6 @@ export function BillingPage() {
       description='当前日志保留窗口内的请求、成功、失败和费用。保留时间在设置的日志保留页调整。'
       extra={
         <div className='flex flex-wrap items-center gap-2'>
-          <CragShopLink />
           <div
             role='group'
             aria-label='统计分组'

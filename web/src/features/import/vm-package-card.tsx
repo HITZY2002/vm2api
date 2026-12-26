@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { ComputerOsOption } from '@/types/panel-routing'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { RuntimeType } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -8,19 +7,8 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Textarea } from '@/components/ui/textarea'
-import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import {
-  CRAG_DEBIAN13_SLOT_NOTICE,
-  VM_COMPUTER_OS_OPTIONS,
-  isCragDebian13Kernel,
-} from '@/features/vm/create-options'
-import { kvmAvailabilityFromLocal } from '@/features/vm/machine-spec'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
-import {
-  readPackageFacts,
-  type PackageRead,
-} from '@/features/vm/vm-package-view'
+import { readPackageFacts } from '@/features/vm/vm-package-view'
 import { GEMINI_INVENTORY_KEY } from './gemini-operations'
 
 type ImportResult = {
@@ -68,7 +56,7 @@ export function progressOf(
           : `${result.vm.id} 初装已排队，探测未完成`
         : `${result.vm.id} 已创建`
   const renamed = result.renamed_from
-    ? `${result.renamed_from} 已占用，落到 ${result.vm.id}`
+    ? `已为 ${result.renamed_from} 分配新编号 ${result.vm.id}`
     : ''
   const failure =
     result.start_error ||
@@ -84,14 +72,18 @@ function applyRuntimeToDoc(
   root: Record<string, unknown>,
   runtimeType: RuntimeType
 ): Record<string, unknown> {
-  const vm =
-    root.vm && typeof root.vm === 'object' && !Array.isArray(root.vm)
-      ? (root.vm as Record<string, unknown>)
-      : null
-  return {
-    ...root,
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v)
+  const local = (value: Record<string, unknown>) => ({
+    ...value,
     runtime_type: runtimeType,
-    ...(vm ? { vm: { ...vm, runtime_type: runtimeType } } : {}),
+    // A backup may include the former container name, ports or node address.
+    ...('runtime' in value ? { runtime: { type: runtimeType } } : {}),
+  })
+  return {
+    ...local(root),
+    ...(isObject(root.vm) ? { vm: local(root.vm) } : {}),
+    ...(isObject(root.environment) ? { environment: local(root.environment) } : {}),
   }
 }
 
@@ -117,86 +109,24 @@ export function applyPackageRuntimeOverride(
   return applyRuntimeToDoc(root, runtimeType)
 }
 
-/** 导入页的模拟系统短标签：不写「真机」，避免误以为会得到真实 Apple 硬件或 macOS 主机。 */
-const PACKAGE_COMPUTER_OS_LABEL: Record<ComputerOsOption, string> = {
-  macos: 'macOS',
-  linux: 'Linux',
-  windows: 'Windows',
-  auto: '自动均衡',
-}
-
-function applyComputerOsToVm(
-  vm: Record<string, unknown>,
-  computerOs: ComputerOsOption
-): Record<string, unknown> {
-  // 后端建计算机时 target_computer_os 优先于 computer_os：具体系统两者都写，
-  // auto 只写 computer_os 并去掉 target（后端拒收 target=auto，按槽位均衡落系统）。
-  const { target_computer_os: _drop, ...rest } = vm
-  return computerOs === 'auto'
-    ? { ...rest, computer_os: 'auto' }
-    : { ...rest, computer_os: computerOs, target_computer_os: computerOs }
-}
-
-/** 把导入页选的模拟计算机系统写进包的 `vm`（兼容 `{package: …}` 外层）；结构不对原样返回。 */
-export function applyPackageComputerOsOverride(
-  doc: unknown,
-  computerOs: ComputerOsOption
-): unknown {
-  const asRecord = (v: unknown) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? (v as Record<string, unknown>)
-      : null
-  const root = asRecord(doc)
-  if (!root) return doc
-  const inner = asRecord(root.package)
-  const target = inner ?? root
-  const vm = asRecord(target.vm)
-  if (!vm) return doc
-  const patched = { ...target, vm: applyComputerOsToVm(vm, computerOs) }
-  return inner ? { ...root, package: patched } : patched
-}
-
-/**
- * 导入页「模拟计算机系统」只对会新建计算机的 Claude 包生效：GPT / Gemini 包、
- * 自带身份（指纹 / 机器档案 / 计算机文件）的包后端保留原样，不给选。
- */
-export function packageComputerOsChoice(facts: PackageRead | null): {
-  selectable: boolean
-  locked: ComputerOsOption | null
-} {
-  if (
-    !facts ||
-    !facts.ok ||
-    facts.isCodex ||
-    facts.isGemini ||
-    facts.keepsIdentity
-  ) {
-    return { selectable: false, locked: null }
+export function packageAccountError(raw: string): string {
+  try {
+    const root = JSON.parse(raw)
+    const doc = root?.package ?? root
+    const accounts = doc?.credential?.accounts
+    if (accounts !== undefined && (!Array.isArray(accounts) || accounts.length !== 1))
+      return '每个容器限一个账号。请检查凭证，多个账号请拆分后分别导入。'
+    if ([doc, doc?.vm, doc?.environment].some((value) => value?.node_id))
+      return '账号包指向远端节点，请使用本机账号包。'
+    if ([doc, doc?.vm, doc?.environment].some((value) => value?.dataplane || value?.crag_kernel_version))
+      return '账号包包含已停用的推理组件，请重新导出仅含账号的包。'
+    return ''
+  } catch {
+    return 'JSON 无效，请检查格式后重试'
   }
-  return { selectable: true, locked: facts.specOs }
 }
-
-/** 实际提交的包：仅在用户改选且该包可选时写入系统；不改选则与旧版逐字节一致。 */
-export function packageImportBody(input: {
-  parsed: unknown
-  facts: PackageRead | null
-  codexRuntime: RuntimeType
-  computerOsOverride: ComputerOsOption | null
-}): unknown {
-  const { parsed, facts } = input
-  if (facts && facts.ok && facts.isCodex) {
-    return applyPackageRuntimeOverride(parsed, input.codexRuntime)
-  }
-  const choice = packageComputerOsChoice(facts)
-  // 带固定规格的包由规格定系统（后端同口径），不改写。
-  if (!choice.selectable || choice.locked || input.computerOsOverride == null)
-    return parsed
-  return applyPackageComputerOsOverride(parsed, input.computerOsOverride)
-}
-
 export function VmPackageImportCard() {
   const qc = useQueryClient()
-  const createOptions = useQuery(vmCreateOptionsQueryOptions())
   const fileRef = useRef<HTMLInputElement>(null)
   const packageFieldId = useId()
   const progressLabelId = useId()
@@ -204,14 +134,6 @@ export function VmPackageImportCard() {
   const [parseError, setParseError] = useState('')
   const [result, setResult] = useState<ImportResult | null>(null)
   const [tick, setTick] = useState(0)
-  const [codexRuntimeOverride, setCodexRuntimeOverride] =
-    useState<RuntimeType | null>(null)
-  const [computerOsOverride, setComputerOsOverride] =
-    useState<ComputerOsOption | null>(null)
-  const resetOverrides = () => {
-    setCodexRuntimeOverride(null)
-    setComputerOsOverride(null)
-  }
   const importPackage = useMutation({
     mutationFn: (body: unknown) =>
       api<ImportResult>('/api/panel/vms/package', {
@@ -233,7 +155,7 @@ export function VmPackageImportCard() {
       const id = data?.vm?.id
       toast.success(
         data?.renamed_from
-          ? `${data.renamed_from} 已占用，已创建 ${id}`
+          ? `已为 ${data.renamed_from} 分配新编号 ${id}`
           : `已创建 ${id || '虚拟机'}`
       )
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
@@ -251,27 +173,11 @@ export function VmPackageImportCard() {
   const facts = parseError ? null : readPackageFacts(text)
   const geminiPackage = !!(facts && facts.ok && facts.isGemini)
   const codexPackage = !!(facts && facts.ok && facts.isCodex)
-  const kvmAvail = kvmAvailabilityFromLocal({
-    fetching: createOptions.isFetching,
-    error: createOptions.error,
-    kvm: createOptions.data?.kvm,
-  })
-  const kvmBlocked =
-    kvmAvail.status === 'disabled' || kvmAvail.status === 'unknown'
-  const rawCodexRuntime: RuntimeType =
-    codexRuntimeOverride ??
-    (facts && facts.ok ? facts.runtimeType : null) ??
-    'host'
-  const codexRuntime: RuntimeType =
-    rawCodexRuntime === 'kvm' && kvmBlocked ? 'host' : rawCodexRuntime
-  const codexRuntimeLabel =
-    codexRuntime === 'host'
-      ? '宿主机服务'
-      : codexRuntime === 'kvm'
-        ? '虚拟机 (KVM)'
-        : '容器 (Docker)'
+  const accountError = codexPackage ? packageAccountError(text) : ''
+  const codexRuntimeLabel = '本机 Docker · 官方 App Server'
 
   const submit = () => {
+    if (busy || (!codexPackage && !geminiPackage) || accountError) return
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
@@ -282,28 +188,9 @@ export function VmPackageImportCard() {
     setParseError('')
     setTick(0)
     setResult(null)
-    importPackage.mutate(
-      packageImportBody({
-        parsed,
-        facts,
-        codexRuntime,
-        computerOsOverride,
-      })
-    )
+    importPackage.mutate(codexPackage ? applyPackageRuntimeOverride(parsed, 'docker') : parsed)
   }
-  const osChoice = packageComputerOsChoice(facts)
-  const packageComputerOs: ComputerOsOption | null =
-    osChoice.locked ??
-    computerOsOverride ??
-    (facts && facts.ok ? facts.computerOs : null)
 
-  const cragOsPackage = !!(
-    facts &&
-    facts.ok &&
-    !facts.isCodex &&
-    !facts.isGemini &&
-    isCragDebian13Kernel(facts.kernel)
-  )
   const progress = progressOf(result, busy, tick)
   const summary =
     facts && facts.ok
@@ -312,10 +199,6 @@ export function VmPackageImportCard() {
           facts.platform,
           facts.email !== '—' ? facts.email : null,
           codexPackage ? codexRuntimeLabel : facts.runtime,
-          cragOsPackage ? 'CRAG Debian 13' : null,
-          osChoice.selectable && packageComputerOs
-            ? `模拟 ${PACKAGE_COMPUTER_OS_LABEL[packageComputerOs]}`
-            : null,
           facts.fingerprint,
           facts.proxy,
           facts.credential,
@@ -327,9 +210,7 @@ export function VmPackageImportCard() {
   return (
     <div className='space-y-4'>
       <p className='max-w-[62ch] text-sm leading-relaxed text-muted-foreground'>
-        用一份无状态 JSON 包导入 Anthropic（Docker / KVM）、Gemini 或 Codex
-        的整套凭证、邮箱、代理与环境指纹；导入时自动按顺序分配新槽位（兼容旧版
-        v1 包）。
+        使用 JSON 包导入 Codex 账号或 Gemini 环境。Codex 账号会分配新的独立 Docker 容器。
       </p>
       <div className='space-y-1.5'>
         <Label htmlFor={packageFieldId}>虚拟机包 JSON</Label>
@@ -342,7 +223,7 @@ export function VmPackageImportCard() {
           placeholder='把 vm2api-vm-package 贴在这里'
           onChange={(e) => {
             setText(e.target.value)
-            resetOverrides()
+            setResult(null)
             if (parseError) setParseError('')
           }}
         />
@@ -356,82 +237,13 @@ export function VmPackageImportCard() {
           <p className='truncate font-mono text-xs text-muted-foreground'>
             {summary}
           </p>
-          {codexPackage ? (
-            <div className='space-y-2 rounded-lg border bg-muted/20 p-3'>
-              <div className='space-y-0.5'>
-                <p className='text-xs font-medium text-foreground'>
-                  GPT 运行形态
-                </p>
-                <p className='text-xs text-muted-foreground'>
-                  默认直接使用宿主机服务（不使用容器 /
-                  KVM）；如确需兼容旧方式也可改选 Docker 或 KVM。
-                </p>
-              </div>
-              <ChoiceTiles
-                label='导入包运行形态'
-                value={codexRuntime}
-                onChange={(next) => setCodexRuntimeOverride(next)}
-                choices={[
-                  {
-                    value: 'host',
-                    title: '宿主机服务（推荐）',
-                    detail: '不使用容器 / KVM，复用宿主机 Rust Codex 内核。',
-                  },
-                  {
-                    value: 'docker',
-                    title: '容器 (Docker)',
-                    detail: '兼容旧形态：创建轻量占位容器。',
-                  },
-                  {
-                    value: 'kvm',
-                    title: '虚拟机 (KVM)',
-                    detail:
-                      kvmAvail.status === 'disabled' ||
-                      kvmAvail.status === 'unknown'
-                        ? kvmAvail.reason
-                        : '独立内核与硬件指纹，需宿主 /dev/kvm。',
-                    disabled: kvmBlocked,
-                  },
-                ]}
-              />
-            </div>
-          ) : null}
-          {osChoice.selectable ? (
-            <div className='space-y-2 rounded-lg border bg-muted/20 p-3'>
-              <div className='space-y-0.5'>
-                <p className='text-xs font-medium text-foreground'>
-                  模拟计算机系统
-                </p>
-                <p className='text-xs text-muted-foreground'>
-                  {osChoice.locked
-                    ? `包内带固定规格，系统按规格固定为 ${PACKAGE_COMPUTER_OS_LABEL[osChoice.locked]}。`
-                    : packageComputerOs
-                      ? '新槽对外呈现的模拟计算机身份（系统特征与硬件指纹），创建后固定。槽位本身仍是 Linux 容器 / 虚拟机，不是真实 Apple 硬件或 macOS 主机。'
-                      : '包里未指定：不选则按旧包处理（模拟 Linux 计算机）。选 macOS 只改变对外呈现的模拟身份，槽位本身仍是 Linux 容器 / 虚拟机。'}
-                </p>
-              </div>
-              <Segmented<ComputerOsOption | ''>
-                label='导入包模拟计算机系统'
-                value={packageComputerOs ?? ''}
-                onChange={(next) => {
-                  if (next) setComputerOsOverride(next)
-                }}
-                disabled={busy || !!osChoice.locked}
-                options={VM_COMPUTER_OS_OPTIONS.map(([value]) => ({
-                  value,
-                  label: PACKAGE_COMPUTER_OS_LABEL[value],
-                }))}
-              />
-            </div>
-          ) : null}
-          {cragOsPackage ? (
-            <p
-              role='note'
-              className='text-xs text-[color:var(--status-caution)]'
-            >
-              {CRAG_DEBIAN13_SLOT_NOTICE}
-            </p>
-          ) : null}
+            {accountError ? (
+              <p role='alert' className='text-xs text-destructive'>{accountError}</p>
+            ) : codexPackage ? (
+              <p className='text-xs text-muted-foreground'>使用本机 Docker 和官方 Codex App Server。旧包的运行方式会统一改为 Docker，系统为 Debian 12。</p>
+            ) : !geminiPackage ? (
+              <p role='alert' className='text-xs text-destructive'>此版本不支持该平台的运行环境。</p>
+            ) : null}
         </div>
       ) : null}
       {progress ? (
@@ -462,7 +274,6 @@ export function VmPackageImportCard() {
             if (!file) return
             file.text().then((raw) => {
               setText(raw)
-              resetOverrides()
               setParseError('')
               setResult(null)
             })
@@ -479,16 +290,14 @@ export function VmPackageImportCard() {
         <Button
           size='sm'
           loading={busy}
-          disabled={!text.trim() || busy}
+          disabled={busy || (!codexPackage && !geminiPackage) || !!accountError}
           onClick={submit}
         >
           {busy
             ? '创建中…'
             : geminiPackage
               ? '导入并创建 Gemini 环境'
-              : codexPackage && codexRuntime === 'host'
-                ? '导入并创建宿主机槽'
-                : '创建槽位'}
+              : '导入并创建 Docker 槽位'}
         </Button>
       </div>
     </div>

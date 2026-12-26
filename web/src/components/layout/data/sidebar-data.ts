@@ -4,7 +4,6 @@ import type { WebExtension } from '@/extensions/types'
 import {
   Boxes,
   Cable,
-  CreditCard,
   ChartColumn,
   Cpu,
   Database,
@@ -12,7 +11,6 @@ import {
   HardDrive,
   History,
   KeyRound,
-  Layers,
   LayoutDashboard,
   MessageSquareText,
   Network,
@@ -49,7 +47,6 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '分组池', url: '/pools', icon: Network },
       { title: '规格', url: '/specs', icon: Cpu },
       { title: '代理', url: '/proxies', icon: Cable },
-      { title: '订阅 CRAG', url: '/crag-subscription', icon: CreditCard },
     ],
   },
   {
@@ -67,7 +64,6 @@ const ALL_GROUPS: NavGroup[] = [
     items: [
       { title: '设置', url: '/settings', icon: Settings },
       { title: '插件', url: '/plugins', icon: Puzzle },
-      { title: '内核', url: '/wrap', icon: Layers },
       { title: '数据库', url: '/database', icon: Database },
     ],
   },

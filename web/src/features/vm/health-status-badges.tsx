@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 import {
   accountStatus,
   codexWeeklyRestriction,
+  hasQualityRestriction,
   isRestrictedSchedule,
 } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
@@ -38,7 +39,9 @@ import {
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   clearVmRestriction,
-  recoverCopy,
+  qualityHint,
+  recoveryDescription,
+  restrictionTitle,
 } from '@/features/vm/clear-restriction'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 
@@ -242,12 +245,13 @@ export function HealthEvidenceDialog({
       (verdict?.operator_pause?.until_ms ?? 0) > now ||
       isRestrictedSchedule(vm))
 
-  const showRecover = canRecover && hasRecoverableIssue
-  const degradedCopy =
-    !vm.gemini && vm.openai_degradation?.restricted === true
-      ? recoverCopy(vm)
-      : null
-  const showUnban = !vm.gemini && canUnban && isBanCandidate
+  const qualityHold = hasQualityRestriction(vm)
+  const showRecover =
+    canRecover &&
+    (qualityHold
+      ? !isRevoked && credKind !== 'banned' && restrictionTitle(vm) != null
+      : hasRecoverableIssue)
+  const showUnban = canUnban && isBanCandidate
 
   const credAxisSummary = (() => {
     if (!verdict) return { key: 'unknown', text: '无裁决快照', cls: 'off' }
@@ -326,13 +330,7 @@ export function HealthEvidenceDialog({
         qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
-      toast.success(
-        vm.gemini
-          ? '模型复测完成'
-          : clearBan
-            ? '已解除账号封禁标记'
-            : (degradedCopy?.done ?? '已清理可恢复限制')
-      )
+      toast.success(clearBan ? '已清除本地封禁标记' : '已清理可恢复限制')
       setConfirmStep(null)
       onOpenChange(false)
     } catch (err) {
@@ -535,6 +533,9 @@ export function HealthEvidenceDialog({
 
           {errBanner}
 
+          {qualityHold ? (
+            <p className='text-xs text-muted-foreground'>{qualityHint}</p>
+          ) : null}
           {showRecover || showUnban ? (
             <div className='mt-2 flex flex-wrap items-center justify-end gap-2 border-t pt-3'>
               {showRecover ? (
@@ -568,27 +569,9 @@ export function HealthEvidenceDialog({
       <ConfirmDialog
         open={confirmStep !== null}
         onOpenChange={(next) => !next && setConfirmStep(null)}
-        title={
-          vm.gemini
-            ? '立即复测模型'
-            : isUnban
-              ? '强制解封账号？'
-              : (degradedCopy?.title ?? '一键恢复调度？')
-        }
-        desc={
-          vm.gemini
-            ? `使用 ${vm.id} 测试模型，通过后恢复调度。`
-            : isUnban
-              ? `清除 ${vm.id} 封禁并恢复调度。`
-              : (degradedCopy?.desc ?? `清除 ${vm.id} 冷却与熔断并恢复调度。`)
-        }
-        confirmText={
-          vm.gemini
-            ? '立即复测'
-            : isUnban
-              ? '确认解封'
-              : (degradedCopy?.confirmText ?? '确认恢复')
-        }
+        title={isUnban ? '清除本地封禁标记？' : '清除冷却和熔断？'}
+        desc={recoveryDescription(vm, isUnban)}
+        confirmText={isUnban ? '确认解封' : '确认恢复'}
         destructive
         isLoading={busy !== null}
         handleConfirm={() => void runAction(isUnban)}

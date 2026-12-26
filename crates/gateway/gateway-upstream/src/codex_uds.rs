@@ -40,6 +40,31 @@ pub use slot_identity::{
     ResolvedCodexSlotIdentity, inject_codex_identity_options, resolve_codex_slot_identity,
 };
 
+// A per-slot daemon can publish its socket just after the scheduler sees the slot.
+// Retry only the local connect syscall, before request bytes exist on the wire.
+// Health probes, shared daemons and permission errors retain fail-fast semantics.
+async fn connect_ready_slot(path: &Path) -> std::io::Result<UnixStream> {
+    let per_slot = path.file_name().is_some_and(|x| x == "codex-kernel.sock");
+    let mut waits = [40, 80, 160, 320, 500, 750].into_iter();
+    loop {
+        match UnixStream::connect(path).await {
+            Err(err)
+                if per_slot
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                let Some(ms) = waits.next() else {
+                    return Err(err);
+                };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub struct CodexUpstreamResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -1043,6 +1068,78 @@ fn header_upstream_sent_is_zero(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+// Only the private, authenticated per-slot UDS parser can attest to a validation
+// error before dispatch. Forwarded client headers and real upstream responses
+// must never be interpreted as local validation failures.
+fn native_pre_dispatch_validation(
+    status: StatusCode,
+    headers: &HeaderMap,
+    local_only: bool,
+) -> Option<GatewayError> {
+    if !local_only
+        || status != StatusCode::BAD_REQUEST
+        || headers.get("x-codex-transport")?.as_bytes() != b"app-server"
+        || headers.get("x-kin-upstream-sent")?.as_bytes() != b"0"
+    {
+        return None;
+    }
+    let code = headers.get("x-vm2-native-validation")?.to_str().ok()?;
+    if !(1..=80).contains(&code.len())
+        || !code.starts_with(|ch: char| ch.is_ascii_lowercase())
+        || !code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(GatewayError::Blocked {
+        http_status: 400,
+        code: code.to_owned().into(),
+        message: code.to_owned().into(),
+    })
+}
+
+// Only trust the authenticated local adapter before a turn has been sent. Do not
+// forward a free-form JSON message, upstream error or account binding failure.
+fn native_pre_dispatch_conflict(
+    status: StatusCode,
+    headers: &HeaderMap,
+    local_only: bool,
+    body: &[u8],
+) -> Option<GatewayError> {
+    if !local_only
+        || status != StatusCode::CONFLICT
+        || headers.get("x-codex-transport")?.as_bytes() != b"app-server"
+        || headers.get("x-kin-upstream-sent")?.as_bytes() != b"0"
+    {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = json.get("error")?;
+    let code = error.get("code")?.as_str()?;
+    if error.get("type")?.as_str()? != "invalid_request_error"
+        || error.get("message")?.as_str()? != code
+        || !matches!(
+            code,
+            "native_continuation_expired_or_wrong_slot"
+                | "native_continuation_owner_mismatch"
+                | "native_tools_changed_start_new_thread"
+                | "native_tool_choice_changed_start_new_thread"
+                | "native_instructions_changed_start_new_thread"
+                | "missing_or_unknown_tool_call_id"
+                | "native_tool_output_type_mismatch"
+                | "native_tool_turn_settings_changed"
+                | "session_busy"
+                | "duplicate_request_id"
+        )
+    {
+        return None;
+    }
+    Some(GatewayError::Blocked {
+        http_status: 409,
+        code: code.to_owned().into(),
+        message: code.to_owned(),
+    })
+}
+
 fn body_has_account_error(body: &[u8], codes: &[&str]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
@@ -1075,6 +1172,32 @@ fn stale_response_owner() -> GatewayError {
         code: "previous_response_not_found".into(),
         message: "Cannot resume the previous response on this slot.".into(),
     }
+}
+
+fn require_local_app_server_target(
+    root: &Path,
+    vm_id: &str,
+    target: &ResolvedCodexTarget,
+    mock_url_set: bool,
+    per_slot: bool,
+) -> Result<(), GatewayError> {
+    let canonical = root.join("vms").join(vm_id).join("run/codex-kernel.sock");
+    if !per_slot
+        || mock_url_set
+        || target.is_shared
+        || target.socket_path != canonical
+        || target.socket_path.is_symlink()
+        || vm_id.is_empty()
+        || vm_id.starts_with('.')
+        || vm_id.contains('/')
+    {
+        return Err(GatewayError::Blocked {
+            http_status: 503,
+            code: "official_app_server_required".into(),
+            message: "The local Codex App Server is required for this slot.".into(),
+        });
+    }
+    Ok(())
 }
 
 fn stale_file_owner() -> GatewayError {
@@ -1172,7 +1295,7 @@ impl CodexUdsClient {
     // upgrade have been sent. Both HTTP and WS retain one outer connect budget.
     async fn connect_local(&self, sock_path: &Path) -> std::io::Result<UnixStream> {
         loop {
-            match UnixStream::connect(sock_path).await {
+            match connect_ready_slot(sock_path).await {
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -1814,10 +1937,22 @@ impl CodexUdsClient {
             inject_codex_identity_options(prepared_envelope, &identity);
         }
 
+        let mock_url = self.resolve_http_mock_url(vm);
+        let target = self.resolve_codex_target(vm);
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1") {
+            require_local_app_server_target(
+                &self.project_root,
+                vm.vm_id.as_str(),
+                &target,
+                mock_url.is_some(),
+                is_codex_per_slot_mode(),
+            )?;
+        }
+
         // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
         // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
         // `CancelToken` propagation.
-        if let Some(mock_base) = self.resolve_http_mock_url(vm) {
+        if let Some(mock_base) = mock_url {
             self.verify_response_owner(vm, owner, None)?;
             self.verify_file_owner(vm, file, None)?;
             if vm.dataplane.eq_ignore_ascii_case("http_mock")
@@ -1851,8 +1986,6 @@ impl CodexUdsClient {
         } else {
             CODEX_KERNEL_RESPONSES_PATH
         };
-        let target = self.resolve_codex_target(vm);
-
         let shared = target.is_shared && !account_ref.is_empty();
         if owner.is_some_and(|o| {
             shared != o.kernel_account.is_some() || account_ref != vm.vm_id.as_str()
@@ -1938,6 +2071,28 @@ impl CodexUdsClient {
                     stream_idle_timeout,
                 )
                 .await?;
+            let local_only = !target.is_shared
+                && target.token.is_some()
+                && std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1");
+            if let Some(problem) =
+                native_pre_dispatch_validation(resp.status, &resp.headers, local_only)
+            {
+                // Drain the small local failure response before releasing the UDS connection.
+                let _ = resp.body.collect_bounded(MAX_MISMATCH_BODY_BYTES).await;
+                return Err(problem);
+            }
+            if local_only
+                && resp.status == StatusCode::CONFLICT
+                && header_upstream_sent_is_zero(&resp.headers)
+            {
+                let bytes = resp.body.collect_bounded(MAX_MISMATCH_BODY_BYTES).await?;
+                if let Some(problem) =
+                    native_pre_dispatch_conflict(resp.status, &resp.headers, local_only, &bytes)
+                {
+                    return Err(problem);
+                }
+                resp.body = CodexBodyStream::Buffered(Some(bytes));
+            }
             if !shared
                 || !header_upstream_sent_is_zero(&resp.headers)
                 || !matches!(resp.status, StatusCode::CONFLICT | StatusCode::NOT_FOUND)
@@ -2080,6 +2235,16 @@ impl CodexUdsClient {
             ));
         }
         let target = self.resolve_codex_target(vm);
+        let mock_url = self.resolve_http_mock_url(vm);
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1") {
+            require_local_app_server_target(
+                &self.project_root,
+                vm.vm_id.as_str(),
+                &target,
+                mock_url.is_some(),
+                is_codex_per_slot_mode(),
+            )?;
+        }
         let effective_gen = if env_generation >= 1 {
             env_generation
         } else if target.is_shared {
@@ -2131,7 +2296,7 @@ impl CodexUdsClient {
             })?,
         );
 
-        if let Some(mock_base) = self.resolve_http_mock_url(vm) {
+        if let Some(mock_base) = mock_url {
             let mut hdrs = HeaderMap::new();
             for (k, v) in headers {
                 if let (Ok(hn), Ok(hv)) = (

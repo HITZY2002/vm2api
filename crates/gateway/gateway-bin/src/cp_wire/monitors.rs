@@ -53,7 +53,17 @@ impl ChatTransport for InProcessChat {
                 });
             }
             let mut headers = http::HeaderMap::new();
+            let mut stream_idle_ms: Option<u64> = None;
+            let mut max_body_bytes: Option<usize> = None;
             for (k, v) in &req.headers {
+                if k.eq_ignore_ascii_case("x-kin-stream-idle-ms") {
+                    stream_idle_ms = v.trim().parse::<u64>().ok().filter(|n| *n > 0);
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("x-kin-max-body-bytes") {
+                    max_body_bytes = v.trim().parse::<usize>().ok().filter(|n| *n > 0);
+                    continue;
+                }
                 if let (Ok(n), Ok(v)) = (
                     http::HeaderName::from_bytes(k.as_bytes()),
                     http::HeaderValue::from_str(v),
@@ -82,6 +92,12 @@ impl ChatTransport for InProcessChat {
             let router = self.router.clone();
             // Spawn onto a fresh Tokio task so the inner dataplane Router::oneshot call does not
             // nest its stack frame on top of the outer control-plane HTTP handler stack.
+            enum BodyOutcome {
+                Data(Vec<u8>),
+                IdleTimeout,
+                Overflow,
+                Err(String),
+            }
             let mut handle = tokio::spawn(async move {
                 let resp = match router.oneshot(request).await {
                     Ok(resp) => resp,
@@ -100,10 +116,48 @@ impl ChatTransport for InProcessChat {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
-                    .await
-                    .map(|b| b.to_vec());
-                (status, h, ct, bytes)
+                let body_out = if stream_idle_ms.is_none() && max_body_bytes.is_none() {
+                    match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
+                        Ok(b) => BodyOutcome::Data(b.to_vec()),
+                        Err(e) => BodyOutcome::Err(e.to_string()),
+                    }
+                } else {
+                    use http_body_util::BodyExt;
+                    let cap = max_body_bytes.unwrap_or(64 * 1024 * 1024);
+                    let mut body_stream = resp.into_body();
+                    let mut buf = Vec::new();
+                    loop {
+                        let next = match stream_idle_ms {
+                            Some(idle) => match tokio::time::timeout(
+                                Duration::from_millis(idle),
+                                body_stream.frame(),
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    drop(body_stream);
+                                    break BodyOutcome::IdleTimeout;
+                                }
+                            },
+                            None => body_stream.frame().await,
+                        };
+                        match next {
+                            None => break BodyOutcome::Data(buf),
+                            Some(Err(e)) => break BodyOutcome::Err(e.to_string()),
+                            Some(Ok(frame)) => {
+                                if let Ok(chunk) = frame.into_data() {
+                                    if buf.len().saturating_add(chunk.len()) > cap {
+                                        drop(body_stream);
+                                        break BodyOutcome::Overflow;
+                                    }
+                                    buf.extend_from_slice(&chunk);
+                                }
+                            }
+                        }
+                    }
+                };
+                (status, h, ct, body_out)
             });
             match tokio::time::timeout(Duration::from_millis(req.timeout_ms), &mut handle).await {
                 Err(_) => {
@@ -119,12 +173,22 @@ impl ChatTransport for InProcessChat {
                     code: "fetch_error".into(),
                     message: e.to_string(),
                 }),
-                Ok(Ok((_, _, _, Err(e)))) => Err(TransportError {
+                Ok(Ok((_, _, _, BodyOutcome::IdleTimeout))) => Err(TransportError {
+                    aborted: false,
+                    code: "fingerprint_stream_idle_timeout".into(),
+                    message: "stream idle timeout".into(),
+                }),
+                Ok(Ok((_, _, _, BodyOutcome::Overflow))) => Err(TransportError {
+                    aborted: false,
+                    code: "fingerprint_output_overflow".into(),
+                    message: "response stream exceeded byte limit".into(),
+                }),
+                Ok(Ok((_, _, _, BodyOutcome::Err(e)))) => Err(TransportError {
                     aborted: false,
                     code: "fetch_error".into(),
-                    message: e.to_string(),
+                    message: e,
                 }),
-                Ok(Ok((status, headers, content_type, Ok(body)))) => Ok(ChatReply {
+                Ok(Ok((status, headers, content_type, BodyOutcome::Data(body)))) => Ok(ChatReply {
                     status,
                     headers,
                     content_type,
@@ -154,7 +218,164 @@ pub struct Shared {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
+/// A short-lived comparison tag binds the panel's samples to a single grant.
+/// It is not an authorization mechanism. Every sample uses the existing test-chat ACL.
+struct FingerprintInput<'a> {
+    round:&'a str, model:&'a str, effort:&'a str, prompt:&'a str, previous:Option<&'a str>,
+}
+impl<'a> FingerprintInput<'a> {
+    fn parse(args:&'a Value) -> Option<Self> {
+        let meta=&args["fingerprint"];
+        let round=meta["round"].as_str()?;
+        let model=args["model"].as_str()?;
+        let prompt=args["prompt"].as_str()?;
+        let effort=args["reasoning_effort"].as_str()?;
+        if meta["method"]!="dubias-v1" || uuid::Uuid::parse_str(round).is_err() || round.len()!=36
+            || !model.starts_with("gpt-") || model.len()>96 || model.trim()!=model
+            || prompt.trim().is_empty() || prompt.len()>4096
+            || !matches!(effort,"none"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra") {return None;}
+        let previous=match meta.get("binding") {
+            None=>None,
+            Some(value)=>{
+                let v=value.as_str()?;
+                if v.len()!=64 || !v.bytes().all(|c|c.is_ascii_hexdigit()){return None;}
+                Some(v)
+            }
+        };
+        Some(Self{round,model,effort,prompt,previous})
+    }
+    fn binding(&self,id:&str,snap:&vm2_monitors::openai_degraded::quality::Snapshot) -> String {
+        use sha2::{Digest,Sha256};
+        static NONCE:std::sync::OnceLock<uuid::Uuid>=std::sync::OnceLock::new();
+        let mut hash=Sha256::new();
+        hash.update(NONCE.get_or_init(uuid::Uuid::new_v4).as_bytes());
+        hash.update(json!([self.round,id,self.model,self.effort,snap.account,snap.version]).to_string());
+        format!("{:x}",hash.finalize())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fingerprint_round_rejects_changed_authorization_slot_and_parameters() {
+    let mut args=json!({"model":"gpt-6.3-astra","prompt":"samples","reasoning_effort":"low",
+       "fingerprint":{"round":uuid::Uuid::new_v4().to_string(),"method":"dubias-v1"}});
+    let mut snap=vm2_monitors::openai_degraded::quality::Snapshot{
+        account:"slot-owner".into(),version:Some(1),idle:true,samples:vec![],astra:true,
+    };
+    let input=FingerprintInput::parse(&args).unwrap();
+    let tag=input.binding("x",&snap);
+    assert_eq!(tag,input.binding("x",&snap));
+    assert_ne!(tag,input.binding("y",&snap));
+    for (field,value) in [("reasoning_effort","high"),("model","gpt-6.2-sol")] {
+        let mut next=args.clone();next[field]=json!(value);
+        assert_ne!(tag,FingerprintInput::parse(&next).unwrap().binding("x",&snap));
+    }
+    snap.version=Some(2);
+    assert_ne!(tag,input.binding("x",&snap));
+    snap.version=Some(1);snap.account="new".into();
+    assert_ne!(tag,input.binding("x",&snap));
+    args["fingerprint"]["binding"]=json!(tag);
+    assert_eq!(FingerprintInput::parse(&args).unwrap().previous,Some(tag.as_str()));
+    args["fingerprint"]["binding"]=json!("untrusted");
+    assert!(FingerprintInput::parse(&args).is_none());
+    args["fingerprint"]=json!(false);
+    assert!(FingerprintInput::parse(&args).is_none());
+}
+
 impl Shared {
+    /// Common readiness and grant checks for both kinds of single-slot diagnostics.
+    pub(super) async fn quality_snapshot(&self,id:&str,model:&str) -> Option<vm2_monitors::openai_degraded::quality::Snapshot> {
+        use super::panel::native_observation::{read_bound, review_snapshot};
+        if !vm2_slot::kind::native_slot_index(id).is_some_and(|n| n>1) {return None;}
+        let root=&self.plane.project_root;
+        let vm=self.record(id)?;
+        if vm["id"]!=id || !crate::control_plane::native_warmup_eligible(&vm)
+            || !super::slotexec::has_schedulable_credential(root,&vm) {return None;}
+        let key=format!("codex_vm:{id}");
+        let grant=vm2_schedcfg::codex::quota_grant(&vm);
+        if !grant.account_key.starts_with("openai:") || self.engine.config_snapshot().codex_grant(&key)?!=grant {return None;}
+        let raw=read_bound(root,id,grant.account_key.as_str(),grant.version,true,Some(model)).await?;
+        let now=vm2_jscompat::time::now_millis() as u64;
+        let live=self.engine.live_snapshot();
+        let node=live.nodes.iter().find(|n|n.node_key.as_str()==key)?;
+        let mut snap=review_snapshot(id,&raw,grant,model,now)?;
+        snap.idle &= node.enabled && !node.kernel_busy && !node.permanent_unschedulable && !node.probe_in_flight
+            && node.effective_in_flight==0 && node.in_flight==0 && node.session_queue_depth==0
+            && node.node_cooldown_until_ms<=now && node.active_model_cooldowns==0
+            && node.quota_util_5h_pct<100.0 && node.quota_util_7d_pct<100.0;
+        Some(snap)
+    }
+
+    /// One native turn for a panel sample or reserved review. No plugin writes or retries.
+    pub(super) async fn fingerprint_sample(&self, id:&str, args:&Value) -> Value {
+        let failure=|code:&str|json!({"ok":false,"log":[],"duration_ms":0,"error":{"code":code}});
+        let Some(input)=FingerprintInput::parse(args) else {return failure("invalid_fingerprint_request");};
+        let before = match self.quality_snapshot(id, input.model).await {
+            Some(s) if s.idle => s,
+            _ => {
+                let now = vm2_jscompat::time::now_millis() as u64;
+                let key = format!("codex_vm:{id}");
+                let code = self
+                    .engine
+                    .live_snapshot()
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_key.as_str() == key)
+                    .map(|node| {
+                        if node.quota_util_5h_pct >= 100.0 || node.quota_util_7d_pct >= 100.0 {
+                            "fingerprint_quota_exhausted"
+                        } else if node.node_cooldown_until_ms > now || node.active_model_cooldowns > 0 {
+                            "fingerprint_cooldown"
+                        } else {
+                            "fingerprint_unavailable"
+                        }
+                    })
+                    .unwrap_or("fingerprint_unavailable");
+                return failure(code);
+            }
+        };
+        let binding=input.binding(id,&before);
+        if input.previous.is_some_and(|v|v!=binding) {return failure("fingerprint_stale");}
+        let session_id=format!("kin-test-{}",uuid::Uuid::new_v4().simple());
+        let headers=[
+            ("x-session-id",session_id.as_str()),
+            ("session-id",session_id.as_str()),
+            ("x-kin-stream-idle-ms","75000"),
+            ("x-kin-max-body-bytes","524288"),
+        ];
+        let timeout=json!(360_000);
+        let mut out=self.test_chat(id,TestArgs{
+            model:input.model,prompt:input.prompt,max_tokens:None,reasoning_effort:Some(input.effort),
+            timeout_ms:Some(&timeout),extra:&headers,require_codex_terminal:true,
+            extra_input_content:None,skip_model_policy_check:false,
+            max_text_chars:Some(16_384),grade_final_answer:true,
+        }).await;
+        self.panel_test_chat_after(id,&mut out).await;
+        if out["ok"]!=true {
+            let raw = out["error"]["code"].as_str().unwrap_or("fingerprint_failed");
+            let mapped = match raw {
+                "aborted" | "stream_timeout" | "gateway_timeout" | "upstream_timeout"
+                | "upstream_stream_idle_timeout" | "fingerprint_stream_idle_timeout" => "fingerprint_timeout",
+                "fingerprint_output_overflow" => "fingerprint_output_overflow",
+                other => other,
+            };
+            return failure(mapped);
+        }
+        if !self.quality_snapshot(id,input.model).await.is_some_and(|after|input.binding(id,&after)==binding) {
+            return failure("fingerprint_stale");
+        }
+        if out["vm_id"]!=id || out["debug"]["pin_vm"]!=id
+            || out["debug"]["hit_vm"].as_str().is_some_and(|vm| !vm.is_empty() && vm!=id)
+            || out["stop_reason"]!="completed" || !out["text"].as_str().is_some_and(|s|!s.trim().is_empty()) {
+            return failure("fingerprint_incomplete");
+        }
+        // Never return the account key, an internal response body or the prompt log.
+        json!({"ok":true,"vm_id":id,"model":input.model,"request_model":out["model"],
+            "reported_model":out["debug"]["upstream_model"],"duration_ms":out["duration_ms"],
+            "log":[],"text":out["text"],"stop_reason":"completed","status":out["status"],
+            "binding":binding,"round":input.round})
+    }
+
     fn records(&self) -> Vec<Value> {
         self.plane
             .records()
@@ -189,6 +410,9 @@ impl Shared {
     /// Panel `POST /api/panel/vms/:id/test-chat`: executes `runVmTestChat` over the in-process
     /// gateway dataplane router with `node_cooldown` rewrite and 401 revoked-token probe recording.
     pub async fn panel_test_chat(&self, vm_id: &str, args: &Value) -> Value {
+        if args.get("fingerprint").is_some() {
+            return self.fingerprint_sample(vm_id,args).await;
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let mut out = self
             .test_chat(
@@ -206,6 +430,8 @@ impl Shared {
                         .unwrap_or(false),
                     extra_input_content: None,
                     skip_model_policy_check: false,
+                    max_text_chars: None,
+                    grade_final_answer: false,
                 },
             )
             .await;
@@ -238,6 +464,53 @@ impl Shared {
                 require_codex_terminal: true,
                 extra_input_content: audio.map(std::slice::from_ref),
                 skip_model_policy_check: true,
+                max_text_chars: None,
+                grade_final_answer: false,
+            },
+        )
+        .await
+    }
+
+    pub async fn review_codex_capability(&self, vm_id:&str, model:&str, prompt:&str, audio:Option<Value>, timeout_ms:u64) -> Value {
+        let timeout_val = json!(timeout_ms);
+        let max_tokens = json!(256);
+        let name = if audio.is_some() { "audio-probe" } else { "kin-test" };
+        let session_id = format!("{}-{}", name, uuid::Uuid::new_v4().simple());
+        let extra_hdrs = [("x-session-id", session_id.as_str()), ("session-id", session_id.as_str())];
+        let blocks = audio.map(|block| [block]);
+        self.test_chat(vm_id, TestArgs {
+            model, prompt, max_tokens:Some(&max_tokens), reasoning_effort: Some("low"),
+            timeout_ms:Some(&timeout_val), extra:&extra_hdrs, require_codex_terminal:true,
+            extra_input_content:blocks.as_ref().map(|b|b.as_slice()), skip_model_policy_check:true,
+            max_text_chars:Some(128), grade_final_answer:true,
+        }).await
+    }
+
+    pub async fn probe_codex_pelican(
+        &self,
+        vm_id: &str,
+        model: &str,
+        prompt: &str,
+        reasoning_effort: &str,
+        session_id: &str,
+        timeout_ms: u64,
+    ) -> Value {
+        let timeout_val = json!(timeout_ms);
+        let extra_hdrs = [("x-session-id", session_id), ("session-id", session_id)];
+        self.test_chat(
+            vm_id,
+            TestArgs {
+                model,
+                prompt,
+                max_tokens: None,
+                reasoning_effort: Some(reasoning_effort),
+                timeout_ms: Some(&timeout_val),
+                extra: &extra_hdrs,
+                require_codex_terminal: true,
+                extra_input_content: None,
+                skip_model_policy_check: true,
+                max_text_chars: Some(262_144),
+                grade_final_answer: false,
             },
         )
         .await
@@ -490,6 +763,8 @@ impl Shared {
                 require_codex_terminal: args.require_codex_terminal,
                 extra_input_content: args.extra_input_content,
                 skip_model_policy_check: args.skip_model_policy_check,
+                max_text_chars: args.max_text_chars,
+                grade_final_answer: args.grade_final_answer,
             },
             self.chat.as_ref(),
         )
@@ -657,6 +932,8 @@ struct TestArgs<'a> {
     require_codex_terminal: bool,
     extra_input_content: Option<&'a [Value]>,
     skip_model_policy_check: bool,
+    max_text_chars: Option<usize>,
+    grade_final_answer: bool,
 }
 
 // ---- warm-up ---------------------------------------------------------------------------------
@@ -932,6 +1209,8 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
                             .unwrap_or(false),
                         extra_input_content: None,
                         skip_model_policy_check: false,
+                        max_text_chars: None,
+                        grade_final_answer: false,
                     },
                 )
                 .await)
@@ -1050,6 +1329,8 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
                         require_codex_terminal: false,
                         extra_input_content: None,
                         skip_model_policy_check: false,
+                        max_text_chars: None,
+                        grade_final_answer: false,
                     },
                 )
                 .await)

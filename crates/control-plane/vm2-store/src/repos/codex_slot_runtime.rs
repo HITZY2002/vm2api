@@ -696,6 +696,18 @@ impl CodexSlotRuntimeRepo {
         Ok(accepted)
     }
 
+    /// Include tombstones and scheduler state even after a slot's local files disappear.
+    pub async fn slot_history_ids(&self) -> Result<Vec<String>> {
+        let db = self.store.db().write().await?;
+        let rows = db.query(
+            "SELECT vm_id FROM codex_slot_revision WHERE vm_id IS NOT NULL
+             UNION SELECT vm_id FROM codex_slot_runtime WHERE vm_id IS NOT NULL
+             UNION SELECT node_id FROM scheduler_node_penalties WHERE node_type='codex_vm' AND node_id IS NOT NULL
+             UNION SELECT node_id FROM scheduler_credential_health_states WHERE node_type='codex_vm' AND node_id IS NOT NULL",
+            &[],
+        ).await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
     /// An explicitly requested name can outlive both the VM file and the deletion queue.
     pub async fn has_slot_history(&self, id: &str) -> Result<bool> {
         let db = self.store.db().write().await?;

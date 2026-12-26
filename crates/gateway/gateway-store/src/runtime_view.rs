@@ -889,6 +889,21 @@ fn parse_kernel_capabilities(obj: &serde_json::Value) -> Vec<CompactString> {
     caps
 }
 
+fn native_codex_image_usage_enabled(
+    native_only: bool,
+    is_codex: bool,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if !native_only || !is_codex {
+        return false;
+    }
+    obj.get("runtime_capabilities")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("image_usage_v1"))
+        .and_then(|v| v.as_bool())
+        != Some(false)
+}
+
 pub fn parse_vm_runtime_record(
     project_root: &Path,
     val: &serde_json::Value,
@@ -935,7 +950,17 @@ pub fn parse_vm_runtime_record(
             .unwrap_or("unknown"),
     );
     let dataplane = resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing);
-    let kernel_capabilities = parse_kernel_capabilities(val);
+    let mut kernel_capabilities = parse_kernel_capabilities(val);
+    if native_codex_image_usage_enabled(
+        std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1"),
+        is_codex,
+        obj,
+    ) && !kernel_capabilities
+        .iter()
+        .any(|c| c.as_str() == "image_usage_v1")
+    {
+        kernel_capabilities.push(CompactString::from("image_usage_v1"));
+    }
     let crag_kernel_version = obj
         .get("crag_kernel_version")
         .and_then(|v| v.as_str())
@@ -2247,6 +2272,12 @@ mod tests {
             json!({}),
         );
         assert!(legacy_crag.kernel_capabilities.is_empty());
+        let plain = serde_json::json!({"id": "gpt-slot-10", "platform": "codex"}).as_object().unwrap().clone();
+        assert!(native_codex_image_usage_enabled(true, true, &plain));
+        assert!(!native_codex_image_usage_enabled(false, true, &plain));
+        assert!(!native_codex_image_usage_enabled(true, false, &plain));
+        let disabled = serde_json::json!({"id": "gpt-slot-10", "platform": "codex", "runtime_capabilities": {"image_usage_v1": false}}).as_object().unwrap().clone();
+        assert!(!native_codex_image_usage_enabled(true, true, &disabled));
         assert_eq!(legacy_crag.crag_body_caps(), crate::CragBodyCaps::default());
 
         // Non-CRAG kernels never get `body.crag_*`, even when caps are (mis)reported.

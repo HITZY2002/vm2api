@@ -163,7 +163,7 @@ describe('Gemini account presentation', () => {
         available: true,
         payload_state: 'awaiting_redemption',
       })
-    ).toBe('请先兑换 CRAGGemini 内核')
+    ).toBe('旧版 Gemini 环境已停用')
     expect(
       geminiHostBlocker(
         candidate,
@@ -266,10 +266,10 @@ describe('Gemini account presentation', () => {
       'Google 账号不符合资格或可能已停用'
     )
     expect(geminiInferenceErrorLabel('license_required')).toBe(
-      '未绑定 CRAGGemini 订阅授权名额'
+      '旧版 Gemini 环境未获授权'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      'CRAGGemini 常驻内核未就绪'
+      '旧版 Gemini 运行环境未就绪'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
       'Google 授权服务暂不可用'
@@ -278,7 +278,7 @@ describe('Gemini account presentation', () => {
       '宿主机虚拟终端资源不足'
     )
     expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
-      'CRAGGemini 通道握手超时'
+      '旧版 Gemini 通道握手超时'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
       '本地运行进程启动失败'
@@ -456,12 +456,12 @@ describe('Gemini account presentation', () => {
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')
-    ).toContain('设置 › Google › 宿主')
+    ).toContain('独立 Google AI Plan')
     expect(
       geminiInferenceErrorAction('gemini_authorization_unavailable')
     ).toContain('授权进程')
     expect(geminiInferenceErrorAction('license_unconfigured')).toContain(
-      '订阅 CRAG'
+      '独立 Google AI Plan'
     )
     expect(geminiInferenceErrorAction('license_unconfigured')).not.toContain(
       '设置 → CRAG 订阅'
@@ -494,7 +494,7 @@ describe('Gemini account presentation', () => {
       })
     ).toMatchObject({
       label: expect.stringContaining('UNSUPPORTED_CLIENT'),
-      action: expect.stringContaining('设置 › Google › 宿主'),
+      action: expect.stringContaining('官方客户端版本'),
       validationUrl: null,
       advisory: false,
     })
@@ -573,28 +573,28 @@ describe('Gemini account presentation', () => {
 describe('gemini_native_config_invalid status copy', () => {
   it('renders dedicated label and alignment action', () => {
     expect(geminiInferenceErrorLabel('gemini_native_config_invalid')).toBe(
-      'CRAGGemini 配置校验未通过'
+      '旧版 Gemini 配置校验未通过'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_config_invalid')
-    ).toContain('对齐宿主脚本与签名载荷版本')
+    ).toContain('核对历史配置')
   })
 
-  it('aligns CRAGGemini license mismatch, sync pending, and invalid guidance with real UI actions', () => {
+  it('retains legacy license blockers without directing users to removed actions', () => {
     expect(geminiInferenceErrorLabel('license_payload_key_mismatch')).toBe(
-      'CRAGGemini 许可与当前载荷版本不匹配'
+      '旧版 Gemini 授权版本不匹配'
     )
     expect(
       geminiInferenceErrorAction('license_payload_key_mismatch')
-    ).toContain('重新绑定 CRAG 授权名额')
+    ).toContain('核对已有授权')
     expect(geminiInferenceErrorLabel('gemini_subscription_sync_pending')).toBe(
-      'CRAGGemini 宿主订阅同步中'
+      '旧版 Gemini 授权同步未完成'
     )
     expect(
       geminiInferenceErrorAction('gemini_subscription_sync_pending')
-    ).toContain('继续同步订阅')
+    ).toContain('核对已有授权')
     expect(geminiInferenceErrorAction('license_invalid')).toContain(
-      '重新绑定 CRAG 授权名额'
+      '核对已有授权'
     )
     expect(geminiInferenceErrorAction('license_invalid')).not.toContain(
       '释放后重新绑定'
@@ -613,7 +613,7 @@ describe('gemini_native_config_invalid status copy', () => {
       })
     ).toMatchObject({
       group: 'unavailable',
-      blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
+      blocker: '旧版 Gemini 授权版本不匹配',
     })
   })
 

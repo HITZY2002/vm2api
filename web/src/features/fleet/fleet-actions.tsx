@@ -72,7 +72,7 @@ export function FleetActions({
 } = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
+  // 额度探测与全槽更新仅开放给管理员。
   const canManage = me.data?.role === 'admin'
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
   const [opened, setOpened] = useState(false)
@@ -116,7 +116,6 @@ export function FleetActions({
   const extraActions: [string, boolean, () => void][] = [
     ['额度探测', probe.isPending, () => probe.mutate()],
     ['全槽更新', false, () => openDialog('fleet')],
-    ['重装当前内核', false, () => openDialog('kernel')],
   ]
   return (
     <div className='flex items-center md:gap-2'>

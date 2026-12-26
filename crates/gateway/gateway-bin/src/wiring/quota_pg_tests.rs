@@ -115,6 +115,60 @@ pub(crate) async fn wait_for_blocked_writer(tx: &deadpool_postgres::Transaction<
 
 #[tokio::test]
 #[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn quality_review_cannot_overwrite_manual_or_replaced_state() {
+    use vm2_store::repos::plugins::PluginSlotStateRecord;
+    let store = isolated_store().await;
+    store.db().write().await.unwrap().batch_execute(concat!(
+        include_str!("../../../../../migrations/039_plugins.sql"),
+        include_str!("../../../../../migrations/045_plugin_slot_states_passive.sql")
+    )).await.unwrap();
+    let repo = store.plugins();
+    let id = "synthetic-quality-race";
+    let plugin = "openai-degraded";
+    let mut c = store.db().write().await.unwrap();
+    let delete = "DELETE FROM plugin_slot_states WHERE plugin_id=$1 AND vm_id=$2";
+    c.execute(delete, &[&plugin, &id]).await.unwrap();
+    let row = PluginSlotStateRecord {
+        vm_id: id.into(), plugin_id: plugin.into(), status: "degraded".into(),
+        restricted: true, restricted_reason: Some("openai_quality_rest".into()),
+        updated_at: store.now_iso(), ..Default::default()
+    };
+    let _ = repo.save_quality_if_current(&row, None).await.unwrap().into_parts();
+    let restored = PluginSlotStateRecord {
+        status: "normal".into(), restricted: false, restricted_reason: None,
+        ..row.clone()
+    };
+    // An insert raced us. Neither an empty starting state nor a stale manual
+    // decision may be overwritten, even if timestamps and counters match.
+    assert!(matches!(repo.save_quality_if_current(&restored, None).await,
+        Err(e) if e.code() == Some("stale_quality_review")));
+    let tx = c.transaction().await.unwrap();
+    tx.execute("UPDATE plugin_slot_states SET restricted_reason='manual_pelican_degraded' WHERE vm_id=$1", &[&id]).await.unwrap();
+    let other = store.clone();
+    let expected = row.clone();
+    let updated = restored.clone();
+    let task = tokio::spawn(async move {
+        matches!(other.plugins().save_quality_if_current(&updated, Some(&expected)).await,
+            Err(e) if e.code() == Some("stale_quality_review"))
+    });
+    wait_for_blocked_writer(&tx).await;
+    tx.commit().await.unwrap();
+    assert!(task.await.unwrap());
+    let got = repo.get_slot_state(plugin, id).await.unwrap().unwrap();
+    assert!(got.restricted);
+    assert_eq!(got.restricted_reason.as_deref(), Some("manual_pelican_degraded"));
+    c.execute(delete, &[&plugin, &id]).await.unwrap();
+    assert!(matches!(repo.save_quality_if_current(&restored, Some(&row)).await,
+        Err(e) if e.code() == Some("stale_quality_review")));
+    assert!(repo.get_slot_state(plugin, id).await.unwrap().is_none());
+    let _ = repo.upsert_slot_state(&row).await.unwrap().into_parts();
+    let _ = repo.save_quality_if_current(&restored, Some(&row)).await.unwrap().into_parts();
+    assert_eq!(repo.get_slot_state(plugin, id).await.unwrap(), Some(restored));
+    c.execute(delete, &[&plugin, &id]).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
 async fn refresh_result_preserves_concurrent_quota() {
     let store = isolated_store().await;
     let repo = store.codex_slot_runtime();

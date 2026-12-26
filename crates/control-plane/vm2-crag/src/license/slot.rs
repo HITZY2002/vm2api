@@ -541,8 +541,11 @@ impl FsLicense {
     }
 
     fn host_public_dir(&self) -> PathBuf {
-        crate::subscription::files::SubPaths::new(self.root(), self.cfg.kin_data_dir.as_deref())
-            .public_dir
+        let data = match self.cfg.kin_data_dir.as_deref() {
+            Some(path) => crate::fsx::resolve(path),
+            None => crate::fsx::resolve(&self.root().join("src").join("data")),
+        };
+        data.join("crag-subscription").join("public")
     }
 
     /// `subscriptionBinding(projectRoot, vm, slotPermit, opts)`.

@@ -685,7 +685,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
     }
 
     fn user_exists(&self, id: &str) -> bool {
-        crate::cp_wire::panel::ShopPgUsers(
+        crate::cp_wire::panel::PanelPgUsers(
             self.store
                 .db()
                 .pool(vm2_store::pool::PoolRole::Write)
@@ -854,10 +854,7 @@ impl vm2_panel::backup::RestoreHook for FullReload {
         if let Some(hot) = &self.hot {
             hot.restored().await;
         } else if let Ok(doc) = vm2_core::routing::load_routing_config(&self.routing.path) {
-            self.routing.replace_for_test(doc.clone());
-            *self.host.kernel_routing.cur.write() = doc;
-        } else {
-            *self.host.kernel_routing.cur.write() = (self.host.routing)();
+            self.routing.replace_for_test(doc);
         }
         if let Err(e) = self
             .plane

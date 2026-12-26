@@ -37,7 +37,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
-import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { recoveryHint, restrictionTitle } from '@/features/vm/clear-restriction'
 import { useVmActions, type VmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { useVmPerms, type VmPerms } from '@/features/vm/vm-perms'
@@ -153,12 +153,7 @@ export function slotMenuGroups(
     icon: RotateCcw,
     destructive: true,
     disabled: !restricted || actions.recoveringId === vm.id,
-    title:
-      restricted ||
-      vm.restriction_text?.trim() ||
-      (vm.restriction_reason === 'kernel_faulted'
-        ? '内核故障：自动恢复预算已耗尽'
-        : '当前没有冷却或熔断'),
+    title: recoveryHint(vm),
     run: (trigger) => actions.recover(vm, trigger),
   }
   const remove: SlotMenuItem | null = actions.remove

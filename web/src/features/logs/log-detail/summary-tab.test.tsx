@@ -428,6 +428,35 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(summaryHtml).toContain('data-slot="codex-degradation-card"')
     expect(summaryHtml).toContain('上游模型降级指纹')
+    for (const projected of [true, false]) {
+      const native = renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab
+            row={{
+              ...degradedRow,
+              codexDegradation: projected
+                ? { ...degradedRow.codexDegradation!, transport: 'app-server' }
+                : null,
+              errorDetails: {
+                ...degradedRow.errorDetails,
+                codex_transport: 'app-server',
+              },
+            }}
+            scrollToRedirect={false}
+            codexSignal={{
+              vmId: 'vm-11',
+              count: 2,
+              threshold: 3,
+              restricted: true,
+            }}
+          />
+        </TooltipProvider>
+      )
+      expect(native).toContain('App Server 历史采样')
+      expect(native).toContain('top_p=0.98')
+      expect(native).not.toContain('上游模型降级指纹')
+      expect(native).not.toContain('codex-degradation-signal')
+    }
     expect(summaryHtml).toContain('safety_buffering=缺失')
     expect(summaryHtml).toContain('top_p=0.98')
     expect(summaryHtml).not.toContain('错误信息')

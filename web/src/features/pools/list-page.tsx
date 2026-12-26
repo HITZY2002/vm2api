@@ -224,22 +224,33 @@ export function PoolsListPage() {
 
   const overview = useMemo(() => {
     let enabledPools = 0
-    let healthyMembers = 0
-    let restrictedMembers = 0
+    const stat = () => ({
+      online: 0,
+      free: 0,
+      restricted: 0,
+      unavailable: 0,
+      known: true,
+    })
+    const sum = (
+      row: ReturnType<typeof stat>,
+      m: ReturnType<typeof poolSummaryMetrics>
+    ) => {
+      if (m.unrestrictedMembers == null) row.known = false
+      row.online += m.onlineMembers ?? 0
+      row.free += m.unrestrictedMembers ?? 0
+      row.restricted += m.restrictedMembers ?? 0
+      row.unavailable += m.unavailableMembers ?? 0
+    }
+    const overall = stat()
     let totalMembers = 0
     let inflight = 0
     let maxConcurrency = 0
     let boundKeys = 0
-    const byMainPool = {
-      anthropic: { available: 0, restricted: 0, unavailable: 0 },
-      openai: { available: 0, restricted: 0, unavailable: 0 },
-      google: { available: 0, restricted: 0, unavailable: 0 },
-    }
+    const byMainPool = { anthropic: stat(), openai: stat(), google: stat() }
     for (const p of pools) {
       if (p.enabled) enabledPools += 1
       const m = poolSummaryMetrics(p)
-      healthyMembers += m.healthyMembers
-      restrictedMembers += m.restrictedMembers
+      sum(overall, m)
       totalMembers += m.totalMembers
       inflight += m.inflight
       maxConcurrency += m.maxConcurrency
@@ -251,17 +262,12 @@ export function PoolsListPage() {
         p.provider_scope === 'google'
           ? p.provider_scope
           : null)
-      if (mainPool) {
-        byMainPool[mainPool].available += m.healthyMembers
-        byMainPool[mainPool].restricted += m.restrictedMembers
-        byMainPool[mainPool].unavailable += m.unavailableMembers
-      }
+      if (mainPool) sum(byMainPool[mainPool], m)
     }
     return {
       totalPools: pools.length,
       enabledPools,
-      healthyMembers,
-      restrictedMembers,
+      overall,
       totalMembers,
       inflight,
       maxConcurrency,
@@ -330,29 +336,26 @@ export function PoolsListPage() {
             </div>
           </div>
           <div className='rounded-xl border bg-card px-4 py-3'>
-            <div className='text-xs text-muted-foreground'>可用成员节点</div>
+            <div
+              className='text-xs text-muted-foreground'
+              title='按分组统计，同一账号加入多个分组会重复计入。具体请求还要满足密钥、模型和会话条件。'
+            >
+              当前未受限成员 · 按池计
+            </div>
             <div className='mt-1 font-mono text-xl font-semibold tabular-nums'>
               <span className='text-[color:var(--status-ok)]'>
-                {overview.healthyMembers}
+                {overview.overall.known ? overview.overall.free : '—'}
               </span>
               <span className='text-sm font-normal text-muted-foreground'>
                 {' '}
                 / {overview.totalMembers}
               </span>
             </div>
-            {overview.restrictedMembers > 0 ||
-            overview.totalMembers > overview.healthyMembers ? (
-              <div className='mt-0.5 text-[11px] text-muted-foreground tabular-nums'>
-                {[
-                  overview.restrictedMembers > 0
-                    ? `含受限 ${overview.restrictedMembers}`
-                    : '',
-                  `不可用 ${Math.max(0, overview.totalMembers - overview.healthyMembers)}`,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </div>
-            ) : null}
+            <div className='mt-0.5 text-[11px] text-muted-foreground tabular-nums'>
+              {overview.overall.known
+                ? `在线 ${overview.overall.online} · 其中受限 ${overview.overall.restricted} · 不可用 ${overview.overall.unavailable}`
+                : '部分成员状态待更新'}
+            </div>
           </div>
           <div className='rounded-xl border bg-card px-4 py-3'>
             <div className='text-xs text-muted-foreground'>
@@ -391,7 +394,7 @@ export function PoolsListPage() {
                   setProviderFilter(providerFilter === key ? 'all' : key)
                 }
                 className={cn(
-                  'relative inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 tabular-nums transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                  'relative inline-flex min-h-6 cursor-pointer flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 tabular-nums transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                   active
                     ? 'border-primary bg-primary/5 text-foreground'
                     : 'bg-card hover:border-primary/40'
@@ -401,11 +404,12 @@ export function PoolsListPage() {
                   {PROVIDER_SCOPE_LABELS[key]}
                 </span>
                 <span className='text-[color:var(--status-ok)]'>
-                  可用 {stat.available}
-                  {stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''}
+                  未受限 {stat.known ? stat.free : '—'}
                 </span>
                 <span>·</span>
-                <span>不可用 {stat.unavailable}</span>
+                <span>受限 {stat.known ? stat.restricted : '—'}</span>
+                <span>·</span>
+                <span>不可用 {stat.known ? stat.unavailable : '—'}</span>
               </button>
             )
           })}
@@ -687,28 +691,34 @@ export function PoolsListPage() {
                     <div className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/25 p-2.5 text-xs'>
                       <div>
                         <div className='text-[11px] text-muted-foreground'>
-                          可用成员
+                          当前未受限 / 总数
                         </div>
-                        <div className='mt-0.5 flex items-center gap-1 font-mono font-semibold tabular-nums'>
+                        <div
+                          className='mt-0.5 flex items-center gap-1 font-mono font-semibold tabular-nums'
+                          title='未受限仍需满足密钥、模型和会话条件'
+                        >
                           <Server
                             className='size-3 text-muted-foreground'
                             aria-hidden
                           />
                           <span
                             className={cn(
-                              metrics.healthyMembers === 0
-                                ? 'text-[color:var(--status-bad)]'
-                                : 'text-[color:var(--status-ok)]'
+                              metrics.unrestrictedMembers == null
+                                ? 'text-muted-foreground'
+                                : metrics.unrestrictedMembers === 0
+                                  ? 'text-[color:var(--status-bad)]'
+                                  : 'text-[color:var(--status-ok)]'
                             )}
                           >
-                            {metrics.healthyMembers}
+                            {metrics.unrestrictedMembers ?? '—'}
                           </span>
                           <span className='font-normal text-muted-foreground'>
-                            /{metrics.totalMembers}
-                            {metrics.restrictedMembers > 0
-                              ? ` (受限 ${metrics.restrictedMembers})`
-                              : ''}
+                            / {metrics.totalMembers}
                           </span>
+                        </div>
+                        <div className='mt-0.5 text-[11px] text-muted-foreground tabular-nums'>
+                          在线 {metrics.onlineMembers ?? '—'} · 其中受限{' '}
+                          {metrics.restrictedMembers ?? '—'}
                         </div>
                       </div>
                       <div>

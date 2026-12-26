@@ -54,7 +54,10 @@ import {
   terminalStateLabel,
   viaLabel,
 } from '../log-display'
-import type { CodexSignalSnapshot } from './codex-signal'
+import {
+  historicalNativeSample,
+  type CodexSignalSnapshot,
+} from './codex-signal'
 
 function SectionTitle({
   icon: Icon,
@@ -448,6 +451,7 @@ export function SummaryTab({
           row.errorCode === row.errorDetails?.upstream_type)
       )
   )
+  const sample = historicalNativeSample(row)
   const codexDeg =
     row.codexDegradation?.degraded === true
       ? row.codexDegradation
@@ -1079,16 +1083,20 @@ export function SummaryTab({
       {codexDeg ? (
         <div className='space-y-2' data-slot='codex-degradation-card'>
           <SectionTitle icon={ShieldAlert} color='text-amber-600'>
-            上游模型降级指纹
+            {sample ? 'App Server 历史采样' : '上游模型降级指纹'}
           </SectionTitle>
           <div className='space-y-2 rounded-lg border border-amber-500/35 bg-amber-50/70 p-3 text-xs dark:bg-amber-950/20'>
             <div className='flex flex-wrap items-center gap-1.5'>
               <Badge
                 variant='outline'
                 className='border-amber-500/40 bg-amber-500/15 text-[11px] text-amber-800 dark:text-amber-300'
-                title='degraded：这条请求命中上游降级指纹'
+                title={
+                  sample
+                    ? '该记录使用旧版判定规则'
+                    : 'degraded：这条请求命中上游降级指纹'
+                }
               >
-                降级信号
+                {sample ? '仅供观察' : '降级信号'}
               </Badge>
               {codexDeg.model ? (
                 <Badge variant='outline' className='font-mono text-[11px]'>
@@ -1114,12 +1122,16 @@ export function SummaryTab({
                 </Badge>
               ) : null}
             </div>
-            {codexDeg.detail ? (
+            {sample ? (
+              <p className='text-xs text-muted-foreground'>
+                旧版按采样差异标记，不能据此确认模型降级。
+              </p>
+            ) : codexDeg.detail ? (
               <p className='text-xs text-amber-900 dark:text-amber-200'>
                 {codexDeg.detail}
               </p>
             ) : null}
-            {codexSignal ? (
+            {!sample && codexSignal ? (
               <div
                 data-slot='codex-degradation-signal'
                 className='flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-amber-500/25 pt-2 text-xs text-amber-900 dark:text-amber-200'

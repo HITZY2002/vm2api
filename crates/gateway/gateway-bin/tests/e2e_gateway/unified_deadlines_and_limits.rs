@@ -386,6 +386,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
             .with_writer(logs.clone())
             .finish(),
     );
+    tracing::callsite::rebuild_interest_cache();
     let partial_body = Body::from_stream(stream::unfold(0u8, |step| async move {
         match step {
             0 => Some((Ok::<Bytes, Infallible>(Bytes::from(vec![b' '; 1024])), 1)),

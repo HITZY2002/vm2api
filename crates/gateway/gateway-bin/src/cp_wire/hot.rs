@@ -89,15 +89,12 @@ impl ProcessRoutingHooks {
         }
     }
 
-    /// Publish updated `routing.json` to kernel installer and immediately refresh `GatewayStore`'s
-    /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
+    /// Refresh tool-history settings and the gateway file snapshot immediately after routing changes.
     pub fn publish(&self, doc: &Value) {
         if let Some(d) = self.deps.get() {
             if let Some(runner) = d.failover.upgrade() {
                 runner.configure_tool_history(doc);
             }
-            *d.host.kernel_routing.cur.write() =
-                vm2_core::routing::vendors::project(doc, "anthropic");
         }
         self.gateway_store.runtime_view.refresh_files_now();
     }

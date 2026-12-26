@@ -620,7 +620,7 @@ fn observe_and_encode_stream_event(
     reason = "EOF output shares the active stream's encoding, restoration, masking, limiter, and collection state"
 )]
 pub(super) async fn flush_stream_tail(
-    tx: &mpsc::Sender<Bytes>,
+    delivery: &mut super::native_terminal::DecodedDelivery<'_>,
     tail_events: Vec<FlatStreamEvent>,
     mut reply_stream: Option<&mut ReplyStream>,
     restorer: &mut SseRedactionRestorer,
@@ -663,10 +663,7 @@ pub(super) async fn flush_stream_tail(
         .await;
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
-            if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                tap.push_bytes(&frozen);
-            }
-            tx.send(frozen).await?;
+            delivery.send(frozen, debug_resp_tap.as_deref_mut()).await?;
         }
     }
 
@@ -729,10 +726,7 @@ pub(super) async fn flush_stream_tail(
         }
         if !remaining_bytes.is_empty() {
             let frozen = remaining_bytes.freeze();
-            if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                tap.push_bytes(&frozen);
-            }
-            tx.send(frozen).await?;
+            delivery.send(frozen, debug_resp_tap.as_deref_mut()).await?;
         }
     }
 
@@ -742,10 +736,7 @@ pub(super) async fn flush_stream_tail(
         && !*saw_error_event
         && let Some(frozen) = prepare_stream_terminal_frame(None, encoder)
     {
-        if let Some(tap) = debug_resp_tap {
-            tap.push_bytes(&frozen);
-        }
-        tx.send(frozen).await?;
+        delivery.send(frozen, debug_resp_tap).await?;
     }
     Ok(())
 }

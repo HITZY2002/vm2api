@@ -18,6 +18,9 @@
 //!   `usage`, `notify`, `apply_boot_logging`);
 //! - Zero `vm2-dataplane` imports and zero `#[cfg(test)]` blocks.
 
+#[path = "native_observation.rs"]
+pub(super) mod native_observation;
+
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::catalog::{GatewayCatalogSyncs, PanelModelCatalog, kernel_sync};
@@ -564,6 +567,17 @@ impl FileSlotData {
             );
             inputs.openai_degradation = openai_degradation_views(records, &states, &sched);
         }
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1")
+            && let Some(store) = &self.store
+        {
+            native_observation::overlay(
+                &self.project_root,
+                records,
+                store,
+                &mut inputs.openai_degradation,
+                &mut inputs.native_runtime,
+            ).await;
+        }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();
@@ -630,6 +644,7 @@ pub(crate) fn apply_codex_samples(
         return;
     }
     let mut snapshot = json!({"primary_used_percent":null});
+    let mut accepted = json!({});
     let mut changed = false;
     for (index, ((key, role, minutes), sample)) in
         [("5h", "secondary", 300), ("7d", "primary", 10080)]
@@ -666,6 +681,7 @@ pub(crate) fn apply_codex_samples(
             && wins(QuotaField::RESETS[index], &reset, at, sample.reset_pending)
         {
             reset = json!(window::iso(ms as f64));
+            accepted[key]["reset_ms"] = json!(at);
             changed = true;
         }
         if let Some((used, at)) = sample.used
@@ -674,6 +690,7 @@ pub(crate) fn apply_codex_samples(
             && wins(QuotaField::WINDOWS[index], &pct, at, sample.used_pending)
         {
             pct = json!(used);
+            accepted[key]["used_ms"] = json!(at);
             changed = true;
             if window::parse_reset_ms(Some(&reset)) <= now {
                 reset = Value::Null;
@@ -697,6 +714,9 @@ pub(crate) fn apply_codex_samples(
         for key in ["quota", "limits", "windows"] {
             usage[key] = view[key].clone();
         }
+        // Request-local only. Keep the sampling clocks of accepted pending
+        // fields so an older App Server observation cannot replace them.
+        vm["codex"]["panel_window_times"] = accepted;
     }
 }
 
@@ -994,30 +1014,8 @@ impl vm2_panel::services::KeyInflight for PanelKeyInflight {
     }
 }
 
-/// P8 slot records (`getVm` / `listVms`).
-pub struct P8Slots(pub Arc<vm2_slot::vm_file::VmStore>);
-
-impl P8Slots {
-    fn list_all(&self) -> Vec<Value> {
-        vm2_panel::p8::SlotRecords::list(self)
-    }
-}
-
-impl vm2_panel::p8::SlotRecords for P8Slots {
-    fn get(&self, id: &str) -> Option<Value> {
-        self.0.read(id).ok().flatten().map(|o| vm_value(&o))
-    }
-    fn list(&self) -> Vec<Value> {
-        vm2_slot::vm_file::scan_vm_records(&self.0.vms_dir())
-            .0
-            .into_iter()
-            .map(|(_, o)| vm_value(&o))
-            .collect()
-    }
-}
-
-/// Sync user lookup for P6 owner checks & P8 shop auth.
-pub struct ShopPgUsers(pub deadpool_postgres::Pool);
+/// User lookup for slot ownership and the Gemini panel.
+pub struct PanelPgUsers(pub deadpool_postgres::Pool);
 
 fn block_on_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
     match tokio::runtime::Handle::try_current() {
@@ -1028,51 +1026,13 @@ fn block_on_cp<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Optio
     }
 }
 
-impl ShopPgUsers {
+impl PanelPgUsers {
     pub fn exists_by_id(&self, id: &str) -> bool {
-        vm2_panel::p8::wiring::ShopUsers::by_id(self, id).is_some()
-    }
-}
-
-impl vm2_panel::p8::wiring::ShopUsers for ShopPgUsers {
-    fn by_id(&self, id: &str) -> Option<(bool, String)> {
-        let pool = self.0.clone();
-        let id = id.to_owned();
-        block_on_cp(async move {
-            let c = pool.get().await.ok()?;
-            let row = c
-                .query_opt(
-                    "SELECT status, role FROM users WHERE id = $1 AND deleted_at IS NULL",
-                    &[&id],
-                )
-                .await
-                .ok()??;
-            let status: String = row.try_get::<_, String>(0).unwrap_or_default();
-            Some((
-                status == "active",
-                row.try_get::<_, String>(1).unwrap_or_default(),
-            ))
-        })
-        .flatten()
-    }
-
-    fn username_exists(&self, username: &str) -> bool {
-        let pool = self.0.clone();
-        let u = username.to_owned();
-        block_on_cp(async move {
-            let Ok(c) = pool.get().await else {
-                return false;
-            };
-            c.query_opt(
-                "SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL",
-                &[&u],
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        })
-        .unwrap_or(false)
+        block_on_cp(async {
+            let Ok(c) = self.0.get().await else { return false };
+            c.query_opt("SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL", &[&id])
+                .await.ok().flatten().is_some()
+        }).unwrap_or(false)
     }
 }
 
@@ -1184,9 +1144,7 @@ pub struct PanelInputs<'a> {
     pub gemini_host: Arc<dyn vm2_gemini_admin::host_api::HostApi>,
     pub gemini_terminal: Arc<TerminalBridge>,
     pub gemini_prefs: Option<Arc<vm2_gemini_admin::prefs::SlotPrefs>>,
-    pub gemini_shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub billing: Arc<vm2_panel::billing_stats::BillingStats>,
-    pub shop_auth: Arc<dyn vm2_crag::shop::ShopAuth>,
     pub monitors: Arc<crate::cp_wire::monitors::LateMonitors>,
     pub plugins: Arc<crate::cp_wire::plugins::LatePlugins>,
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
@@ -1201,98 +1159,6 @@ pub struct PanelParts {
     pub state: PanelState,
     pub router: axum::Router,
     pub backup: Arc<vm2_panel::backup::BackupService>,
-    pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
-}
-
-/// Shared `PanelShopAuth` for both the Claude CRAG shop and the Gemini CRAG shop.
-pub fn build_shop_auth(
-    env: &vm2_core::EnvMap,
-    store: &vm2_store::Store,
-) -> Arc<dyn vm2_crag::shop::ShopAuth> {
-    let penv = panel_env(env);
-    let pool = store.db().pool(vm2_store::pool::PoolRole::Write).clone();
-    let pcfg = PanelConfig::from_env(penv.clone());
-    let admin = pcfg.admin.clone();
-    Arc::new(vm2_panel::p8::wiring::PanelShopAuth {
-        users: Arc::new(ShopPgUsers(pool)),
-        admin,
-        rate: Arc::new(vm2_panel::limits::RateLimiter::new(
-            pcfg.rate_capacity,
-            pcfg.rate_refill_per_sec,
-            None,
-        )),
-        env: penv,
-        clock: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
-    })
-}
-
-fn build_p8_deps(
-    i: &PanelInputs<'_>,
-) -> (
-    vm2_panel::p8::P8Deps,
-    Option<Arc<vm2_crag::shop::ShopService>>,
-) {
-    let host = &i.host;
-    let store = i.slots.vm_store.clone();
-    let mut p8 = vm2_panel::p8::P8Deps::new(Arc::new(P8Slots(store.clone())));
-    p8.subscription = Some(host.subscription.clone() as Arc<dyn vm2_crag::routes::SubscriptionOps>);
-    let get_store = store.clone();
-    let list_store = store.clone();
-    p8.licenses = Some(Arc::new(vm2_panel::p8::wiring::FsSlotLicenses {
-        license: host.license.clone(),
-        subscription: host.subscription.clone(),
-        get_vm: Arc::new(move |id: &str| get_store.read(id).ok().flatten().map(|o| vm_value(&o))),
-        list_vms: Arc::new(move || P8Slots(list_store.clone()).list_all()),
-        remote: Some(host.remote_grant.clone() as Arc<dyn vm2_panel::p8::wiring::RemoteGrant>),
-    }));
-    let token = i
-        .env
-        .get("GITHUB_TOKEN")
-        .or_else(|| i.env.get("VM2API_GITHUB_TOKEN"))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    p8.kernels = Some(vm2_panel::handlers::kernels::KernelDeps::new(Arc::new(
-        vm2_panel::p8::wiring::SlotKernelOps {
-            lifecycle: i.slots.lifecycle.clone(),
-            catalog: host.catalog.clone(),
-            trust: host.package.clone(),
-            fetch: host.fetch.clone(),
-            github_token: token,
-            installer: host.installer.clone(),
-            official_cc_jobs: host.official_cc_jobs.clone(),
-            project_root: host.project_root.clone(),
-        },
-    )));
-    let penv = panel_env(i.env);
-    let host_env = vm2_crag::env::HostEnv::system();
-    let pool = i.store.db().pool(vm2_store::pool::PoolRole::Write).clone();
-    let shop = match vm2_crag::shop::supplier::Supplier::new(
-        host.fetch.clone(),
-        vm2_crag::shop::supplier::ROOT,
-        "",
-        &host_env,
-    ) {
-        Ok(supplier) => Some(vm2_crag::shop::ShopService::new(
-            vm2_crag::shop::ShopConfig::crag(
-                i.data_dir.clone(),
-                i.public_base_url.clone(),
-                vm2_panel::p8::wiring::shop_activation_enabled(&penv),
-            ),
-            host_env,
-            vm2_crag::shop::repo::ShopRepo::new(pool),
-            supplier,
-            host.subscription.clone() as Arc<dyn vm2_crag::shop::ShopSubscription>,
-            i.shop_auth.clone(),
-        )),
-        Err(e) => {
-            tracing::warn!(error = %e, "[crag-shop] supplier unavailable; shop routes answer crag_unconfigured");
-            None
-        }
-    };
-    p8.shop = shop.clone();
-    p8.gemini_shop = i.gemini_shop.clone();
-    (p8, shop)
 }
 
 /// Assemble the full Rust control-plane `PanelState` + outer Axum router (preserving Gemini and
@@ -1566,8 +1432,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     ));
     let slots_svc = Arc::new(slots_svc);
 
-    // P8 CRAG subscription, licenses, kernels, and shop (Claude + Gemini).
-    let (p8, shop) = build_p8_deps(&i);
 
     // P2 terminal consoles (slot shell, remote desktop, cluster node shell).
     let consoles = crate::cp_wire::console::consoles(&i.slots, &i.host, Some(i.p6r.clone()));
@@ -1614,7 +1478,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .release(release)
     .p5(p5)
     .p7(p7)
-    .p8(Arc::new(p8))
     .p10(Arc::new(p10))
     .slots(slots_svc)
     .plugins(i.plugins.clone())
@@ -1644,7 +1507,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
 
     // Keep Gemini + outer `cp_routes/*` overrides intact (PR #4293 / #4294 / #4288 / Integration v1).
     let mut extra_routes = gemini_axum_routes::handlers();
-    extra_routes.extend(gemini_axum_routes::crag_handlers());
     extra_routes.extend(crate::cp_routes::all_extra_routes());
     let gemini_ext = i.gemini_panel.clone();
     let cp_ext = i.cp_routes_state.clone();
@@ -1657,7 +1519,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         state,
         router,
         backup,
-        shop,
     }
 }
 
@@ -1691,6 +1552,10 @@ mod quota_tests {
             [sample(now as u64), sample(now as u64 - 1000)],
             now,
         );
+        let clocks = native_observation::snapshot_times(&raw);
+        assert_eq!(clocks["5h"]["used_ms"], now as u64);
+        assert_eq!(clocks["5h"]["reset_ms"], now as u64);
+        assert_ne!(clocks["7d"]["used_ms"], now as u64 - 1000);
         let listed = summarize_vm(&raw, now);
         let accounts = [
             json!({"account_id":"vm-02", "vm_id":"vm-02", "unified":{"headers":{"5h":{"utilization":0.75, "reset":"2027-01-18T00:00:00Z"}}}}),

@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
@@ -86,6 +87,35 @@ pub(crate) fn ws_error_frame(
     request_id: Option<&str>,
 ) -> String {
     ws_error_frame_value(status, err_type, code, message, param, details, request_id).to_string()
+}
+
+// The WS upgrade has already committed HTTP headers. Pass only a bounded
+// delay in the error event. Never forward the response header map or a
+// value taken from a model's body. Match the App Server's week + skew cap.
+pub(super) fn ws_retry_after(frame: &mut serde_json::Value, seconds: Option<u64>) {
+    if !matches!(frame["status"].as_u64(), Some(429 | 503)) {
+        return;
+    }
+    if let Some(delay) = seconds.filter(|s| (1..=605_100).contains(s)) {
+        frame["headers"]["retry-after"] = json!(delay.to_string());
+    }
+}
+
+pub(super) fn ws_rendered_error_frame(
+    response: &gateway_proto::wire::RenderedClientResponse,
+) -> serde_json::Value {
+    let mut frame = ws_http_error_to_frame(response.status.as_u16(), &response.body);
+    let values = response.headers.get_all(http::header::RETRY_AFTER);
+    let mut values = values.iter();
+    if let (Some(raw), None) = (values.next(), values.next()) {
+        let seconds = raw
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok());
+        ws_retry_after(&mut frame, seconds);
+    }
+    frame
 }
 
 pub(crate) fn ws_http_error_to_frame(status: u16, raw_body: &[u8]) -> serde_json::Value {
@@ -412,15 +442,17 @@ pub(super) fn ws_extract_request_defaults(
     (!out.is_empty()).then_some(out)
 }
 
+// Continuation probes usually inspect a full transcript. Borrow it until we
+// actually need to materialize a replay, including large images/tool outputs.
 pub(crate) fn normalize_ws_responses_input(
     input: Option<&serde_json::Value>,
-) -> Vec<serde_json::Value> {
+) -> Cow<'_, [serde_json::Value]> {
     match input {
         Some(serde_json::Value::String(s)) if !s.is_empty() => {
-            vec![json!({ "type": "message", "role": "user", "content": s })]
+            Cow::Owned(vec![json!({ "type": "message", "role": "user", "content": s })])
         }
-        Some(serde_json::Value::Array(items)) => items.clone(),
-        _ => Vec::new(),
+        Some(serde_json::Value::Array(items)) => Cow::Borrowed(items),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
@@ -485,9 +517,12 @@ pub(crate) fn expand_ws_previous_response(
             }
         }
     }
-    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
+    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input)).into_owned();
     expanded.extend(snapshot.output.iter().cloned());
-    expanded.extend(normalize_ws_responses_input(body.get("input")));
+    match body.remove("input") {
+        Some(serde_json::Value::Array(items)) => expanded.extend(items),
+        value => expanded.extend(normalize_ws_responses_input(value.as_ref()).into_owned()),
+    }
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
 }
 
@@ -523,8 +558,43 @@ fn estimate_ws_map_bytes(map: Option<&serde_json::Map<String, serde_json::Value>
     .unwrap_or(0)
 }
 
-fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
-    items.iter().any(|item| {
+// Mirrors codex-rs/prompts/templates/compact/summary_prefix.md at rust-v0.179.0.
+// The CLI opens another socket to summarize, then returns to the original socket
+// with only user messages and this summary. Replaying that socket would revive
+// the previous tool request. This affects implicit replay only, never ownership.
+pub(super) const CODEX_LOCAL_SUMMARY_PREFIX: &str = concat!(
+    "Another language model started to solve this problem and produced a summary of its ",
+    "thinking process. You also have access to the state of the tools that were used by ",
+    "that language model. Use this to build on the work that has already been done and ",
+    "avoid duplicating work. Here is the summary produced by the other language model, use ",
+    "the information in this summary to assist with your own analysis:",
+    "\n",
+);
+
+fn is_codex_local_summary(item: &serde_json::Value) -> bool {
+    if item.get("type").and_then(serde_json::Value::as_str) != Some("message")
+        || item.get("role").and_then(serde_json::Value::as_str) != Some("user")
+    {
+        return false;
+    }
+    let Some(content) = item.get("content").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let [part] = content.as_slice() else {
+        return false;
+    };
+    part.get("type").and_then(serde_json::Value::as_str) == Some("input_text")
+        && part
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.strip_prefix(CODEX_LOCAL_SUMMARY_PREFIX))
+            .is_some_and(|summary| !summary.trim().is_empty())
+}
+
+fn ws_input_contains_history(items: &[serde_json::Value]) -> bool {
+    let mut has_summary = false;
+    let mut has_result = false;
+    for item in items {
         if item
             .get("role")
             .and_then(serde_json::Value::as_str)
@@ -532,18 +602,20 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
         {
             return true;
         }
-        matches!(
-            item.get("type").and_then(serde_json::Value::as_str),
+        match item.get("type").and_then(serde_json::Value::as_str) {
             Some(
-                "function_call"
-                    | "custom_tool_call"
-                    | "tool_search_call"
-                    | "reasoning"
-                    | "compaction"
-                    | "compaction_summary"
-            )
-        )
-    })
+                "function_call" | "custom_tool_call" | "tool_search_call" | "reasoning"
+                | "compaction" | "compaction_summary",
+            ) => return true,
+            Some("custom_tool_call_output" | "function_call_output" | "tool_search_output") => {
+                has_result = true;
+            }
+            Some("message") => has_summary |= is_codex_local_summary(item),
+            _ => {}
+        }
+    }
+    // A result-only delta still needs its matching request from the snapshot.
+    has_summary && !has_result
 }
 
 pub(crate) struct WsConnectionReplay {
@@ -670,13 +742,24 @@ impl WsConnectionReplay {
         let (id, metadata) = self.latest_global.as_ref()?;
         if is_warmup
             || body.contains_key("previous_response_id")
-            || ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
-                body.get("input"),
-            ))
+            || ws_input_contains_history(&normalize_ws_responses_input(body.get("input")))
         {
             return None;
         }
         Some((id, metadata))
+    }
+
+    // Candidate only. apply_to_turn must authorize and actually expand the snapshot.
+    pub(super) fn local_previous_id<'a>(
+        &'a self,
+        body: &'a serde_json::Map<String, serde_json::Value>,
+    ) -> Option<&'a str> {
+        let id = match body.get("previous_response_id") {
+            Some(value) => value.as_str()?.trim(),
+            None if self.latest_global.is_none() => self.order.back()?.as_str(),
+            None => return None,
+        };
+        (!self.items.get(id)?.is_warmup).then_some(id)
     }
 
     pub(crate) fn latest(&self) -> Option<&WsReplaySnapshot> {
@@ -732,7 +815,7 @@ impl WsConnectionReplay {
                     && incoming_input.len()
                         >= prev_input.len().saturating_add(last_snap.output.len())
                     && incoming_input.starts_with(&prev_input))
-                    || ws_input_contains_prior_assistant_turn(&incoming_input);
+                    || ws_input_contains_history(&incoming_input);
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();

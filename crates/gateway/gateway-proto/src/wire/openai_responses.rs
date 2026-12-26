@@ -2662,6 +2662,7 @@ pub struct OpenAiResponsesStreamEncoder {
     /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
     codex_keepalive: bool,
+    native_limit_delay: Option<u64>,
     custom_tool_names: HashSet<String>,
     namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pending_reasoning_item_ids: HashMap<u32, String>,
@@ -3066,6 +3067,10 @@ impl OpenAiResponsesStreamEncoder {
 }
 
 impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
+    fn set_native_limit_delay(&mut self, seconds: u64) {
+        self.native_limit_delay = (1..=605_100).contains(&seconds).then_some(seconds);
+    }
+
     fn set_service_tier(&mut self, tier: Option<CompactString>) {
         self.response_tier = tier;
     }
@@ -3841,6 +3846,17 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::Error(err) => {
                 let id = self.effective_response_id();
                 let code = responses_error_code(&err);
+                // Retain the canonical error for accounting. Codex interprets
+                // an unknown response.failed code as a connection failure.
+                let error = match (code, self.native_limit_delay) {
+                    ("native_rate_limited", Some(delay)) => json!({
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                        "message": format!("Rate limit reached. Please try again in {delay}s."),
+                        "headers": {"retry-after": delay.to_string()}
+                    }),
+                    _ => json!({"code": code, "message": err.message}),
+                };
                 let mut fields = Map::new();
                 fields.insert(
                     "response".to_owned(),
@@ -3848,10 +3864,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         "id": id,
                         "object": "response",
                         "status": "failed",
-                        "error": {
-                            "code": code,
-                            "message": err.message,
-                        }
+                        "error": error
                     }),
                 );
                 self.emit_event(out, "response.failed", fields);

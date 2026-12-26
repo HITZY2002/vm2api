@@ -310,38 +310,6 @@ impl GeminiPanel {
         Ok(target)
     }
 
-    /// The `onboarding-step` seat precondition of `init` in `crag_subscription` mode: an
-    /// already-valid license needs nothing; otherwise a seat is bound or `init` fails with
-    /// `gemini_onboarding_seat_unavailable` (the credential stays).
-    async fn init_seat(&self, id: &str, env: &Value) -> Option<Value> {
-        let crag = env.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription")
-            || env.get("crag_license").and_then(|l| l.get("seat_required"))
-                == Some(&Value::Bool(true));
-        if !crag {
-            return None;
-        }
-        let reused = env["crag_license"]["valid"] == true;
-        if let Some(sub) = &self.deps.subscription
-            && (reused || sub.ensure_environment_seat(id, env).await)
-        {
-            return Some(obj([
-                ("bound", Value::Bool(true)),
-                ("reused", Value::Bool(reused)),
-            ]));
-        }
-        Some(obj([
-            ("bound", Value::Bool(false)),
-            (
-                "error_code",
-                Value::from("gemini_onboarding_seat_unavailable"),
-            ),
-            (
-                "error_message",
-                Value::from("CRAG 订阅没有可用名额或名额绑定失败；绑定名额后可从「初始化」重试"),
-            ),
-        ]))
-    }
-
     /// Runs one step or all remaining steps in order. Returns the final host answer
     /// (`{ onboarding, environment }`) or the error that stopped the run.
     async fn drive_onboarding(&self, id: &str, single_step: bool) -> Result<Value, PanelError> {
@@ -392,7 +360,11 @@ impl GeminiPanel {
             }
             payload.insert("step".into(), Value::from(step));
             if step == "init" {
-                let seat = if raw.is_err() || env["payload_mode"].as_str().is_none() {
+                let seat = if raw.is_err()
+                    || env["payload_mode"].as_str().is_none()
+                    || env["payload_mode"].as_str() == Some("crag_subscription")
+                    || env["crag_license"]["seat_required"] == true
+                {
                     Some(obj([
                         ("bound", Value::Bool(false)),
                         (
@@ -401,7 +373,7 @@ impl GeminiPanel {
                         ),
                     ]))
                 } else {
-                    self.init_seat(id, env).await
+                    None
                 };
                 if let Some(seat) = seat {
                     payload.insert("seat".into(), seat);

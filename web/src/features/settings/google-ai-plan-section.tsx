@@ -781,8 +781,7 @@ function GoogleAiPlanAccountCardBody({
           className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/5 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200'
         >
           <p className='min-w-0 flex-1 leading-relaxed'>
-            Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan
-            模式，不影响常规 Antigravity / craggemini 授权）。
+            Google AI Plan OAuth 未配置，请先配置 OAuth 客户端。
             {standalone
               ? '请先在本页「详细设置 › 连接」填写并保存 OAuth Client ID / Client Secret，或通过环境变量 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 注入后再授权。'
               : '常规 Antigravity / craggemini 账号请使用页面顶部或「账号与授权」中的「重新授权」入口；如需启用官方 Google AI Plan 模式，请先在「设置 › Google › 官方转发」或通过 VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID / VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET 配置。'}
@@ -1270,3 +1269,5 @@ export function ForwardAccounts() {
     </div>
   )
 }
+
+export { GOOGLE_AI_PLAN_STATUS_KEY }

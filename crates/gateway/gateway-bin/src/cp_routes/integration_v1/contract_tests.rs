@@ -594,7 +594,6 @@ async fn endpoint_rename_preserves_omitted_email_and_masks_errors() {
 #[tokio::test]
 async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
     use std::sync::atomic::{AtomicBool, AtomicI64};
-    use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
     use vm2_gemini_admin::{GeminiPanel, GeminiPanelDeps, HostApi, PanelError};
     use vm2_panel::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
 
@@ -627,7 +626,7 @@ async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
     let now = Arc::new(AtomicI64::new(now_ms()));
     let clock = now.clone();
     let source = Arc::new(Inventory(AtomicBool::new(false)));
-    let mut deps = GeminiPanelDeps::new(source.clone(), Arc::new(MaintenanceClient::new("")));
+    let mut deps = GeminiPanelDeps::new(source.clone());
     deps.clock = Arc::new(move || clock.load(Ordering::Relaxed));
     let slots = SlotsService::new(source.clone(), deps.clock.clone());
     let gemini = Arc::new(GeminiPanel::new(deps));

@@ -1016,6 +1016,10 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .get("daily_image_limit")
         .cloned()
         .unwrap_or_else(|| json!(defaults.daily_image_limit));
+    data["codex"]["quota"]["prefer_degraded_for_images"] = codex
+        .get("prefer_degraded_for_images")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.prefer_degraded_for_images));
     data["codex"]["quota"]["new_session_ratio"] = codex
         .get("new_session_ratio")
         .cloned()

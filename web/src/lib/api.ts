@@ -6,7 +6,6 @@ import type {
 } from '@/types/panel-auth'
 import type {
   AutoStopCancelResponse,
-  CragLicenseResponse,
   CredentialLifecycleEventsResponse,
   CredentialLifecyclesResponse,
   VmActiveHours,
@@ -206,29 +205,10 @@ export async function api<T = unknown>(
   return unwrapEnvelope(json, res.status) as T
 }
 
-export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {
-  const res = await fetch(`/api/panel/crag-shop/device${path}`, {
-    ...opts,
-    credentials: 'same-origin',
-    cache: 'no-store',
-    headers: buildRequestHeaders({}, opts.headers, opts.body),
-  })
-  const json: unknown = await res.json().catch(() => ({}))
-  if (!res.ok)
-    throw apiErrorFrom(
-      json,
-      res.status,
-      transportFailure(res.status, res.statusText)
-    )
-  return unwrapEnvelope(json, res.status) as T
-}
-
 export type VmPatch = {
   inference_engine?: 'go' | 'rust' | ''
   persona_preset?: string
   prompt_mask_override?: string | null
-  dataplane?: 'wrap' | 'cc' | 'crag' | ''
-  crag_kernel_version?: 'legacy' | 'v2' | ''
   /** null = 去掉本槽覆盖，跟随分档 / 全局。 */
   max_concurrency?: number | null
   max_rpm?: number | null
@@ -272,44 +252,6 @@ export function patchVm<T = unknown>(id: string, body: VmPatch) {
     method: 'PATCH',
     body: JSON.stringify(body),
   })
-}
-
-export type VmKernelSwitchTarget = {
-  dataplane: 'crag' | 'wrap'
-  crag_kernel_version?: 'v2' | ''
-}
-
-export type VmKernelSwitchJob = VmKernelSwitchTarget & {
-  id: string
-  vm_id: string
-  status: 'running' | 'succeeded' | 'failed'
-  started_at: string
-  finished_at: string | null
-  error: { code: string; message: string } | null
-  reclaim_pending?: boolean
-  deferred_start?: boolean
-  deferred_reason?: string | null
-  start_error?: string | null
-}
-
-export function startVmKernelSwitch(id: string, body: VmKernelSwitchTarget) {
-  return api<VmKernelSwitchJob>(
-    `/api/panel/vms/${encodeURIComponent(id)}/kernel-switch`,
-    { method: 'POST', body: JSON.stringify(body) }
-  )
-}
-
-export function getVmKernelSwitch(id: string, signal?: AbortSignal) {
-  return api<VmKernelSwitchJob | null>(
-    `/api/panel/vms/${encodeURIComponent(id)}/kernel-switch`,
-    { signal }
-  )
-}
-
-export function getVmCragLicense(id: string) {
-  return api<CragLicenseResponse>(
-    `/api/panel/vms/${encodeURIComponent(id)}/crag-license`
-  )
 }
 
 export type CredentialLifecyclesQueryParams = {

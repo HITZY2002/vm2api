@@ -31,6 +31,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+#[path = "native_limit.rs"]
+pub(crate) mod native_limit;
+
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
 pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
@@ -631,20 +634,23 @@ impl FailoverRunner {
         {
             return None;
         }
-        if let Some(hook) = hook
+        let mut quota = to_scheduler_quota_headers_with_context(headers, body_snippet, now_ms);
+        let native_limit = status == StatusCode::TOO_MANY_REQUESTS
+            && crate::unified::accepted_native_limit(headers, body_snippet);
+        if (hook.is_some() || native_limit)
             && let Some(mut ev) = extract_codex_runtime_persist_event(
-                grant,
-                vm_id,
-                status,
-                headers,
-                body_snippet,
-                now_ms,
+                grant, vm_id, status, headers, body_snippet, now_ms,
             )
         {
             ev.passive_gens = frame_gens(engine, node_key.as_str(), before);
-            hook(ev);
+            if native_limit && let Some(confirmed) = native_limit::reconcile(
+                engine, node_key.as_str(), grant, now_ms, &mut ev,
+            ) {
+                quota = Some(confirmed);
+            }
+            if let Some(hook) = hook { hook(ev); }
         }
-        to_scheduler_quota_headers_with_context(headers, body_snippet, now_ms)
+        quota
     }
 
     /// Build the passive in-stream rate-limit observer for one Codex attempt (#4496).

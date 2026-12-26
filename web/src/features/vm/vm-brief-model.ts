@@ -258,8 +258,8 @@ export function degradationOnly(vm: Vm): boolean {
   if (!isRestrictedSchedule(vm)) return true
   const reasons = vm.restrict_reasons ?? []
   return (
-    reasons.length > 0 &&
-    reasons.every((reason) => reason === 'openai_degraded')
+    (reasons.length > 0 && reasons.every((reason) => reason === 'openai_degraded')) ||
+    (reasons.length === 0 && poolStatus(vm).key === 'openai_degraded')
   )
 }
 
@@ -288,8 +288,8 @@ function stateReason(vm: Vm, now: number): string {
   if (state === 'restricted') {
     if (degradationOnly(vm)) {
       return openAiDegradedState(vm) === 'restricted'
-        ? '模型降级'
-        : '降级，仍在接单'
+        ? '常规密钥受限'
+        : '复核异常，仍在接单'
     }
     const text = restrictionBadgeText(vm) ?? '受限'
     if (isOccupied(vm)) {

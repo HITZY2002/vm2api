@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import type {
+  GeminiEnvironment,
+  GeminiOnboardingStepName,
+  GeminiOnboardingStatus,
+  GeminiOnboardingStep,
+  GeminiOnboarding,
+} from '@/types/panel-accounts'
 import {
   AlertCircle,
   CheckCircle2,
@@ -16,53 +23,19 @@ import {
 } from '@/lib/gemini-account-status'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
   trackVmWrite,
 } from './gemini-operations'
 
-export type GeminiOnboardingStepName =
-  'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
-export type GeminiOnboardingStatus =
-  'pending' | 'running' | 'completed' | 'failed'
-
-export type GeminiOnboardingStep = {
-  status: GeminiOnboardingStatus
-  started_at?: string | null
-  finished_at?: string | null
-  error_code?: string | null
-  error_message?: string | null
-  upstream_reason?: string | null
-  validation_url?: string | null
-  appeal_url?: string | null
-  email?: string | null
-  plan?: string | null
-  plan_id?: string | null
-  project_id?: string | null
-  seat_bound?: boolean | null
-  models_count?: number | null
-  models_sample?: string[]
-  model?: string | null
-  reply_preview?: string | null
-  usage?: {
-    input_tokens?: number
-    output_tokens?: number
-    total_tokens?: number
-  } | null
-  latency_ms?: number | null
-}
-
-export type GeminiOnboarding = {
-  run_id?: string
-  status: GeminiOnboardingStatus
-  current_step: GeminiOnboardingStepName | null
-  started_at?: string | null
-  updated_at?: string | null
-  completed_at?: string | null
-  steps: Record<GeminiOnboardingStepName, GeminiOnboardingStep>
-}
+export type {
+  GeminiOnboardingStepName,
+  GeminiOnboardingStatus,
+  GeminiOnboardingGate,
+  GeminiOnboardingStep,
+  GeminiOnboarding,
+} from '@/types/panel-accounts'
 
 export type GeminiOnboardingResponse = {
   environment: GeminiEnvironment
@@ -94,7 +67,7 @@ const ERROR_TEXT: Record<string, string> = {
   gemini_account_suspended: '账号已被 Google 停用',
   gemini_client_unsupported: 'Google 拒绝当前客户端（UNSUPPORTED_CLIENT）',
   gemini_oauth_required: 'Google OAuth 凭据已失效，需要重新授权',
-  gemini_onboarding_seat_unavailable: 'CRAG 订阅没有可用名额或名额绑定失败',
+  gemini_onboarding_seat_unavailable: '旧版环境缺少有效授权，无法初始化',
   gemini_onboarding_project_missing:
     'Google 未返回 Code Assist 项目（onboardUser 未完成）',
   gemini_onboarding_interrupted: '流程被中断，请从该步骤重试',

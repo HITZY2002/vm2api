@@ -1,3 +1,4 @@
+import type { SupplierTag } from '@/types/panel-accounts'
 import type { Vm } from '@/types/panel-vm'
 
 export type AfoBackendMode = 'afo' | 'standalone'
@@ -18,14 +19,7 @@ export type AfoModeConfig = {
   capabilities?: Record<string, boolean>
 }
 
-export type SupplierTag = {
-  supplier_id: string
-  supplier_name?: string | null
-  supplier_email?: string | null
-  supplier_tier?: string | null
-  external_source?: string | null
-  updated_at?: string | null
-}
+export type { SupplierTag } from '@/types/panel-accounts'
 
 export type SupplierFilterValue = 'all' | 'untagged' | string
 

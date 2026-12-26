@@ -689,6 +689,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) acct_id_str: String,
     pub(super) conv_logged_usage_account_id: String,
     pub(super) target_channel: TargetChannel,
+    pub(super) native_app_server: bool,
+    pub(super) native_limit: Option<crate::failover::native_limit::Binding>,
     pub(super) attempt_count_val: i32,
     pub(super) attempt_no_val: i32,
     pub(super) attempt_started_ms_val: u64,
@@ -1077,6 +1079,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         acct_id_str,
         conv_logged_usage_account_id,
         target_channel,
+        native_app_server,
+        native_limit,
         attempt_count_val,
         attempt_no_val,
         attempt_started_ms_val,
@@ -1252,6 +1256,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             col.set_usage_iterations(Some(owned));
         }
     }
+    if native_app_server && stream_error.is_some() {
+        encoder.set_native_limit_delay(native_limit_delay(&decoder));
+    }
     let defer_gemini_terminal_stop =
         target_channel == TargetChannel::GeminiCrag && !is_gemini_compact;
     // final_only 的整轮译文在收尾时才有，编码器一旦收到 Stop 就不再接受正文。
@@ -1292,12 +1299,16 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         up_stream.take();
     }
+    let mut delivery = super::native_terminal::DecodedDelivery::new(
+        &tx,
+        native_app_server,
+        record_prev,
+        upstream_is_sse,
+    );
+    delivery.observe(decoder.responses_has_emitted_stop(), saw_error_event, limiter_triggered);
     if !first_bytes.is_empty() {
         let frozen = first_bytes.freeze();
-        if let Some(tap) = debug_resp_tap.as_mut() {
-            tap.push_bytes(&frozen);
-        }
-        if tx.send(frozen).await.is_err() {
+        if delivery.send(frozen, debug_resp_tap.as_mut()).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             if !stream_already_eof && !limiter_triggered {
@@ -1393,6 +1404,16 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         None => std::future::pending().await,
                     }
                 } => DecodedReadSignal::ClientCancelled,
+                () = delivery.expired() => {
+                    // The adapter has already reported a real failure. Its code
+                    // takes precedence over this local EOF grace period.
+                    if !saw_error_event {
+                        transport_error = Some(crate::error::UpstreamTransportKind::IdleTimeout);
+                    }
+                    truncated = true;
+                    up_stream.take();
+                    break;
+                }
                 res = keepalive.wait_for_chunk(
                     async {
                         match up_stream.as_mut() {
@@ -1557,6 +1578,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
                     }
+                    if native_app_server && stream_error.is_some() {
+                        encoder.set_native_limit_delay(native_limit_delay(&decoder));
+                    }
                     let out_bytes = encode_stream_events(
                         raw_evs,
                         reply_stream.as_mut(),
@@ -1589,12 +1613,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                         up_stream.take();
                     }
+                    delivery.observe(
+                        decoder.responses_has_emitted_stop(),
+                        saw_error_event,
+                        limiter_triggered,
+                    );
                     if !out_bytes.is_empty() {
                         let frozen = out_bytes.freeze();
-                        if let Some(tap) = debug_resp_tap.as_mut() {
-                            tap.push_bytes(&frozen);
-                        }
-                        if tx.send(frozen).await.is_err() {
+                        if delivery.send(frozen, debug_resp_tap.as_mut()).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             if !truncated && !limiter_triggered {
@@ -1693,9 +1719,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
     }
 
+    let mut flush_failed = false;
     if limiter_triggered {
         if flush_stream_tail(
-            &tx,
+            &mut delivery,
             Vec::new(),
             None,
             &mut restorer,
@@ -1778,7 +1805,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         if !truncated && decoder.finish(&mut tail_evs).is_err() {
             // The Codex decoder rejects EOF after activity without a terminal event.
-            if is_codex_responses_stream(
+            if native_app_server || is_codex_responses_stream(
                 target_channel,
                 &ctx_clone.endpoint_kind,
                 &ctx_clone.headers,
@@ -1808,8 +1835,18 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut observed_stop_reason,
             &mut stream_error,
         );
-        if flush_stream_tail(
-            &tx,
+        if native_app_server && stream_error.is_some() {
+            encoder.set_native_limit_delay(native_limit_delay(&decoder));
+        }
+        // The EOF decoder may yield a last, unterminated SSE frame. At this
+        // point tail errors have been observed, but have not yet been encoded.
+        delivery.observe(
+            decoder.responses_has_emitted_stop(),
+            saw_error_event || stream_error.is_some(),
+            false,
+        );
+        flush_failed = flush_stream_tail(
+            &mut delivery,
             tail_evs,
             reply_stream.as_mut(),
             &mut restorer,
@@ -1827,26 +1864,35 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             defer_terminal_stop.then_some(&mut deferred_stop),
         )
         .await
-        .is_err()
-        {
-            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-                let meta_cid = decoder
-                    .gemini_provider_result_meta()
-                    .and_then(|m| m.conversation_id.as_deref());
-                clear_gemini_continuation_ids(
-                    &gemini_cont_store,
-                    meta_cid,
-                    outbound_session_clone.as_deref(),
-                    &stream_continuation_call_ids,
-                );
-                mark_gemini_stream_conv_conflicted(
-                    record_gemini_lineage,
-                    &gemini_lineage_store,
-                    &acct_id_str,
-                    stream_base_gemini_conv_id.as_deref(),
-                    meta_cid.or(outbound_session_clone.as_deref()),
-                );
-            }
+        .is_err();
+    }
+
+    let pending = if flush_failed {
+        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+            let meta_cid = decoder
+                .gemini_provider_result_meta()
+                .and_then(|m| m.conversation_id.as_deref());
+            clear_gemini_continuation_ids(
+                &gemini_cont_store,
+                meta_cid,
+                outbound_session_clone.as_deref(),
+                &stream_continuation_call_ids,
+            );
+            mark_gemini_stream_conv_conflicted(
+                record_gemini_lineage,
+                &gemini_lineage_store,
+                &acct_id_str,
+                stream_base_gemini_conv_id.as_deref(),
+                meta_cid.or(outbound_session_clone.as_deref()),
+            );
+        }
+        Err(())
+    } else {
+        delivery.reserve(client_cancel.as_ref(), truncated, saw_error_event).await
+    };
+    let pending = match pending {
+        Ok(value) => value,
+        Err(()) => {
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
                 .upstream_service_tier()
@@ -1870,7 +1916,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
             return;
         }
-    }
+    };
 
     if !truncated
         && !saw_error_event
@@ -2125,7 +2171,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 .with_codex_account_model_unsupported(target_channel)
                 .to_failure_report(exit_id)
         } else {
-            let mut report = decoded_stream_failure(
+            let mut report = committed_stream_failure(
+                native_app_server,
                 is_codex_responses_stream(
                     target_channel,
                     &ctx_clone.endpoint_kind,
@@ -2133,8 +2180,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 ),
                 transport_error,
                 stream_error_code.as_deref(),
+                native_limit_delay(&decoder),
             );
             report.quota_headers = quota_hdrs;
+            if native_app_server && stream_error_code.as_deref() == Some("native_rate_limited")
+                && let Some(binding) = native_limit.as_ref()
+            {
+                binding.record(&log_engine, &mut report);
+            }
             report.exit_id = exit_id;
             report
         };
@@ -2167,6 +2220,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         );
     }
 
+    // No further downstream wait: the continuation and scheduler outcome
+    // are visible before a client can receive the terminal and reconnect.
+    if let Some(terminal) = pending {
+        terminal.publish(debug_resp_tap.as_mut());
+    }
     let final_upstream_service_tier = decoder
         .upstream_service_tier()
         .map(|s| s.to_string())
@@ -2300,6 +2358,67 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     inflight_guard.clear_now();
 }
 
+// This is a private UDS response receipt. Never trust inbound headers or a
+// caller's User-Agent to classify an App Server error. Reject ambiguous headers.
+pub(super) fn is_native_app_server_stream(
+    channel: TargetChannel,
+    upstream: &HeaderMap,
+    native_only: bool,
+) -> bool {
+    let exactly = |name: &'static str, value: &str| {
+        let mut values = upstream.get_all(name).iter();
+        values.next().is_some_and(|v| v == value) && values.next().is_none()
+    };
+    native_only
+        && channel == TargetChannel::CodexOAuth
+        && exactly("x-codex-transport", "app-server")
+        && exactly("x-kin-upstream-sent", "1")
+}
+
+// Old local adapters had a fixed 60 second cooldown. New adapters publish
+// a bounded, structured delay. Use the same value for the wire and scheduler.
+fn native_limit_delay(decoder: &AnyUpstreamDecoder) -> u64 {
+    match decoder {
+        AnyUpstreamDecoder::Responses(d) => d.native_limit_delay().unwrap_or(60),
+        _ => 60,
+    }
+}
+
+// Classify only explicit adapter codes after downstream commitment. Never
+// replay the turn. The scheduler still escalates repeated timeouts and retains
+// real rate limits, quota evidence and the normal policy for unknown failures.
+fn committed_stream_failure(
+    native: bool,
+    codex: bool,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+    native_delay: u64,
+) -> FailureReport {
+    if !native {
+        return decoded_stream_failure(codex, transport, event_code);
+    }
+    let (http_status, error_class, retry_after_sec) = match event_code {
+        Some(
+            "native_upstream_idle_timeout" | "native_turn_idle_timeout" | "native_turn_timeout"
+            | "native_stream_write_timeout" | "app_server_timeout",
+        ) => (200, ErrorClass::Timeout, 0),
+        Some("context_length_exceeded") => (200, ErrorClass::ContextTooLong, 0),
+        Some(
+            "native_invalid_params" | "upstream_audio_rejected" | "missing_custom_input"
+            | "invalid_custom_input_format" | "invalid_tool_args" | "required_tool_not_called"
+            | "native_turn_cancelled",
+        ) => (200, ErrorClass::RequestProtocol, 0),
+        Some("native_rate_limited") => (429, ErrorClass::RateLimit429, native_delay),
+        _ => return decoded_stream_failure(true, transport, event_code),
+    };
+    FailureReport {
+        http_status,
+        error_class,
+        retry_after_sec: Some(retry_after_sec),
+        ..FailureReport::default()
+    }
+}
+
 // The decoded runner is shared. A Codex slot alone does not identify the client.
 fn is_codex_responses_stream(
     channel: TargetChannel,
@@ -2393,6 +2512,129 @@ fn decoded_stream_failure(
 mod decoded_failure_tests {
     use super::*;
     use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset};
+    #[test]
+    fn native_receipt_requires_local_mode_channel_and_unique_upstream_headers() {
+        use TargetChannel::*;
+        let mut h = HeaderMap::new();
+        assert!(!is_native_app_server_stream(CodexOAuth, &h, true));
+        h.insert("x-codex-transport", "app-server".parse().unwrap());
+        h.insert("x-kin-upstream-sent", "0".parse().unwrap());
+        assert!(!is_native_app_server_stream(CodexOAuth, &h, true));
+        h.insert("x-kin-upstream-sent", "1".parse().unwrap());
+        assert!(is_native_app_server_stream(CodexOAuth, &h, true));
+        assert!(!is_native_app_server_stream(CodexOAuth, &h, false));
+        assert!(!is_native_app_server_stream(GeminiCrag, &h, true));
+        assert!(!is_native_app_server_stream(
+            ApiDirect(super::super::WireProtocol::OpenAiResponses), &h, true
+        ));
+        for key in ["x-codex-transport", "x-kin-upstream-sent"] {
+            let mut duplicate = h.clone();
+            duplicate.append(key, "other".parse().unwrap());
+            assert!(!is_native_app_server_stream(CodexOAuth, &duplicate, true));
+        }
+        h.insert("x-codex-transport", "ws-new".parse().unwrap());
+        assert!(!is_native_app_server_stream(CodexOAuth, &h, true));
+    }
+
+    #[test]
+    fn native_committed_failures_keep_request_faults_and_timeouts_off_the_502_path() {
+        for codex in [false, true] {
+            for (code, class) in [
+                ("native_turn_idle_timeout", ErrorClass::Timeout),
+                ("native_upstream_idle_timeout", ErrorClass::Timeout),
+                ("native_turn_timeout", ErrorClass::Timeout),
+                ("native_stream_write_timeout", ErrorClass::Timeout),
+                ("app_server_timeout", ErrorClass::Timeout),
+                ("context_length_exceeded", ErrorClass::ContextTooLong),
+                ("native_invalid_params", ErrorClass::RequestProtocol),
+                ("upstream_audio_rejected", ErrorClass::RequestProtocol),
+                ("missing_custom_input", ErrorClass::RequestProtocol),
+                ("invalid_custom_input_format", ErrorClass::RequestProtocol),
+                ("invalid_tool_args", ErrorClass::RequestProtocol),
+                ("required_tool_not_called", ErrorClass::RequestProtocol),
+                ("native_turn_cancelled", ErrorClass::RequestProtocol),
+            ] {
+                let report = committed_stream_failure(true, codex, Some(StreamReset), Some(code), 60);
+                assert_eq!(report.http_status, 200);
+                assert_eq!(report.error_class, class);
+                assert_eq!(report.retry_after_sec, Some(0));
+                let other = committed_stream_failure(false, codex, None, Some(code), 60);
+                assert_eq!(other.error_class, ErrorClass::Server5xx);
+            }
+            let limit = committed_stream_failure(true, codex, None, Some("native_rate_limited"), 60);
+            assert_eq!(limit.error_class, ErrorClass::RateLimit429);
+            assert_eq!(limit.http_status, 429);
+            assert_eq!(limit.retry_after_sec, Some(60));
+            for code in ["native_unauthorized", "native_turn_failed", "unknown", "server_error"] {
+                let report = committed_stream_failure(true, codex, None, Some(code), 60);
+                assert_eq!(report.error_class, ErrorClass::Server5xx);
+                assert_eq!(report.retry_after_sec, None);
+            }
+            let busy = committed_stream_failure(true, codex, None, Some("server_is_overloaded"), 60);
+            assert_eq!(busy.error_class, ErrorClass::Overloaded529);
+        }
+    }
+
+    #[test]
+    fn native_stream_limit_uses_bounded_delay_without_rewriting_the_ledger() {
+        use bytes::BytesMut;
+        use gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+
+        for (hint, seconds) in [
+            (json!(97), 97), (json!(1), 1), (json!(605100), 605100),
+            (json!(0), 60), (json!(605101), 60), (json!(-2), 60),
+            (json!(true), 60), (json!(2.5), 60), (json!("23"), 60),
+            (json!([3, 4]), 60), (Value::Null, 60),
+        ] {
+            let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+            let mut events = Vec::new();
+            let data = json!({"type":"response.failed", "response":{"error":{
+                "type":"rate_limit_error", "code":"native_rate_limited",
+                "message":"arbitrary", "retry_after_seconds":hint,
+                "headers":{"x-private":"hidden", "retry-after":"2"}
+            }}}).to_string();
+            decoder.decode_chunk(None, &data, &mut events).unwrap();
+            let delay = native_limit_delay(&decoder);
+            assert_eq!(delay, seconds);
+            let ev = events.pop().unwrap();
+            let FlatStreamEvent::Error(ref error) = ev else { panic!("expected error") };
+            assert_eq!(error.code, "native_rate_limited");
+            let report = committed_stream_failure(true, false, None, Some(&error.code), delay);
+            assert_eq!(report.error_class, ErrorClass::RateLimit429);
+            assert_eq!(report.retry_after_sec, Some(seconds));
+            for ws in [false, true] {
+                for trusted in [false, true] {
+                    let mut enc = if ws {
+                        OpenAiResponsesStreamEncoder::new_websocket()
+                    } else {
+                        OpenAiResponsesStreamEncoder::new_sse()
+                    };
+                    if trusted {
+                        enc.set_native_limit_delay(delay);
+                    }
+                    let mut out = BytesMut::new();
+                    enc.encode(ev.clone(), &mut out).unwrap();
+                    let raw = std::str::from_utf8(&out).unwrap();
+                    let doc = raw.lines().filter_map(|s| {
+                        serde_json::from_str::<Value>(s.strip_prefix("data: ").unwrap_or(s)).ok()
+                    }).find(|v| v["type"] == "response.failed").unwrap();
+                    let actual = &doc["response"]["error"];
+                    if trusted {
+                        assert_eq!(actual["code"], "rate_limit_exceeded");
+                        assert_eq!(actual["headers"], json!({"retry-after":seconds.to_string()}));
+                        assert!(!raw.contains("arbitrary") && !raw.contains("native_rate_limited"));
+                    } else {
+                        assert_eq!(actual["code"], "native_rate_limited");
+                        assert_eq!(actual["message"], "arbitrary");
+                        assert!(actual.get("headers").is_none());
+                    }
+                    assert!(!raw.contains("hidden") && !raw.contains("retry_after_seconds"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_codex_clients_on_managed_responses_streams_opt_in() {
         use super::super::{InboundEndpointKind::*, WireProtocol};

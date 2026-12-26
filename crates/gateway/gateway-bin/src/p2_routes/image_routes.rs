@@ -197,12 +197,8 @@ impl ImageSnapshot {
                         if vm.node_key != node.node_key
                             || !vm.schedulable
                             || vm.account_id.as_ref().is_none_or(|id| id.trim().is_empty())
-                            || if all {
-                                image_owner(vm.owner_id.as_deref())
-                                    != image_owner(node.owner_id.as_deref())
-                            } else {
-                                vm.owner_id != node.owner_id
-                            }
+                            || image_owner(vm.owner_id.as_deref())
+                                != image_owner(node.owner_id.as_deref())
                         {
                             continue;
                         }
@@ -901,5 +897,60 @@ mod tests {
             requested_image_pool(&strict, &snapshot.config, &headers),
             Err(ImageRouteError::InvalidHeader)
         );
+    }
+
+    #[test]
+    fn platform_owner_normalization_matches_strict_pool_and_keeps_tenant_isolation() {
+        assert_eq!(image_owner(None), image_owner(Some(PLATFORM_OWNER_SENTINEL)));
+        assert_eq!(image_owner(None), None);
+        assert_ne!(image_owner(Some("tenant-a")), image_owner(None));
+        assert_ne!(
+            image_owner(Some("tenant-a")),
+            image_owner(Some(PLATFORM_OWNER_SENTINEL))
+        );
+        assert_ne!(image_owner(Some("tenant-a")), image_owner(Some("tenant-b")));
+
+        let plat = json!({"node_type":"codex_vm","node_id":"p","node_key":"codex_vm:p","provider":"openai","plan_tier":"plus","owner_id":PLATFORM_OWNER_SENTINEL});
+        let config = serde_json::from_value(json!({
+            "config_version":1, "nodes":[plat],
+            "pools":[{"id":"pool_img","provider_scope":"openai","members":[plat]}]
+        }))
+        .unwrap();
+        let snapshot = ImageSnapshot {
+            config: Arc::new(IndexedSnapshot::from_config(config)),
+            nodes: HashMap::from([(
+                "codex_vm:p".into(),
+                ImageNode {
+                    image_usage: true,
+                    ..Default::default()
+                },
+            )]),
+            disabled: HashSet::new(),
+            requested: None,
+        };
+        let key = ApiKeyAuthRecord {
+            key_mode: KeyMode::ImageOnly,
+            allowed_models: vec!["gpt-image-2".into()],
+            allowed_pool_ids: vec!["pool_img".into()],
+            tier_policy: Some(json!({
+                "category":"oauth",
+                "group_type":"all",
+                "permission_tier":"platform",
+                "pool_binding_mode":"strict_pool",
+                "default_pool_id":"pool_img"
+            })),
+            ..Default::default()
+        };
+        let routes = eligible_image_routes(
+            &key,
+            resolve_image_model("gpt-image-2").unwrap(),
+            ImageOperation::Generations,
+            &snapshot,
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].chosen_pool_id.as_str(), "pool_img");
+        assert_eq!(routes[0].eligible_node_keys, ["codex_vm:p"]);
+        assert_eq!(routes[0].owner, PLATFORM_OWNER_SENTINEL);
     }
 }

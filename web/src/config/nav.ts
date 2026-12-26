@@ -12,7 +12,6 @@ export type ViewId =
   | 'pools'
   | 'specs'
   | 'billing'
-  | 'crag-subscription'
   | 'proxies'
   | 'models'
   | 'risk'
@@ -26,7 +25,6 @@ export type ViewId =
   | 'settings'
   | 'plugins'
   | 'users'
-  | 'wrap'
   | 'lifecycles'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
@@ -38,7 +36,6 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   pools: '分组池',
   specs: '规格',
   billing: '计费',
-  'crag-subscription': '订阅 CRAG',
   proxies: '代理池',
   models: '模型',
   risk: '风险审计',
@@ -52,7 +49,6 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   settings: '设置',
   plugins: '插件',
   users: '用户',
-  wrap: '内核',
   lifecycles: '账号生命周期',
 }
 
@@ -98,7 +94,6 @@ export const ROUTE_VIEWS = {
   '/specs': 'specs',
   '/proxies': 'proxies',
   '/billing': 'billing',
-  '/crag-subscription': 'crag-subscription',
   '/models': 'models',
   '/risk': 'risk',
   '/system': 'system',
@@ -107,7 +102,6 @@ export const ROUTE_VIEWS = {
   '/keys': 'keys',
   '/settings': 'settings',
   '/plugins': 'plugins',
-  '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',
 } as const satisfies Record<AuthenticatedPath, ViewId | null>

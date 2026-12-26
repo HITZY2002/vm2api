@@ -96,7 +96,7 @@ export function GeminiMockBadge({
   if (!isMockGeminiSlot(vm)) return null
   return (
     <span
-      title='实验性 Mock Gemini 环境（仅用于无 CRAGGemini 订阅的宿主机验证）'
+      title='实验性 Mock Gemini 环境（仅用于宿主机验证）'
       className={cn(
         'inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-amber-500/40 bg-amber-500/15 leading-none font-semibold text-amber-800 dark:text-amber-300',
         compact ? 'px-1 py-[2px] text-[10px]' : 'px-1.5 py-0.5 text-[11px]',

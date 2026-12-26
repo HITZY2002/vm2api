@@ -310,7 +310,23 @@ fn pinned<'a>(
         })
 }
 
+// scripts/local_vm2/slot_pool.py admits at most two active turns in a slot.
+// Keep the saved plan/override intact so lowering or removing it still works.
+static APP_SERVER_MAX: LazyLock<Value> = LazyLock::new(|| Value::from(2));
+static APP_SERVER_ONLY: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1")
+});
+
+fn effective_limit(configured: &Value, app_server: bool) -> &Value {
+    if app_server && configured.as_f64().is_some_and(|n| n > 2.) {
+        &APP_SERVER_MAX
+    } else {
+        configured
+    }
+}
+
 pub struct Capacity<'a> {
+    codex: bool,
     pub defaults: Cow<'a, Value>,
     pub concurrency: Option<&'a Value>,
     pub sessions: Option<&'a Value>,
@@ -371,6 +387,7 @@ impl<'a> Capacity<'a> {
                 .filter(|v| v.as_f64().is_some_and(|n| n > 0.))
         });
         Self {
+            codex,
             defaults: row(routing, key),
             concurrency,
             sessions: if codex { None } else { claude_sessions(vm) },
@@ -390,8 +407,10 @@ impl<'a> Capacity<'a> {
     }
 
     pub fn max_concurrency(&self) -> &Value {
-        self.concurrency
-            .unwrap_or(&self.defaults["max_concurrency"])
+        effective_limit(
+            self.concurrency.unwrap_or(&self.defaults["max_concurrency"]),
+            self.codex && *APP_SERVER_ONLY,
+        )
     }
 
     pub fn project(&self, summary: &mut Value, codex: bool) {
@@ -416,6 +435,23 @@ impl<'a> Capacity<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_app_server_limit_preserves_lower_values_and_non_native_defaults() {
+        for configured in [1, 2, 3, 15, 30, 60, 256] {
+            let limit = json!(configured);
+            assert_eq!(effective_limit(&limit, true), &json!(configured.min(2)));
+            assert_eq!(effective_limit(&limit, false), &limit);
+        }
+        let vm = json!({"plan_type":"pro", "policy":{"maxConcurrency":1,"concurrencyOverride":true}});
+        let policy = Capacity::resolve(&Value::Null, &vm, None, true);
+        assert_eq!(policy.max_concurrency(), &json!(1));
+        let inherited = Capacity::resolve(&Value::Null, &Value::Null, None, true);
+        let mut view = json!({});
+        inherited.project(&mut view, true);
+        assert_eq!(view["max_concurrency"], if *APP_SERVER_ONLY { 2 } else { 3 });
+        assert_eq!(view["max_concurrency_override"], false);
+    }
 
     #[test]
     fn aliases_and_inheritance_survive_default_changes() {

@@ -72,6 +72,10 @@ export function useVmSlots({ live = true }: { live?: boolean } = {}) {
   const geminiNeedsMaintenance =
     gemini.isError ||
     (geminiInventory &&
+      // Keep setup guidance on the Google tab when this installation has no Gemini environments.
+      (geminiInventory.environments.length > 0 ||
+        geminiInventory.release_activated ||
+        geminiInventory.payload_state === 'invalid') &&
       (!geminiInventory.available ||
         !!geminiPayloadIssue(geminiInventory) ||
         !!geminiInventory.oauth_runtime_issue))

@@ -19,6 +19,7 @@ import {
   vmWindows,
   zoneOf,
 } from './vm-rack-model'
+import { summaryWindows } from './vm-windows'
 import { sortVms } from './vm-table'
 import { windowTiming } from './window-timing'
 
@@ -189,6 +190,275 @@ describe('整队汇总', () => {
 })
 
 describe('vmWindows', () => {
+  const now = Date.parse('2026-12-21T23:55:00Z')
+  const five = {
+    at_ms: now - 2000,
+    used_percent: 32,
+    reset_at_ms: now + 8500_000,
+  }
+  const week = {
+    at_ms: now - 60000,
+    used_percent: 62,
+    reset_at_ms: now + 86000_000,
+  }
+  const slotVm = () =>
+    vm({
+      platform: 'openai',
+      codex_usage: {
+        windows: [
+          {
+            id: '5h',
+            used_percent: 20,
+            reset_at: new Date(five.reset_at_ms).toISOString(),
+          },
+          {
+            id: '7d',
+            used_percent: 64,
+            reset_at: new Date(week.reset_at_ms).toISOString(),
+          },
+        ],
+      },
+      native_runtime: {
+        snapshot: {
+          '5h': { used_ms: now - 5000 },
+          '7d': { used_ms: now - 20000 },
+        },
+        windows: { '5h': five, '7d': week },
+      },
+    })
+  it('uses only newer matching process readings and keeps both clocks separate', () => {
+    const data = slotVm()
+    const before = JSON.stringify(data)
+    const [a, b] = vmWindows(data, now)
+    expect(a).toMatchObject({
+      source: 'app-server',
+      pct: 32,
+      reset: five.reset_at_ms,
+      sampledAt: five.at_ms,
+    })
+    expect(b).toMatchObject({
+      source: 'snapshot',
+      pct: 64,
+      sampledAt: now - 20000,
+    })
+    expect(JSON.stringify(data)).toBe(before)
+    expect(summaryWindows(data, now)[0].window?.pct).toBe(32)
+    expect(vmWindows(data, five.reset_at_ms)[0]).toMatchObject({
+      note: '待刷新',
+      pct: null,
+    })
+    expect(
+      vmWindows({ ...data, has_token: false }, now).every((w) => w.pct == null)
+    ).toBe(true)
+  })
+  it('replaces a provisional empty rolling 5h window on its first observed use', () => {
+    const at = now - 3600000
+    const placeholder = at + 5 * 3600000
+    const live = { ...five, reset_at_ms: now + 5 * 3600000 - 300000 }
+    const read = (used: number, reset: number, clock?: number, pct = 8) =>
+      vmWindows(
+        vm({
+          platform: 'openai',
+          codex_usage: {
+            windows: [
+              {
+                id: '5h',
+                used_percent: used,
+                reset_at: new Date(reset).toISOString(),
+              },
+            ],
+          },
+          native_runtime: {
+            snapshot: { '5h': { used_ms: clock } },
+            windows: { '5h': { ...live, used_percent: pct } },
+          },
+        }),
+        now
+      )[0]
+    expect(read(0, placeholder, at)).toMatchObject({
+      pct: 8,
+      source: 'app-server',
+      reset: live.reset_at_ms,
+    })
+    live.reset_at_ms = now + 1800000
+    expect(read(0, placeholder, at)).toMatchObject({
+      pct: 8,
+      source: 'app-server',
+      reset: live.reset_at_ms,
+      sampledAt: five.at_ms,
+    })
+    expect(read(0, placeholder, at, 0)).toMatchObject({
+      pct: 0,
+      source: 'snapshot',
+    })
+    expect(read(0, placeholder)).toMatchObject({ pct: 0, source: 'snapshot' })
+    expect(read(9, placeholder, at)).toMatchObject({
+      pct: 9,
+      source: 'snapshot',
+    })
+    expect(read(0, placeholder - 300000, at)).toMatchObject({
+      pct: 0,
+      source: 'snapshot',
+    })
+  })
+  it('keeps an old rolling zero out of remaining-quota sorts when a newer response is known', () => {
+    const at = now - 3600_000
+    const deadline = at + 5 * 3600_000
+    const read = (
+      latest: number,
+      state: 'ready' | 'disabled' | 'unavailable' = 'ready',
+      opts: Partial<Vm> = {}
+    ) =>
+      vmWindows(
+        vm({
+          platform: 'openai',
+          utilization_5h: 0,
+          reset_5h: new Date(deadline).toISOString(),
+          native_runtime: { snapshot: { '5h': { used_ms: at } } },
+          openai_degradation: {
+            status: 'unknown',
+            consecutive_degraded: 0,
+            native_observation: {
+              state,
+              latest: { at_ms: latest, rerouted: false },
+            },
+          },
+          ...opts,
+        }),
+        now
+      )[0]
+    expect(read(now - 1000)).toMatchObject({
+      pct: null,
+      source: 'snapshot',
+      sampledAt: at,
+      reset: null,
+      note: '待更新',
+      provisionalZero: true,
+    })
+    for (const w of [
+      read(at),
+      read(at - 5000),
+      read(now + 301000),
+      read(NaN),
+      read(now, 'disabled'),
+      read(now, 'unavailable'),
+      read(now, 'ready', {
+        native_runtime: { snapshot: { '5h': { used_ms: at, reset_ms: now } } },
+      }),
+      read(now, 'ready', {
+        reset_5h: new Date(deadline - 120000).toISOString(),
+      }),
+      read(now, 'ready', { native_runtime: {} }),
+    ]) {
+      expect(w.pct).toBe(0)
+      expect(w.provisionalZero).toBeFalsy()
+    }
+    expect(read(now, 'ready', { utilization_5h: 0.33 }).pct).toBe(33)
+    expect(read(now, 'ready', { has_token: false }).provisionalZero).toBeFalsy()
+    for (const used of [0, 12]) {
+      const fresh = read(now, 'ready', {
+        native_runtime: {
+          snapshot: { '5h': { used_ms: at } },
+          windows: {
+            '5h': {
+              at_ms: now - 50,
+              reset_at_ms: deadline,
+              used_percent: used,
+            },
+          },
+        },
+      })
+      expect(fresh).toMatchObject({
+        pct: used,
+        source: 'app-server',
+        reset: deadline,
+      })
+      expect(fresh.provisionalZero).toBeFalsy()
+    }
+  })
+  it('keeps unknown-age, newer reset and tied snapshots over ambiguous observations', () => {
+    const data = slotVm()
+    for (const clock of [
+      {},
+      { used_ms: five.at_ms },
+      { used_ms: now - 20000, reset_ms: now - 1000 },
+    ]) {
+      const incoming = { ...data.native_runtime, snapshot: { '5h': clock } }
+      expect(vmWindows({ ...data, native_runtime: incoming }, now)[0].pct).toBe(
+        20
+      )
+    }
+    for (const override of [
+      { at_ms: now + 301000 },
+      { reset_at_ms: now },
+      { reset_at_ms: now + 1000 },
+      { reset_at_ms: now + 20000_000 },
+      { used_percent: 19 },
+      { reset_at_ms: five.reset_at_ms + 60_001 },
+      { used_percent: 101 },
+      { used_percent: NaN },
+    ]) {
+      const incoming = {
+        ...data.native_runtime,
+        windows: { '5h': { ...five, ...override } },
+      }
+      expect(vmWindows({ ...data, native_runtime: incoming }, now)[0].pct).toBe(
+        20
+      )
+    }
+  })
+  it('accepts an actual zero after reset and never fills a weekly or custom account with guessed windows', () => {
+    const onlyWeek = vm({
+      platform: 'openai',
+      utilization_5h: null,
+      utilization_7d: null,
+      native_runtime: { windows: { '7d': week } },
+    })
+    expect(vmWindows(onlyWeek, now).map((w) => [w.key, w.pct])).toEqual([
+      ['7d', 62],
+    ])
+    const mixed = {
+      ...onlyWeek,
+      native_runtime: {
+        windows: { '7d': week, '5h': { ...five, used_percent: 0 } },
+      },
+    }
+    const stored = (id: string) => ({
+      id,
+      used_percent: 90,
+      reset_at: new Date(now - 10000).toISOString(),
+    })
+    expect(
+      vmWindows(
+        { ...mixed, codex_usage: { windows: [stored('7d')] } },
+        now
+      ).map((w) => w.key)
+    ).toEqual(['5h', '7d'])
+    const weeklyWithNew5h = {
+      ...mixed,
+      codex_usage: { windows: [stored('7d')] },
+      native_runtime: { windows: { '5h': five } },
+    }
+    expect(codexWindowMode(weeklyWithNew5h, now)).toBe('standard')
+    expect(vmWindows(weeklyWithNew5h, now)[0]).toMatchObject({
+      key: '5h',
+      pct: 32,
+      sampledAt: five.at_ms,
+      source: 'app-server',
+    })
+    expect(codexWindowMode(weeklyWithNew5h, five.reset_at_ms)).toBe(
+      'weekly_only'
+    )
+    expect(
+      vmWindows(
+        { ...mixed, codex_usage: { windows: [stored('24h')] } },
+        now
+      ).map((w) => w.key)
+    ).toEqual(['24h'])
+    expect(
+      vmWindows({ ...mixed, codex_usage: { windows: [stored('5h')] } }, now)[0]
+    ).toMatchObject({ pct: 0, source: 'app-server' })
+  })
   it('keeps each Rust window paired with its own reset and distinguishes missing from zero', () => {
     const reset = '2026-12-17T11:00:00Z'
     const slot = vm({
@@ -755,7 +1025,12 @@ describe('降智账号不算正常', () => {
       openai_degradation: deg,
       ...over,
     })
-  const degraded = codex({ status: 'degraded', consecutive_degraded: 1 })
+  const at = new Date().toISOString()
+  const degraded = codex({
+      status: 'degraded', consecutive_degraded: 1, last_probe_at: at,
+      detection_source: 'audio_probe', last_probe_result: 'degraded', last_model: 'test',
+      last_signals: { audio_check: { at, model: 'test', result: 'degraded' } },
+    })
   const restrictedDeg = codex(
     { status: 'degraded', consecutive_degraded: 3, restricted: true },
     { restricted: true, restrict_reasons: ['openai_degraded'] }
@@ -806,6 +1081,7 @@ describe('降智账号不算正常', () => {
   })
 
   it('未探测、已解除和 Claude / Gemini 带降智字段时仍按原规则', () => {
+    expect(vmListState(codex({ status: 'degraded', consecutive_degraded: 2 }))).toBe('normal')
     const recovered = codex({ status: 'normal', consecutive_degraded: 0 })
     const unknown = codex({ status: 'unknown', consecutive_degraded: 0 })
     const claude = vm({
@@ -817,14 +1093,14 @@ describe('降智账号不算正常', () => {
     }
   })
 
-  it('原因写清是否仍在接单，主按钮能解除降智受限', () => {
-    expect(slotReason(degraded, now)).toBe('降级，仍在接单')
+  it('原因写清是否仍在接单，清除冷却不能解除质量限制', () => {
+    expect(slotReason(degraded, now)).toBe('复核异常，仍在接单')
     expect(degradationSaysItAll(degraded)).toBe(false)
     expect(slotAction(degraded)).toEqual({ kind: 'switch' })
     for (const slot of [restrictedDeg, restrictedProbeOk, enforceRestricted]) {
-      expect(slotReason(slot, now)).toBe('模型降级')
+      expect(slotReason(slot, now)).toBe('常规密钥受限')
       expect(degradationSaysItAll(slot)).toBe(true)
-      expect(slotAction(slot)).toEqual({ kind: 'recover', label: '解除受限' })
+      expect(slotAction(slot)).toEqual({ kind: 'switch' })
     }
   })
 

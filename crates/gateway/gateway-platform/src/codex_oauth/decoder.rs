@@ -66,6 +66,7 @@ pub struct ResponsesUpstreamEventDecoder {
     output_started: bool,
     terminated: bool,
     emitted_stop: bool,
+    native_limit_delay: Option<u64>,
     saw_tool_call: bool,
     next_flat_index: u32,
     message_id: String,
@@ -103,6 +104,12 @@ impl ResponsesUpstreamEventDecoder {
             self.origin_account_id = Some(acct);
         }
         self
+    }
+
+    /// Private metadata. Only a caller with a trusted local transport receipt
+    /// may use this as a retry hint. Do not infer it from messages or headers.
+    pub fn native_limit_delay(&self) -> Option<u64> {
+        self.native_limit_delay
     }
 
     pub fn has_emitted_stop(&self) -> bool {
@@ -1129,6 +1136,12 @@ impl ResponsesUpstreamEventDecoder {
                 return Ok(());
             }
             "" | "ping" | "keepalive" | "response.keepalive" => return Ok(()),
+            // Private UDS acknowledgement: the official App Server accepted turn/start.
+            // Commit only. No fabricated content or non-standard frame reaches the caller.
+            "response.progress" => {
+                self.output_started = true;
+                return Ok(());
+            }
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     self.handle_output_item(item, output_index, item_id, false, out);
@@ -1314,6 +1327,12 @@ impl ResponsesUpstreamEventDecoder {
                     self.close_tool_slot(open_idx, out);
                 }
                 let err = extract_responses_stream_error(val, self.codex_oauth);
+                if ev_type == "response.failed" && err.code == "native_rate_limited" {
+                    self.native_limit_delay = val
+                        .pointer("/response/error/retry_after_seconds")
+                        .and_then(Value::as_u64)
+                        .filter(|n| (1..=605_100).contains(n));
+                }
                 self.terminated = true;
                 out.push(FlatStreamEvent::Error(err));
                 return Ok(());

@@ -1580,11 +1580,40 @@ b[data-level='out'] {
   .ve-head .mode > .ve-seg {
     display: grid;
     flex: 1;
-    grid-template-columns: 1fr 1fr;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
   }
   .ve-head .mode button {
     justify-content: center;
     height: 40px;
+    padding-inline: 4px;
+  }
+  .ve-kpi {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .ve-kpi .ve-seg {
+    flex-wrap: wrap;
+  }
+  .ve-kpi .ve-seg button {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding-inline: 4px;
+    height: 36px;
+    gap: 4px;
+  }
+  .ve-kpi dl {
+    margin-inline-start: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .ve-kpi dl > div {
+    flex-grow: 1;
+    padding-inline: 10px;
+  }
+  .ve-kpi dl > div:first-child {
+    padding-inline-start: 1px;
   }
   .ve-tool .find,
   .ve-tool .opts {

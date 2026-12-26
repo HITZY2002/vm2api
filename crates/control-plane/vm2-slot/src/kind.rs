@@ -171,11 +171,56 @@ pub fn is_host_codex_slot(vm: &JsValue) -> bool {
     is_codex_vm(vm) && is_host_runtime(vm)
 }
 
-/// `usesHostCodexRuntime(vm, { env })` (`vm/runtime-kind.mjs:44-49`).
-/// Host-first Codex execution: all Codex slots run on the host Rust Codex kernel
-/// without requiring a Docker/KVM container unless `KIN_CODEX_REQUIRE_VM=1` opts
-/// legacy `docker`/`kvm` Codex slots back into container checks.
+/// The native profile only runs local, isolated Docker slots. Validate both
+/// representations so a stale legacy field cannot silently select a host runtime.
+pub fn native_slot_index(id: &str) -> Option<u32> {
+    let suffix = id.strip_prefix("gpt-slot-")?;
+    if !(2..=6).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_digit())
+        || (suffix.len() > 2 && suffix.starts_with('0'))
+    {
+        return None;
+    }
+    suffix.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+pub fn native_slot_check(vm: &JsValue, creating: bool) -> Result<(), (&'static str, &'static str)> {
+    if !is_codex_vm(vm) || vm.get("dataplane").is_some_and(JsValue::truthy)
+        || is_crag_debian13_kernel(&trimmed(vm.get("kernel")))
+    {
+        return Err(("dataplane_retired", "当前版本仅支持官方 Codex App Server。"));
+    }
+    if vm.get("node_id").is_some_and(JsValue::truthy) {
+        return Err(("native_local_required", "当前版本要求在本机 Docker 中运行账号容器。"));
+    }
+    let rt = vm.get("runtime");
+    let mut docker = false;
+    for raw in [vm.get("runtime_type"), rt.and_then(|v| v.get("type"))].into_iter().flatten() {
+        if raw.is_null() || raw.as_str() == Some("") {
+            continue;
+        }
+        if raw.as_str().is_none_or(|s| s.trim().to_ascii_lowercase() != "docker") {
+            return Err(("native_docker_required", "Codex 账号仅支持独立 Docker 容器。"));
+        }
+        docker = true;
+    }
+    if !creating {
+        let id = trimmed(vm.get("id"));
+        if !docker || native_slot_index(&id).is_none_or(|n| n <= 1) {
+            return Err(("native_slot_invalid", "旧记录缺少有效的 Docker 槽位或账号编号，已保留为只读。"));
+        }
+        let name = trimmed(rt.and_then(|v| v.get("container")));
+        if !name.is_empty() && name != format!("kin-{id}") {
+            return Err(("native_container_mismatch", "容器与账号编号不一致，启动已中止。"));
+        }
+    }
+    Ok(())
+}
+
+/// Host execution is only available outside the native profile.
 pub fn uses_host_codex_runtime(vm: &JsValue, env: &SlotEnv) -> bool {
+    if env.native_only() {
+        return false;
+    }
     if !is_codex_vm(vm) {
         return false;
     }

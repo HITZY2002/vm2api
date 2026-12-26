@@ -38,7 +38,6 @@ pub mod reconcile;
 pub mod request;
 pub mod run_errors;
 pub mod slot_identity;
-pub mod subscription;
 pub mod supplier;
 pub mod terminal;
 pub mod terminal_ws;

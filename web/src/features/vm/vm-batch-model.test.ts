@@ -370,7 +370,7 @@ describe('runVmBatchOperation', () => {
       ['vm-gone', true],
       ['gem-1', false],
     ])
-    expect(res.outcomes[1].warning).toContain('CRAG 绑定额度待回收确认')
+    expect(res.outcomes[1].warning).toContain('资源回收尚未确认')
     expect(res.outcomes[1].warning).toContain('节点不可达')
   })
 

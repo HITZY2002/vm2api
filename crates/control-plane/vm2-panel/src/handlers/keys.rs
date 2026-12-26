@@ -2720,7 +2720,6 @@ mod p0_keys_cache_tests {
             role: Some(role.to_owned()),
             user_id: Some(user_id.to_owned()),
             vm_create_quota: Some(0.0),
-            buyer_owner: None,
             token: String::new(),
         }
     }

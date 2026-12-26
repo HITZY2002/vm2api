@@ -1234,6 +1234,84 @@ describe('vmRunning', () => {
 })
 
 describe('credential-health unified verdict projection', () => {
+  function codex(over: Partial<Vm> = {}) {
+    return liveVm({
+      id: 'gpt-slot-901',
+      platform: 'openai',
+      health_mode: 'enforce',
+      health_verdict: {
+        credential: { kind: 'valid' },
+        capacity: [{ kind: 'ok' }],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'eligible' },
+        findings: [],
+      },
+      availability_state: 'available',
+      schedulable: true,
+      schedule_state: 'on',
+      openai_degradation: {
+        status: 'normal',
+        consecutive_degraded: 0,
+        restricted: true,
+        image_key_available: true,
+      },
+      ...over,
+    })
+  }
+
+  it.each(['enforce', 'shadow', 'off'] as const)(
+    'retains a separate Codex plugin restriction with %s health policy',
+    (health_mode) => {
+      for (const vm of [
+        codex({ health_mode }),
+        codex({
+          health_mode,
+          openai_degradation: undefined,
+          restricted: true,
+          restriction_reason: 'openai_degraded',
+          restriction_text: '模型降级',
+        }),
+      ]) {
+        expect(availabilityStateOf(vm)).toBe('available')
+        expect(isRestrictedSchedule(vm)).toBe(true)
+        expect(restrictionBadgeText(vm)).toBe('常规密钥受限')
+        expect(accountStatus(vm).text).toBe('常规密钥受限')
+        expect(poolStatus(vm).text).toBe('常规密钥受限')
+        expect(mainPoolCounts([vm]).openai).toMatchObject({
+          restricted: 1,
+          unrestricted: 0,
+          unavailable: 0,
+        })
+      }
+    }
+  )
+
+  it('keeps unsupported, disabled and signal-only slots out of plugin restrictions', () => {
+    for (const vm of [
+      codex({ platform: 'anthropic' }),
+      codex({
+        openai_degradation: {
+          status: 'degraded',
+          consecutive_degraded: 3,
+          restricted: false,
+        },
+      }),
+      codex({ openai_degradation: undefined, restricted: false }),
+    ]) {
+      expect(isRestrictedSchedule(vm)).toBe(false)
+      expect(poolStatus(vm).key).toBe('pool')
+    }
+    for (const vm of [
+      codex({ has_token: false }),
+      codex({ schedulable: false }),
+    ]) {
+      expect(availabilityStateOf(vm)).toBe('unavailable')
+      expect(isRestrictedSchedule(vm)).toBe(false)
+      expect(restrictionBadgeText(vm)).toBeNull()
+      expect(poolStatus(vm).text).not.toBe('常规密钥受限')
+    }
+  })
+
   it('enforces Claude fable group exhaustion as available+restricted with scoped pill', () => {
     const now = Date.now()
     const until = now + 3_600_000

@@ -240,7 +240,7 @@ export function readPackageFacts(text: string): PackageRead | null {
           ? 'docker'
           : null
   const effectiveRuntime: RuntimeType =
-    runtimeType ?? (isCodex || isGemini ? 'host' : 'docker')
+    runtimeType ?? (isGemini ? 'host' : 'docker')
   const runtimeLabel = isGemini
     ? 'Gemini 宿主环境'
     : effectiveRuntime === 'host'
@@ -269,10 +269,10 @@ export function readPackageFacts(text: string): PackageRead | null {
     runtimeType,
     runtime: runtimeLabel,
     kernel: isGemini
-      ? 'CRAGGemini 宿主'
+      ? 'Gemini 宿主'
       : effectiveRuntime === 'host'
         ? '宿主机（无容器镜像）'
-        : textOf(vm.kernel) || '—',
+          : textOf(vm.kernel) || (isCodex && effectiveRuntime === 'docker' ? 'Debian 12' : '—'),
     timezone: textOf(vm.timezone) || envTz || '—',
     email: extractEmail(root, credential),
     fingerprint: fpSummary.label,

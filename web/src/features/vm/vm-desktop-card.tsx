@@ -20,7 +20,7 @@ type DesktopStatus = {
 }
 
 const UNSUPPORTED_TEXT: Record<string, string> = {
-  no_container: 'Codex 槽位没有槽容器，不支持浏览器桌面。',
+  no_container: '宿主机模式槽位没有独立容器，不支持浏览器桌面。',
   kvm_unsupported: 'KVM 槽位暂不支持浏览器桌面。',
   native_node_unsupported: 'macOS 原生节点上的槽位不支持浏览器桌面。',
 }

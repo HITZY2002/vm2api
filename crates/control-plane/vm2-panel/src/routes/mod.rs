@@ -11,7 +11,6 @@ pub mod auth;
 pub mod backups;
 pub mod billing;
 pub mod cluster;
-pub mod crag;
 pub mod gemini;
 pub mod keys;
 pub mod logs;
@@ -37,7 +36,6 @@ use std::collections::BTreeMap;
 pub const GROUPS: &[(&str, &[RouteSpec])] = &[
     ("auth", auth::ROUTES),
     ("vms", vms::ROUTES),
-    ("crag", crag::ROUTES),
     ("gemini", gemini::ROUTES),
     ("cluster", cluster::ROUTES),
     ("machines", machines::ROUTES),

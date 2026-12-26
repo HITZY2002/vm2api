@@ -124,6 +124,10 @@ pub struct CodexQuotaPolicy {
     /// Maximum generated images per Codex account and day. Zero disables the cap.
     #[serde(default)]
     pub daily_image_limit: u32,
+    /// Prefer available `openai_degraded_restricted` Codex slots for `openai.images` requests,
+    /// falling back to healthy slots when degraded slots are unavailable/cooling/saturated.
+    #[serde(default)]
+    pub prefer_degraded_for_images: bool,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -149,6 +153,7 @@ impl Default for CodexQuotaPolicy {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
             daily_image_limit: 0,
+            prefer_degraded_for_images: false,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
             account_max_concurrency: 0,

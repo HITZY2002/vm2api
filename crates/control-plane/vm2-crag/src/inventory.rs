@@ -643,7 +643,7 @@ impl RuntimeInventory {
             "host_unknown_vms": host_unknown,
             "host_runtime_available": avail,
             "host_over_limit": over,
-            "checked_at": crate::shop::iso_millis(checked),
+            "checked_at": crate::iso_millis(checked),
             "vms": Value::Object(vms),
         });
         Ok(RuntimeSnapshot {

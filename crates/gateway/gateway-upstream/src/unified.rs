@@ -24,10 +24,12 @@ mod attempt_prep;
 mod billing_and_logging;
 mod codex_overload;
 mod dispatch;
+pub use dispatch::NativeWsCallback;
 mod failure_and_retry;
 mod foreign_session;
 mod gemini_compact;
 mod lifecycle;
+mod native_terminal;
 mod non_stream_finalize;
 mod pre_dispatch;
 pub(crate) mod quota_reads;
@@ -420,6 +422,15 @@ fn previous_response_not_found(protocol: WireProtocol) -> UnifiedExecutionOutcom
     ))
 }
 
+pub(crate) fn accepted_native_limit(headers: &http::HeaderMap, body: Option<&str>) -> bool {
+    stream_tasks::is_native_app_server_stream(
+        TargetChannel::CodexOAuth, headers,
+        std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1"),
+    ) && headers.get("x-should-failover").is_some_and(|v| v == "false")
+        && body.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|v| v["error"]["code"] == "native_rate_limited")
+}
+
 impl FailoverRunner {
     pub async fn execute_unified(
         &self,
@@ -519,6 +530,24 @@ impl FailoverRunner {
         ws_replay: Option<ResponseMetadata>,
         quota_hint_clear: bool,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_with_ws_context(
+            ingress, ingress_started_at, ingress_deadline, inflight_token,
+            pre_commit_keepalive, ws_replay, None, quota_hint_clear,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_unified_with_ws_context(
+        &self,
+        ingress: impl Into<UnifiedIngress>,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ws_replay: Option<ResponseMetadata>,
+        local_callback: Option<NativeWsCallback>,
+        quota_hint_clear: bool,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let ingress = ingress.into();
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
@@ -543,6 +572,7 @@ impl FailoverRunner {
             inflight_token,
             pre_commit_keepalive,
             ws_replay,
+            local_callback,
             quota_hint_clear,
             cancel_guard.state_mut(),
         ))
@@ -561,6 +591,7 @@ impl FailoverRunner {
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
         ws_replay: Option<ResponseMetadata>,
+        local_callback: Option<NativeWsCallback>,
         quota_hint_clear: bool,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
@@ -2171,11 +2202,14 @@ impl FailoverRunner {
                         &slot_ctx,
                         vm_rec.as_deref(),
                         codex_response_owner,
+                        local_callback.as_ref(),
+                        Some(&node.codex_grant),
                         ep_rec.as_deref(),
                         chosen_sub_key.as_ref(),
                         &eff_cfg,
                         &routing_snap.raw,
                         effective_pre_session_id.as_deref(),
+                        effective_session_id_source.as_deref() == Some("subagent"),
                         acquired.stood_in,
                         stable_epoch_generation,
                         log_cfg.capture_outbound && !history.as_ref().is_some_and(|ticket|ticket.restored),
@@ -3409,6 +3443,16 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         )
                     };
+                    if target_channel == TargetChannel::CodexOAuth
+                        && up_status == StatusCode::TOO_MANY_REQUESTS
+                        && class.error_class == ErrorClass::RateLimit429
+                        && codex_quota.as_ref().is_some_and(|q| q.skip_live_telemetry
+                            && (q.rejected_5h || q.rejected_7d))
+                    {
+                        class.error_class = ErrorClass::QuotaExhausted;
+                        class.reason = CompactString::const_new("account_quota_exhausted");
+                        class.quota_exhausted_confirmed = Some(true);
+                    }
                     if host_model_test {
                         let _ = GEMINI_MODEL_TEST.try_with(|result| {
                             result.replace(Some(gemini_test_error(
@@ -5865,6 +5909,10 @@ impl FailoverRunner {
                                 ),
                             }
                         });
+                    let native_app_server = stream_tasks::is_native_app_server_stream(
+                        target_channel, &up_headers,
+                        std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1"),
+                    );
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
@@ -5885,6 +5933,13 @@ impl FailoverRunner {
                             acct_id_str,
                             conv_logged_usage_account_id,
                             target_channel,
+                            native_app_server,
+                            native_limit: native_app_server.then(|| crate::failover::native_limit::Binding {
+                                node: node.node_key.clone(),
+                                slot: node.node_id.clone(),
+                                grant: node.codex_grant.clone(),
+                                hook: self.codex_runtime_persist_hook().cloned(),
+                            }),
                             attempt_count_val,
                             attempt_no_val,
                             attempt_started_ms_val,

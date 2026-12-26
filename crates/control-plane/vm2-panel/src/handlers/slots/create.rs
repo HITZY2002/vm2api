@@ -35,7 +35,7 @@ pub trait SlotCreateRuntime: Send + Sync {
     /// the routing config and the AFO defaults resolved).
     async fn factory(&self, body: &JsObject, caller: Caller) -> Box<dyn RecordFactory + '_>;
     /// Ids a new slot must not take: account rows of deleted slots (`accountQuota.snapshot()`).
-    fn historic_ids(&self) -> Vec<String>;
+    async fn historic_ids(&self, native: bool) -> Result<Vec<String>, String>;
     async fn codex_id_in_use(&self, id: &str) -> Result<bool, String>;
     /// `panelUsers.getById(id).vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
@@ -148,10 +148,14 @@ pub async fn create(
             .get("id")
             .filter(|v| truthy(Some(v)))
             .map(|v| super::js::string(Some(v))),
-        historic_ids: rt.historic_ids(),
+        historic_ids: match rt.historic_ids(lc.deps.env.native_only()).await {
+            Ok(ids) => ids,
+            Err(message) => return err(503, json!({"ok":false,"error":{"code":"slot_history_unavailable", "message":message}})),
+        },
         ..CreateSpec::default()
     };
     if let Some(raw) = &spec.requested_id
+        && !lc.deps.env.native_only()
         && vm2_slot::kind::is_codex_vm(&JsValue::Object(js_body.clone()))
     {
         let id = vm2_slot::lifecycle::create::sanitize_requested_id(raw);

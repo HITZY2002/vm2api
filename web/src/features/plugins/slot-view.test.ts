@@ -39,13 +39,28 @@ function slot(over: Partial<PluginSlotState>): PluginSlotState {
 }
 
 describe('openai-degraded slot view', () => {
+  const at = new Date().toISOString()
+  const rejected = {
+    status: 'degraded' as const,
+    detection_source: 'audio_probe',
+    last_probe_result: 'degraded' as const,
+    last_probe_at: at,
+    last_model: 'test',
+    last_signals: { audio_check: { at, model: 'test', result: 'degraded' } },
+  }
   const slots = [
-    slot({ vm_id: 'vm-a-normal', status: 'normal' }),
+    slot({
+      vm_id: 'vm-a-normal',
+      status: 'normal',
+      detection_source: 'manual_pelican',
+      last_probe_result: 'normal',
+      last_probe_at: at,
+    }),
     slot({ vm_id: 'vm-b-unknown' }),
-    slot({ vm_id: 'vm-c-deg1', status: 'degraded', consecutive_degraded: 1 }),
+    slot({ vm_id: 'vm-c-deg1', ...rejected, consecutive_degraded: 1 }),
     // Passive normal keeps the restriction: grouped as restricted, not normal.
     slot({ vm_id: 'vm-d-res', status: 'normal', restricted: true }),
-    slot({ vm_id: 'vm-e-deg2', status: 'degraded', consecutive_degraded: 2 }),
+    slot({ vm_id: 'vm-e-deg2', ...rejected, consecutive_degraded: 2 }),
   ]
 
   it('puts restricted and degraded slots first and filters by group', () => {
@@ -68,7 +83,12 @@ describe('openai-degraded slot view', () => {
       normal: 1,
     })
   })
-
+  it('stops counting a historical normal slot when the latest probe fails', () => {
+    const failed = { ...slots[0], last_probe_result: 'error' as const }
+    expect(slotGroup(failed)).toBe('unknown')
+    expect(countSlotGroups([failed]).normal).toBe(0)
+    expect(filterSlots([failed], 'unknown')).toEqual([failed])
+  })
   it('maps interval presets and validates the custom 60–86400s range', () => {
     expect(intervalChoice(300)).toBe('300')
     expect(intervalChoice(3600)).toBe('3600')

@@ -115,6 +115,9 @@ pub trait ClientStreamEncoder: Send {
 
     fn set_usage_iterations(&mut self, _iterations: Option<Vec<serde_json::Value>>) {}
 
+    /// Opt in only for the verified local App Server Responses transport.
+    fn set_native_limit_delay(&mut self, _seconds: u64) {}
+
     fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError>;
 
     fn finish(&mut self, out: &mut BytesMut) -> Result<(), WireError>;

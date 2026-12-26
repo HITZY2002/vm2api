@@ -194,6 +194,16 @@ pub fn collect_vm_health_capabilities(vm: &Value, ctx: &SlotCtx<'_>) -> Vec<Stri
     caps
 }
 
+fn maybe_insert_native_codex_image_usage(
+    caps: &mut Map<String, Value>,
+    is_codex: bool,
+    native_only: bool,
+) {
+    if is_codex && native_only {
+        caps.insert("image_usage_v1".into(), Value::Bool(true));
+    }
+}
+
 /// `buildVmRuntimeCapabilities(vm, { projectRoot, routing })` (:1463): health capabilities as
 /// `true`, the custom-OS flags, then the record's explicit boolean map; `None` when empty.
 pub fn build_vm_runtime_capabilities(
@@ -226,6 +236,11 @@ pub fn build_vm_runtime_capabilities(
         caps.insert("os_custom_erofs".into(), Value::Bool(true));
         caps.insert("os_kvm_native_smbios".into(), Value::Bool(true));
     }
+    maybe_insert_native_codex_image_usage(
+        &mut caps,
+        is_codex,
+        std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1"),
+    );
     if let Some(Value::Object(m)) = prop(Some(vm), "runtime_capabilities") {
         for (k, v) in m {
             let key = js_trim(k).to_owned();

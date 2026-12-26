@@ -180,6 +180,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 endpoint_id TEXT NOT NULL,
                 api_key TEXT NOT NULL,
                 proxy_url TEXT,
+                proxy_id TEXT NOT NULL DEFAULT '',
                 disabled INTEGER NOT NULL DEFAULT 0,
                 cooldown_until TEXT,
                 created_at TEXT
@@ -224,7 +225,8 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 endpoint_id TEXT NOT NULL,
                 sort INTEGER NOT NULL DEFAULT 0,
                 upstream_name TEXT NOT NULL,
-                alias TEXT NOT NULL
+                alias TEXT NOT NULL,
+                image INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS usage_logs (
                 id TEXT PRIMARY KEY,

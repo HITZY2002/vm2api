@@ -109,6 +109,7 @@ import {
 } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
+import { NativeQuotaDetail } from './native-quota-detail'
 import { resetNotice } from './reset-start-copy'
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
@@ -578,6 +579,7 @@ export function VmDetailBody({
             </div>
           ) : null}
         </div>
+        {isCodexVm(vm) && <NativeQuotaDetail vm={vm} />}
         {vm.auto_stop?.state === 'pending' ||
         vm.auto_stop?.state === 'completed' ? (
           <AutoStopBadge
@@ -739,8 +741,6 @@ export function VmDetailBody({
                 vm={vm}
                 credType={credType}
                 isCodex={isCodexVm(vm)}
-                dataplane={vm.resolved_dataplane}
-                cragKernelVersion={vm.resolved_crag_kernel_version}
                 schedule={<VmTestSchedule key={vm.id} vm={vm} {...test} />}
               />
             </Suspense>

@@ -7,16 +7,8 @@ use crate::error::{FAILURE_MESSAGE, PanelError};
 use crate::gemini_host::host_tables::host_error;
 use crate::jsv::empty;
 use crate::request::PanelRequest;
-use regex::Regex;
 use serde_json::{Map, Value};
-use std::sync::LazyLock;
 use vm2_catalog::gemini_policy::js;
-
-/// `RELEASE_CODE`.
-static RELEASE_CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^CGG1-[A-Za-z0-9_-]{43}$").expect("release code regex"));
-static KERNEL_VERSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9.-]{1,64}$").expect("kernel version regex"));
 
 fn is_plain_object(v: &Value) -> bool {
     matches!(v, Value::Object(_))
@@ -225,35 +217,6 @@ impl GeminiPanel {
             }
             let data = self.deps.host.call("daemon-action", body).await?;
             return Ok(Some(ok(data)));
-        }
-        if method == "POST" && path == "/api/panel/gemini/payload/redeem" {
-            let body = req.read_body(1024)?;
-            let code = body
-                .get("redemption_code")
-                .and_then(Value::as_str)
-                .map(js::trim)
-                .unwrap_or("");
-            if !RELEASE_CODE.is_match(code) {
-                return Ok(Some(crate::error::host_fail("gemini_release_code_invalid")));
-            }
-            let mut payload = Map::new();
-            payload.insert("redemption_code".into(), Value::from(code));
-            let result = self
-                .deps
-                .host
-                .call("redeem", Value::Object(payload))
-                .await?;
-            let Some(version) = result
-                .get("kernel_version")
-                .and_then(Value::as_str)
-                .filter(|v| KERNEL_VERSION.is_match(v))
-            else {
-                return Err(PanelError::protocol());
-            };
-            self.deps.scheduler.invalidate_catalog_cache();
-            let mut m = Map::new();
-            m.insert("kernel_version".into(), Value::from(version));
-            return Ok(Some(ok(Value::Object(m))));
         }
         Ok(None)
     }

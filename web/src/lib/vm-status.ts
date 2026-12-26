@@ -529,19 +529,48 @@ export function vmCooldownTitle(vm: Vm): string {
   return `冷却中 ${wait}${cool.reason ? ` · ${cool.reason}` : ''}`
 }
 
-function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
-  if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict)
+// The plugin gates ordinary keys independently of the credential verdict.
+// A sampling hint or a past probe alone never implies a scheduling block.
+export function hasQualityRestriction(vm: Vm): boolean {
+  if (vm.gemini) return false
+  return (
+    vm.openai_degradation?.restricted === true ||
+    (vm.restricted === true &&
+      (vm.restriction_reason === 'openai_degraded' ||
+        vm.restrict_reasons?.includes('openai_degraded') === true))
+  )
+}
+
+function codexPluginRestriction(vm: Vm): StatusTone | null {
+  if (
+    vm.gemini ||
+    !isCodexVm(vm) ||
+    !vm.has_token ||
+    vm.schedule_state === 'off' ||
+    vm.schedulable === false ||
+    vm.availability_state === 'unavailable'
+  )
     return null
+  if (!hasQualityRestriction(vm)) return null
+  return { key: 'openai_degraded', text: '常规密钥受限', cls: 'warn' }
+}
+
+function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
+  if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
   const view = verdictPrimaryView(vm.health_verdict)
-  // The credential verdict may be healthy while plan telemetry blocks every turn.
-  const weekly = codexWeeklyRestriction(vm)
-  if (view.availability === 'available' && weekly) {
-    return {
-      availability: 'available',
-      restricted: true,
-      tone: weekly,
-      badgeText: weekly.text,
+  // The credential verdict may be healthy while plan telemetry or quality checks block turns.
+  if (view.availability === 'available' && !view.restricted) {
+    const weekly = codexWeeklyRestriction(vm)
+    if (weekly) {
+      return {
+        availability: 'available',
+        restricted: true,
+        tone: weekly,
+        badgeText: weekly.text,
+      }
     }
+    const plugin = codexPluginRestriction(vm)
+    if (plugin) return { ...view, restricted: true, tone: plugin, badgeText: plugin.text }
   }
   return view
 }
@@ -782,7 +811,7 @@ export function isRestrictedSchedule(vm: Vm | undefined): boolean {
       geminiAccountStatus(vm.gemini, vm.unschedulable_text).restricted
     )
   }
-  if (rawRestrictedSchedule(vm)) return true
+  if (rawRestrictedSchedule(vm) || codexPluginRestriction(vm)) return true
   if (seatsFullTone(vm) != null) return true
   const status = poolStatus(vm)
   const k = status.key
@@ -813,6 +842,10 @@ export function restrictionBadgeText(vm: Vm | undefined): string | null {
   }
   const weekly = codexWeeklyRestriction(vm)
   if (weekly) return weekly.text
+  if (!vm.restriction_reason || vm.restriction_reason === 'openai_degraded') {
+    const plugin = codexPluginRestriction(vm)
+    if (plugin) return plugin.text
+  }
   if (vm.restriction_text?.trim()) return vm.restriction_text.trim()
   if (vm.gemini) {
     const g = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
@@ -906,6 +939,10 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
   if (!vm) return null
   const weekly = codexWeeklyRestriction(vm)
   if (weekly) return weekly
+  if (!vm.restriction_reason || vm.restriction_reason === 'openai_degraded') {
+    const plugin = codexPluginRestriction(vm)
+    if (plugin) return plugin
+  }
   if (rawRestrictedSchedule(vm)) {
     const reasons = vm.restrict_reasons || []
     const reason = String(

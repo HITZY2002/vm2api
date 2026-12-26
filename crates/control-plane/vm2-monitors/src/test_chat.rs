@@ -87,6 +87,10 @@ pub struct ChatInputs<'a> {
     pub extra_input_content: Option<&'a [Value]>,
     /// Skip `gpt_model_policy` enabled-list check for internal probe models (still requires `is_gpt`).
     pub skip_model_policy_check: bool,
+    /// Optional cap on returned `text` length in UTF-16 code units (defaults to 4000).
+    pub max_text_chars: Option<usize>,
+    /// Restrict scoring to one complete assistant answer for an internal capability review.
+    pub grade_final_answer: bool,
 }
 
 fn str_or_empty(v: Option<&Value>) -> String {
@@ -820,44 +824,47 @@ fn terminal_responses_failure(code: &str, message: String, mut base: Consumed) -
     base
 }
 
-// Test chat normally renders all text. A graded probe must exclude intermediate commentary.
-fn final_message(item: &Value) -> Option<String> {
-    if item["type"].as_str().is_some_and(|t| t != "message")
-        || item["role"].as_str().is_some_and(|r| r != "assistant")
-        || item["phase"].as_str().is_some_and(|p| p != "final_answer")
-        || item["status"].as_str().is_some_and(|s| s != "completed")
-    {
+/// A review is scored only from the native adapter's complete, structured output.
+/// Text deltas can include commentary. An empty or ambiguous result is inconclusive.
+fn review_final_text(response: &Value) -> Option<String> {
+    if response["status"] != "completed" || !response["error"].is_null() {
         return None;
     }
-    let content = item["content"].as_array()?;
-    Some(
-        content
-            .iter()
-            .filter(|part| part["type"] == "output_text")
-            .filter_map(|part| part["text"].as_str())
-            .collect(),
-    )
-}
-
-fn final_response_text(response: &Value) -> Option<String> {
-    if let Some(output) = response["output"]
-        .as_array()
-        .filter(|items| !items.is_empty())
-    {
-        // Structured output is authoritative even if it contains only reasoning or a refusal.
-        return Some(
-            output
-                .iter()
-                .rev()
-                .find_map(final_message)
-                .unwrap_or_default(),
-        );
+    let mut answer = None;
+    for item in response["output"].as_array()? {
+        match item["type"].as_str()? {
+            "reasoning" => continue,
+            "message" if item["role"] == "assistant" => {}
+            _ => return None,
+        }
+        if item["status"] != "completed" || answer.is_some() {
+            return None;
+        }
+        match item.get("phase") {
+            Some(phase) if phase == "commentary" || phase == "partial_answer" => continue,
+            Some(phase) if !phase.is_null() && phase != "final_answer" => return None,
+            _ => {}
+        }
+        // A single phase-less message is also emitted by older providers. Never grade
+        // a prefix of a longer answer, even when it starts with the expected digits.
+        let mut text = String::new();
+        for part in item["content"].as_array()? {
+            if part["type"] != "output_text" {
+                return None;
+            }
+            let chunk = part["text"].as_str()?;
+            if text.len().saturating_add(chunk.len()) > 16_384 {
+                return None;
+            }
+            text.push_str(chunk);
+        }
+        answer = Some(text);
     }
-    response["output_text"].as_str().map(str::to_owned)
+    answer
 }
 
-/// `consumeResponsesResponse(res, { requireTerminal })`.
-fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool) -> Consumed {
+fn consume_responses(reply: &ChatReply, require_terminal: bool, grade: bool) -> Consumed {
+    let require_terminal = require_terminal || grade;
     let text_body = String::from_utf8_lossy(&reply.body).into_owned();
     let st = reply.status;
     if !(200..300).contains(&st) {
@@ -884,8 +891,12 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
     let ct = reply.content_type.to_lowercase();
     if !ct.contains("text/event-stream") && !ct.contains("text/plain") {
         let body = serde_json::from_str::<Value>(&text_body).unwrap_or(Value::Null);
-        let text = if final_only {
-            final_response_text(&body).unwrap_or_default()
+        let text = if grade {
+            if std::str::from_utf8(&reply.body).is_ok() {
+                review_final_text(&body).unwrap_or_default()
+            } else {
+                String::new()
+            }
         } else {
             extract_responses_text(&body)
         };
@@ -911,7 +922,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
             .unwrap_or(Value::Null);
         if require_terminal {
             let raw_st = body.get("status").and_then(Value::as_str).unwrap_or("");
-            if raw_st != "completed" || truthy(body.get("error")) {
+            if raw_st != "completed" || (grade && !body["error"].is_null()) {
                 let (code, msg) = if raw_st == "incomplete" {
                     (
                         "response_incomplete",
@@ -965,7 +976,9 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
     let mut last_err: Option<Value> = None;
     let mut stop_reason = Value::Null;
     let mut saw_completed_terminal = false;
-    let mut final_item = None;
+    let mut review_id: Option<String> = None;
+    let mut review_vm = Value::Null;
+    let mut invalid_review = grade && std::str::from_utf8(&reply.body).is_err();
     let mut terminal_fail: Option<(&'static str, String)> = None;
 
     for line in text_body.split('\n') {
@@ -975,28 +988,33 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
         };
         let raw = raw.trim();
         if raw.is_empty() || raw == "[DONE]" {
+            invalid_review |= grade && raw == "[DONE]" && !saw_completed_terminal && last_err.is_none();
             continue;
         }
         let Ok(ev) = serde_json::from_str::<Value>(raw) else {
-            if final_only {
-                terminal_fail = Some(("response_incomplete", "invalid SSE data".into()));
-            }
+            invalid_review |= grade;
             continue;
         };
         if !ev.is_object() {
+            invalid_review |= grade;
             continue;
         }
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        if final_only {
-            if saw_completed_terminal {
-                terminal_fail = Some(("response_incomplete", "data after completion".into()));
+        if grade {
+            invalid_review |= saw_completed_terminal || ty.is_empty()
+                || matches!(ty, "response.incomplete" | "response.cancelled" | "response.canceled");
+            for id in [&ev["response"]["id"], &ev["response_id"]] {
+                if id.is_null() { continue; }
+                let id = id.as_str().unwrap_or("");
+                invalid_review |= id.is_empty() || review_id.get_or_insert_with(|| id.to_owned()).as_str() != id;
             }
-            if ty == "response.output_item.added" && ev["item"]["type"] == "message" {
-                // Do not fall back to partial deltas from an unfinished message.
-                final_item = Some(String::new());
+            if ty == "response.completed" {
+                invalid_review |= !ev["response"].is_object() || !ev["response"]["error"].is_null()
+                    || !ev["error"].is_null();
+                review_vm = ev["response"]["kin"]["vm_id"].clone();
             }
-            if ty == "response.output_item.done" && ev["item"]["type"] == "message" {
-                final_item = Some(final_message(&ev["item"]).unwrap_or_default());
+            if ty == "response.output_text.delta" {
+                continue;
             }
         }
         if ty == "response.output_text.delta" {
@@ -1009,12 +1027,6 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
             continue;
         }
         if ty == "response.incomplete" {
-            if require_terminal {
-                terminal_fail = Some((
-                    "response_incomplete",
-                    "upstream response.incomplete".to_owned(),
-                ));
-            }
             if let Some(resp) = ev.get("response").filter(|v| v.is_object()) {
                 if truthy(resp.get("id")) {
                     response_id = resp["id"].clone();
@@ -1030,6 +1042,12 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
                     .filter(|v| truthy(Some(v)))
                     .cloned()
                     .unwrap_or_else(|| json!("incomplete"));
+                if require_terminal {
+                    terminal_fail = Some((
+                        "response_incomplete",
+                        "upstream response.incomplete".to_owned(),
+                    ));
+                }
                 continue;
             }
         }
@@ -1044,12 +1062,8 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
                 if truthy(resp.get("usage")) {
                     usage = resp["usage"].clone();
                 }
-                if final_only {
-                    if let Some(final_text) =
-                        final_response_text(resp).or_else(|| final_item.take())
-                    {
-                        text = final_text;
-                    }
+                if grade {
+                    text = review_final_text(resp).unwrap_or_default();
                 } else if text.is_empty() {
                     text = extract_responses_text(resp);
                 }
@@ -1060,7 +1074,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
                     json!(raw_status)
                 };
                 if require_terminal {
-                    if raw_status == "completed" && !truthy(resp.get("error")) {
+                    if raw_status == "completed" {
                         saw_completed_terminal = true;
                     } else if raw_status == "incomplete" {
                         terminal_fail = Some((
@@ -1096,6 +1110,13 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
         }
     }
 
+    if invalid_review || (grade && saw_completed_terminal && last_err.is_some()) {
+        last_err = None;
+        terminal_fail = Some(("response_incomplete", "ambiguous review stream".into()));
+    }
+    if grade && (terminal_fail.is_some() || last_err.is_some() || !saw_completed_terminal) {
+        text.clear();
+    }
     if let Some(e) = last_err {
         return Consumed {
             ok: false,
@@ -1153,7 +1174,7 @@ fn consume_responses(reply: &ChatReply, require_terminal: bool, final_only: bool
         usage,
         stop_reason,
         model,
-        vm_id: Value::Null,
+        vm_id: review_vm,
     }
 }
 
@@ -1725,7 +1746,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
     } else {
         90_000.0
     })
-    .clamp(10_000.0, 180_000.0) as u64;
+    .clamp(10_000.0, 600_000.0) as u64;
     for (k, v) in i.extra_headers {
         let k = k.to_lowercase();
         headers.retain(|(h, _)| *h != k);
@@ -1737,15 +1758,10 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         body: inbound.clone(),
         timeout_ms,
     };
-    let final_only = is_codex
-        && i.require_codex_terminal
-        && i.extra_headers.iter().any(|(k, v)| {
-            *k == "x-session-id" && v.starts_with(crate::openai_degraded::PROBE_SESSION_PREFIX)
-        });
     let consumed = match transport.send(&req).await {
         Ok(reply) => {
             if is_codex {
-                consume_responses(&reply, i.require_codex_terminal, final_only)
+                consume_responses(&reply, i.require_codex_terminal, i.grade_final_answer)
             } else {
                 consume(&reply)
             }
@@ -1767,7 +1783,10 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         },
     };
     let duration = now() - started;
-    let text = if final_only || !consumed.text.is_empty() {
+    let text = if is_codex && i.grade_final_answer && consumed.text.len() > i.max_text_chars.unwrap_or(4000) {
+        // Do not accept a valid prefix of a response that would be truncated by the panel.
+        String::new()
+    } else if (is_codex && i.grade_final_answer) || !consumed.text.is_empty() {
         consumed.text.clone()
     } else {
         extract_text(Some(&consumed.body))
@@ -1925,7 +1944,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         "status": consumed.status,
         "stop_reason": stop,
         "usage": usage,
-        "text": if text.is_empty() { Value::Null } else if final_only { json!(text) } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, 4000)) },
+        "text": if text.is_empty() { Value::Null } else { json!(vm2_core::jscompat_local::utf16_prefix(&text, i.max_text_chars.unwrap_or(4000))) },
         "body": if consumed.ok { consumed.body.clone() } else { Value::Null },
         "error": if consumed.ok { Value::Null } else { err },
         "duration_ms": duration,
@@ -2136,6 +2155,8 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport,
         )
@@ -2144,6 +2165,105 @@ mod tests {
         assert_eq!(out["error"]["code"], "no_credential");
         assert_eq!(out["error"]["message"], "VM has no Codex credential");
         assert!(transport.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn quality_review_grades_final_answer_not_combined_stream() {
+        let reply = ChatReply {
+            status: 200,
+            headers: Map::new(),
+            content_type: "text/event-stream".into(),
+            body: concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"checking\"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"00201\"}\n\n",
+                r#"data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"checking"}]},{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"00201"}]}]}}"#,
+                "\n\n",
+            ).as_bytes().to_vec(),
+        };
+        assert_eq!(consume_responses(&reply, true, false).text, "checking00201");
+        let reviewed = consume_responses(&reply, true, true);
+        assert!(reviewed.ok);
+        assert_eq!(reviewed.text, "00201");
+    }
+
+    #[test]
+    fn quality_review_never_grades_a_delta_without_a_final_message() {
+        let reply = ChatReply {
+            status: 200,
+            headers: Map::new(),
+            content_type: "text/event-stream".into(),
+            body: concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"12345\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n",
+            ).as_bytes().to_vec(),
+        };
+        assert!(consume_responses(&reply, true, true).text.is_empty());
+    }
+
+    fn review_message() -> Value {
+        json!({"type":"message","role":"assistant","status":"completed","phase":"final_answer",
+            "content":[{"type":"output_text","text":"00"},{"type":"output_text","text":"123"}]})
+    }
+
+    #[test]
+    fn quality_review_json_and_digit_samples_require_a_single_complete_answer() {
+        let answer = review_message();
+        let mut body = json!({"id":"r1","status":"completed","output":[{"type":"reasoning"},answer]});
+        let json_reply = |body:&Value| consume_responses(&ChatReply {
+            status: 200, headers:Map::new(), content_type:"application/json".into(),
+            body:serde_json::to_vec(body).unwrap()
+        },false,true);
+        assert_eq!(json_reply(&body).text,"00123");
+        let samples = "27, 158, 61, ".repeat(105);
+        body["output"][1]["content"] = json!([{"type":"output_text","text":samples}]);
+        assert_eq!(json_reply(&body).text,samples);
+        body["output"][1]["content"][0]["text"]=json!("9".repeat(16_385));
+        assert!(json_reply(&body).text.is_empty());
+        for change in [json!({"phase":"commentary"}),json!({"phase":"partial_answer"}),
+            json!({"phase":"unexpected"}),json!({"role":"user"}),json!({"status":"in_progress"}),
+            json!({"content":[{"type":"refusal","text":"00123"}]}),json!({"type":"function_call"})] {
+            let mut item = answer.clone();
+            item.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            body["output"]=json!([item]);
+            assert!(json_reply(&body).text.is_empty());
+        }
+        for bad in [json!([answer,answer]),json!([{"type":"reasoning"}]), json!([])] {
+            body["output"]=bad;
+            assert!(json_reply(&body).text.is_empty());
+        }
+        body["output"]=json!([answer]);
+        body["error"]=json!({"code":"upstream_error"});
+        assert!(!json_reply(&body).ok);
+        assert!(json_reply(&body).text.is_empty());
+    }
+
+    #[test]
+    fn quality_review_rejects_mixed_response_ids_errors_and_invalid_streams() {
+        let ev=json!({"type":"response.completed","response":{"status":"completed","id":"r1",
+            "kin":{"vm_id":"s1"},"output":[review_message()]}});
+        let line=format!("data: {ev}\r\n\r\n");
+        let read=|data:String| consume_responses(&ChatReply {
+            status:200, headers:Map::new(), content_type:"text/event-stream".into(), body:data.into_bytes(),
+        }, true,true);
+        let ok=read(format!(": keepalive\n\n{line}data: [DONE]\n\n"));
+        assert!(ok.ok);
+        assert_eq!(ok.text,"00123");
+        assert_eq!(ok.vm_id,"s1");
+        for prefix in ["data: {", "data: []", "data: [DONE]", "data: {}",
+            r#"data: {"type":"response.created","response":{"id":"r2"}}"#,
+            r#"data: {"type":"response.output_text.delta","response_id":"other","delta":"00123"}"#,
+            r#"data: {"type":"response.incomplete"}"#, r#"data: {"type":"response.cancelled"}"#,
+            r#"data: {"type":"response.failed"}"#, r#"data: {"type":"error"}"#,
+            r#"data: {"type":"response.completed"}"#, line.as_str()] {
+            let bad=read(format!("{prefix}\n\n{line}"));
+            assert!(!bad.ok && bad.text.is_empty(),"{prefix}");
+        }
+        for pointer in ["/error", "/response/error"] {
+            let mut bad=ev.clone();
+            if pointer=="/error" {bad["error"]=json!({});} else {bad["response"]["error"]=json!({});}
+            let out=read(format!("data: {bad}\n\n"));
+            assert!(!out.ok && out.text.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2188,6 +2308,8 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport,
         )
@@ -2278,6 +2400,8 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport,
         )
@@ -2313,6 +2437,8 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport,
         )
@@ -2352,6 +2478,8 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &no_term,
         )
@@ -2415,6 +2543,8 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport_401,
         )
@@ -2444,6 +2574,8 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport_401,
         )
@@ -2474,103 +2606,14 @@ mod tests {
                 require_codex_terminal: false,
                 extra_input_content: None,
                 skip_model_policy_check: false,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport_401,
         )
         .await;
         assert_eq!(unauth["ok"], false);
         assert_eq!(unauth["error"]["code"], "oauth_unauthorized");
-    }
-
-    #[test]
-    fn question_probe_excludes_reasoning_commentary_and_unfinished_output() {
-        let mut reply = ChatReply {
-            status: 200,
-            headers: Map::new(),
-            content_type: "text/event-stream".into(),
-            body: b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\n".to_vec(),
-        };
-        assert!(!consume_responses(&reply, true, true).ok);
-        reply.body.extend_from_slice(
-            b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
-        );
-        assert_eq!(consume_responses(&reply, true, true).text, "21");
-        reply.content_type = "application/json".into();
-        reply.body = json!({"status":"completed", "output_text":"21", "output":[
-            {"type":"reasoning", "content":[{"type":"output_text", "text":"21"}]},
-            {"type":"message", "phase":"commentary", "content":[{"type":"output_text", "text":"21"}]}
-        ]}).to_string().into_bytes();
-        assert!(consume_responses(&reply, true, true).text.is_empty());
-    }
-
-    #[tokio::test]
-    async fn question_probe_only_grades_completed_final_assistant_text() {
-        let vm = codex_vm(true);
-        let policy = ModelPolicy::new(json!({ "models": {} }));
-        let gpt = gpt_policy_doc();
-        let sid = "audio-probe-question-vm-cx1-uuid";
-        let transport = FakeTransport {
-            seen: Mutex::new(Vec::new()),
-            reply: Ok(ChatReply {
-                status: 200,
-                headers: Map::new(),
-                content_type: "text/event-stream".into(),
-                body: concat!(
-                    "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"21\"}\n\n",
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
-                    "{\"type\":\"reasoning\",\"content\":[{\"type\":\"output_text\",\"text\":\"21\"}]},",
-                    "{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"22\"}]}]}}\n\n"
-                ).as_bytes().to_vec(),
-            }),
-        };
-        let out = run_vm_test_chat(
-            ChatInputs {
-                vm: Some(&vm),
-                vm_id: "vm-cx1",
-                routing: &json!({}),
-                policy: &policy,
-                gpt_policy: Some(&gpt),
-                api_key: "test",
-                model: "gpt-6.3-astra",
-                prompt: "一道题",
-                max_tokens: None,
-                reasoning_effort: Some("low"),
-                timeout_ms: Some(&json!(31000)),
-                extra_headers: &[("x-session-id", sid), ("session-id", sid)],
-                now: &|| 1_700_000_000_000,
-                default_model: None,
-                codex_has_credential: Some(true),
-                codex_catalog_version: None,
-                require_codex_terminal: true,
-                extra_input_content: None,
-                skip_model_policy_check: true,
-            },
-            &transport,
-        )
-        .await;
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["text"], "22");
-        let seen = transport.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        let req = &seen[0];
-        assert_eq!(
-            req.body["input"][0]["content"],
-            json!([{"type":"input_text","text":"一道题"}])
-        );
-        assert_eq!(req.body["model"], "gpt-6.3-astra");
-        assert_eq!(req.timeout_ms, 31000);
-        for (k, v) in [
-            ("x-kin-vm", "vm-cx1"),
-            ("x-session-id", sid),
-            ("session-id", sid),
-        ] {
-            assert!(
-                req.headers
-                    .iter()
-                    .any(|(key, value)| key == k && value == v)
-            );
-        }
     }
 
     #[tokio::test]
@@ -2597,8 +2640,7 @@ mod tests {
         };
 
         let sid = "audio-probe-vm-cx1-test-uuid";
-        let audio_blocks =
-            vec![json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="})];
+        let audio_blocks = vec![crate::openai_degraded::audio_probe_content_block()];
         let headers = [("x-session-id", sid), ("session-id", sid)];
         let timeout_val = json!(45_000);
 
@@ -2623,6 +2665,8 @@ mod tests {
                 require_codex_terminal: true,
                 extra_input_content: Some(&audio_blocks),
                 skip_model_policy_check: true,
+                max_text_chars: None,
+                grade_final_answer: false,
             },
             &transport,
         )

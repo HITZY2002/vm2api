@@ -9,13 +9,10 @@
 //!   `catalog-monitor` (updates shared `PriceCatalog` + PG `settings` + Redis invalidation),
 //!   `proxy-pool-probe`, `credential-refresh-monitor` (`vm2-oauth`), `restart-policy-sync`,
 //!   and `idle-reload`;
-//! - **CRAG Shop & subscription refresh** (`vm2_crag::shop::jobs::register`,
-//!   `register_subscription_refresh`);
-//! - **Gemini background loops** (`cp_wire::gemini::register_jobs`: `gemini_subscription_maintain`,
+//! - **Gemini background loops** (`cp_wire::gemini::register_jobs`:
 //!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
 //!   `routing.usage_probe`);
-//! - **ChatGPT sign-in keep-alive** (`siwc-keepalive`, daily leader);
 //! - **Dashboard usage aggregator** (`vm2_panel::aggregator::register_job`, 60 s);
 //! - **Scheduled backups** (`backup-scheduler`, 10 min check / 5 s boot delay, deferred while
 //!   `role.is_overlap()`);
@@ -308,13 +305,7 @@ impl KernelPort for UdsKernel {
     }
 }
 
-/// The watchdog's CRAG gates (kernel-watchdog.mjs:286-292): `checkCragLicense(root, vm, routing)`
-/// first (an unlicensed CRAG slot is repaired by activation, never by a container restart), then
-/// the restart inside `withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' })` — the
-/// subscription's start admission (`HostSubscription::with_runtime_admission`, install and bind
-/// off): a host-bound slot whose own start holds its reservation (a credential import booting the
-/// kernel, a panel start, an install) is refused with `crag_slot_start_busy`, and the seat stays
-/// reserved while the restart runs.
+/// Never restart a slot requiring the retired execution mode.
 pub struct WatchdogCragGate {
     pub host: Arc<HostPlane>,
 }
@@ -328,11 +319,7 @@ impl WatchdogCragGate {
 
 impl vm2_slotjobs::world::CragGate for WatchdogCragGate {
     fn license_ok(&self, vm: &JsObject, routing: &JsValue) -> bool {
-        if !self.crag(vm, routing) {
-            return true;
-        }
-        let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-        self.host.license.check_license(&v, "crag", true).get("ok") == Some(&Value::Bool(true))
+        !self.crag(vm, routing)
     }
 
     fn admitted<'a>(
@@ -342,32 +329,11 @@ impl vm2_slotjobs::world::CragGate for WatchdogCragGate {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
-            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
-            if id.is_empty() || !self.crag(vm, &routing) {
-                run.await;
-                return Ok(());
+            if self.crag(vm, &routing) {
+                return Err("dataplane_retired".to_owned());
             }
-            let v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            let ran = std::sync::atomic::AtomicBool::new(false);
-            let flag = &ran;
-            let out = self
-                .host
-                .subscription
-                .with_runtime_admission(&v, false, false, move || async move {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    run.await;
-                    serde_json::json!({ "ok": true })
-                })
-                .await;
-            if ran.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(())
-            } else {
-                Err(out
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("crag_runtime_refused")
-                    .to_owned())
-            }
+            run.await;
+            Ok(())
         })
     }
 }
@@ -680,7 +646,6 @@ pub struct S9bLoops {
     pub host_memory: Arc<vm2_slotjobs::host_memory::HostMemoryPressure>,
     pub catalog: Arc<dyn vm2_slotjobs::misc::CatalogPort>,
     pub restart_policy: Arc<dyn vm2_slotjobs::misc::RestartPolicyPort>,
-    pub kernel_install: Arc<dyn vm2_slotjobs::misc::KernelInstallResumePort>,
 }
 
 pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
@@ -808,17 +773,6 @@ pub fn s9b_loops(i: S9bInputs<'_>) -> S9bLoops {
         restart_policy: Arc::new(vm2_jobports::restart_policy::EngineRestartPolicy {
             docker: slots.engine.clone(),
         }),
-        kernel_install: {
-            let cluster = slots.cluster.clone();
-            Arc::new(vm2_jobports::install::InstallResume {
-                lifecycle: slots.lifecycle.clone(),
-                install: Arc::new(vm2_jobports::install::KernelopsInstall {
-                    installer: i.host.installer.installer.clone(),
-                    ops: i.host.installer.exec.install_ops(false),
-                }),
-                node_ready: Arc::new(move |n: &str| cluster.link_ready(n)),
-            })
-        },
     }
 }
 
@@ -951,7 +905,6 @@ pub struct JobRegisterInputs<'a> {
     pub usage_plane: Arc<Usage>,
     pub codex_cred: Arc<crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime>,
     pub backup: Arc<vm2_panel::backup::BackupService>,
-    pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub gemini_plane: &'a GeminiPlane,
     pub monitors: Arc<Monitors>,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
@@ -1095,7 +1048,7 @@ pub fn register(
             zombie: Some(s9b.zombie),
             reaper: Some(s9b.reaper),
             revive: Some(revive),
-            kernel_install: Some(s9b.kernel_install),
+            kernel_install: None,
             host_memory: Some(s9b.host_memory),
             warmup: Some(Arc::clone(&i.monitors.warmup) as Arc<dyn vm2_slotjobs::misc::WarmupPort>),
             test_schedule: Some(Arc::new(vm2_monitors::test_schedule::TestSchedulePort {
@@ -1118,14 +1071,7 @@ pub fn register(
         },
     );
 
-    // CRAG shop polling + subscription expiry refresh (Leader-only).
-    if let Some(shop) = i.shop {
-        vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
-    }
-    vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
-    vm2_crag::shop::jobs::register_seat_settlement(runner, Arc::clone(&i.host.subscription));
-
-    // All 4 Gemini background loops (Leader-only).
+    // Gemini background loops.
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);
 
     // Official Claude usage probe monitor (Leader-only, dynamic interval).

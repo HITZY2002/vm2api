@@ -4907,6 +4907,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn in_flight_topology_preserves_newer_plugin_restriction_and_recovery() {
+        let mut state = PushedTelemetryState::default();
+        for restricted in [true, false] {
+            state
+                .degraded_changes
+                .insert("codex_vm:a".into(), restricted);
+            state.reset();
+            let stale = serde_json::json!({
+                "node_key": "codex_vm:a", "openai_degraded_restricted": !restricted
+            });
+            let selected = state.select(vec![stale], 1, false);
+            assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
+        }
+    }
+
+    #[test]
+    fn plugin_decision_survives_old_diff_but_not_a_fresh_authoritative_read() {
+        let mut state = PushedTelemetryState::default();
+        let original = serde_json::json!({
+            "node_key":"codex_vm:a", "openai_degraded_restricted":false, "inflight":1
+        });
+        let other = serde_json::json!({"node_key":"codex_vm:b"});
+        let batch = vec![original.clone(), other.clone()];
+        state.select(batch.clone(), 1, false);
+        state.by_key.remove("codex_vm:a");
+        state.degraded_changes.insert("codex_vm:a".into(), true);
+        let applied = state.select(batch.clone(), 2, true);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0]["openai_degraded_restricted"], true);
+        assert_eq!(applied[0]["inflight"], 1);
+        assert!(state.select(batch.clone(), 3, true).is_empty());
+        assert_eq!(state.select(vec![other.clone()], 4, false), vec![other]);
+        assert_eq!(state.select(batch.clone(), 5, true)[0]["openai_degraded_restricted"], true);
+        state.degraded_changes.clear();
+        assert_eq!(state.select(batch, 6, true), vec![original]);
+    }
+
+    #[test]
     fn cluster_link_state_takes_precedence_over_a_stored_direct_target() {
         use vm2_cluster::manager::{ClusterManager, ManagerConfig, NoHooks};
 
@@ -7624,22 +7662,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn in_flight_topology_preserves_newer_plugin_restriction_and_recovery() {
-        let mut state = PushedTelemetryState::default();
-        for restricted in [true, false] {
-            state
-                .degraded_changes
-                .insert("codex_vm:a".into(), restricted);
-            state.reset();
-            let stale = serde_json::json!({
-                "node_key": "codex_vm:a", "openai_degraded_restricted": !restricted
-            });
-            let selected = state.select(vec![stale], 1, false);
-            assert_eq!(selected[0]["openai_degraded_restricted"], restricted);
-        }
-    }
-
     #[tokio::test]
     async fn real_pg18_topology_load_pg_all_12_queries_succeed_and_sync() {
         let Some(base_url) = gateway_store::test_pg_url() else {
@@ -7926,26 +7948,16 @@ mod tests {
             let update: crate::cp_wire::plugins::DegradedUpdate = Arc::new(move |node, value| {
                 seen.set((node, value)).unwrap();
             });
-            crate::cp_wire::p6r::recover_degraded_slot(&store, &record.vm_id, &update)
-                .await.map_err(|e| e.to_string())?;
-            let recovered_row = store
-                .plugins()
-                .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, &record.vm_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            let current = store.plugins().get_slot_state(&record.plugin_id, &record.vm_id)
+                .await.map_err(|e| e.to_string())?.ok_or("missing restriction")?;
+            let mut recovered = current.clone();
+            vm2_monitors::openai_degraded::mark_review(&mut recovered, None, &store.now_iso());
+            crate::cp_wire::plugins::commit_degraded_decision(&store, &recovered, Some(&current), &update).await?;
             if published.get() != Some(&("codex_vm:vm-codex-pg18".into(), false))
                 || gw.scheduler_store.load_topology_openai_degraded_restricted().await
                     .map_err(|e| e.to_string())? != Some(HashSet::new())
-                || !recovered_row.as_ref().is_some_and(|r| {
-                    r.status == "normal"
-                        && !r.restricted
-                        && r.consecutive_degraded == 0
-                        && r.detection_source.as_deref() == Some("manual_recover")
-                })
             {
-                return Err(format!(
-                    "VM cooldown clear must commit normal state and push recovery immediately: {recovered_row:?}"
-                ));
+                return Err("explicit plugin recovery must commit and push recovery immediately".into());
             }
 
             // A pre-045 database cannot authorize recovery of previously restricted slots.

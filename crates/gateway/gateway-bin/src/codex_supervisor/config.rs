@@ -16,7 +16,7 @@ pub enum CodexKernelMode {
 
 impl CodexKernelMode {
     pub fn from_env() -> Self {
-        if is_codex_per_slot_mode() {
+        if std::env::var("VM2_NATIVE_ONLY").as_deref() == Ok("1") || is_codex_per_slot_mode() {
             Self::PerSlot
         } else {
             Self::Shared
@@ -584,17 +584,25 @@ pub fn build_shared_kernel_config_doc_with_routing(
     doc
 }
 
-/// Build clean environment for `kin-codex-kernel` (strips ambient proxy env vars so outbound
-/// egress strictly follows per-account `proxy_url` / direct config).
-pub fn codex_kernel_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(k, _)| {
-            !matches!(
-                k.to_ascii_lowercase().as_str(),
-                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
-            )
-        })
-        .collect()
+/// The adapter uses its slot-specific configuration and the local Docker socket.
+/// Never inherit controller credentials, proxy settings, or interpreter overrides.
+pub fn codex_kernel_env() -> [(&'static str, &'static str); 4] {
+    [
+        ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("PYTHONUTF8", "1"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn adapter_child_environment_is_explicit() {
+    let keys = codex_kernel_env().map(|(key, _)| key);
+    assert_eq!(keys, ["PATH", "LANG", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE"]);
+    for secret in ["DATABASE_URL", "VM2API_DATABASE_URL", "ADMIN_TOKEN", "HTTPS_PROXY", "PYTHONPATH", "DOCKER_HOST"] {
+        assert!(!keys.contains(&secret));
+    }
 }
 
 #[cfg(test)]

@@ -1,13 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { GroupCard } from './fields'
-import { GeminiInstallPane } from './gemini-install-pane'
 import {
   geminiDaemonStatusQueryOptions,
   type GeminiDaemonShardView,
@@ -156,14 +154,5 @@ export function HostProcesses() {
 }
 
 export function HostMaintenance() {
-  // 其他页面的「诊断与维护」链接带着锚点进来，内容加载好后再滚过去。
-  useEffect(() => {
-    if (!window.location.hash.endsWith(`#${GEMINI_MAINTENANCE_SECTION_ID}`)) {
-      return
-    }
-    document
-      .getElementById(GEMINI_MAINTENANCE_SECTION_ID)
-      ?.scrollIntoView({ block: 'start' })
-  }, [])
-  return <GeminiInstallPane />
+  return null
 }

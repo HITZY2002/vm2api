@@ -47,7 +47,7 @@ describe('normalizeVmConfig', () => {
         },
       })
     ).toMatchObject({
-      default_runtime: 'kvm',
+      default_runtime: 'docker',
       memory: '4g',
       vcpus: 8,
       disk_gb: 40,
@@ -270,49 +270,16 @@ describe('memory raise', () => {
 })
 
 describe('slot creation defaults in normalizeVmConfig / vmConfigFieldErrors', () => {
-  it('preserves legal slot defaults and enforces platform/CRAG invariants', () => {
-    expect(
-      normalizeVmConfig({
-        default_platform: 'anthropic',
-        default_dataplane: 'crag',
-        default_kernel: 'debian-12',
-        default_region: 'us-east',
-        default_locale: 'zh_CN.UTF-8',
+  it('keeps Docker-only defaults when loading retired profiles', () => {
+    for (const legacy of ['crag-debian13', 'debian-13']) {
+      expect(normalizeVmConfig({
+        default_platform: 'anthropic', default_dataplane: 'crag', default_kernel: legacy,
+        default_runtime: 'host', default_region: 'us-west', default_locale: 'zh_CN.UTF-8',
+      })).toMatchObject({
+        default_platform: 'openai', default_runtime: 'docker', default_kernel: 'debian-12',
+        default_region: 'us-west', default_locale: 'zh_CN.UTF-8',
       })
-    ).toMatchObject({
-      default_platform: 'anthropic',
-      default_dataplane: 'crag',
-      default_kernel: 'debian-12',
-      default_region: 'us-east',
-      default_locale: 'zh_CN.UTF-8',
-    })
-
-    expect(
-      normalizeVmConfig({
-        default_platform: 'anthropic',
-        default_dataplane: 'wrap',
-        default_kernel: 'debian-13',
-      })
-    ).toMatchObject({
-      default_kernel: 'crag-debian13',
-      default_dataplane: 'crag',
-    })
-
-    expect(
-      normalizeVmConfig({
-        default_platform: 'openai',
-        default_dataplane: 'crag',
-        default_kernel: 'crag-debian13',
-        default_region: 'invalid',
-        default_locale: 'invalid',
-      })
-    ).toMatchObject({
-      default_platform: 'openai',
-      default_dataplane: 'wrap',
-      default_kernel: 'ubuntu-24.04',
-      default_region: 'auto',
-      default_locale: 'en_US.UTF-8',
-    })
+    }
   })
 
   it('rejects illegal slot creation default patches', () => {

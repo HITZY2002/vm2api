@@ -10,8 +10,6 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
-import { Route as CragPreviewRouteImport } from './routes/crag-preview'
-import { Route as CragPurchaseRouteImport } from './routes/crag-purchase'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as WelcomeRouteImport } from './routes/welcome'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
@@ -20,7 +18,6 @@ import { Route as AuthenticatedAnthropicRouteImport } from './routes/_authentica
 import { Route as AuthenticatedApiRouteImport } from './routes/_authenticated/api'
 import { Route as AuthenticatedBillingRouteImport } from './routes/_authenticated/billing'
 import { Route as AuthenticatedClusterRouteImport } from './routes/_authenticated/cluster'
-import { Route as AuthenticatedCragSubscriptionRouteImport } from './routes/_authenticated/crag-subscription'
 import { Route as AuthenticatedDatabaseRouteImport } from './routes/_authenticated/database'
 import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated/import'
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
@@ -38,7 +35,6 @@ import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authentic
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
 import { Route as AuthenticatedTodoRouteImport } from './routes/_authenticated/todo'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
-import { Route as AuthenticatedWrapRouteImport } from './routes/_authenticated/wrap'
 import { Route as AuthenticatedPoolsIndexRouteImport } from './routes/_authenticated/pools/index'
 import { Route as AuthenticatedPoolsPoolIdRouteImport } from './routes/_authenticated/pools/$poolId'
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
@@ -48,16 +44,6 @@ import { Route as AuthenticatedVmIdRouteImport } from './routes/_authenticated/v
 
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
   id: '/_authenticated',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const CragPreviewRoute = CragPreviewRouteImport.update({
-  id: '/crag-preview',
-  path: '/crag-preview',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const CragPurchaseRoute = CragPurchaseRouteImport.update({
-  id: '/crag-purchase',
-  path: '/crag-purchase',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -100,12 +86,6 @@ const AuthenticatedClusterRoute = AuthenticatedClusterRouteImport.update({
   path: '/cluster',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedCragSubscriptionRoute =
-  AuthenticatedCragSubscriptionRouteImport.update({
-    id: '/crag-subscription',
-    path: '/crag-subscription',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 const AuthenticatedDatabaseRoute = AuthenticatedDatabaseRouteImport.update({
   id: '/database',
   path: '/database',
@@ -191,11 +171,6 @@ const AuthenticatedUsersRoute = AuthenticatedUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedWrapRoute = AuthenticatedWrapRouteImport.update({
-  id: '/wrap',
-  path: '/wrap',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
 const AuthenticatedPoolsIndexRoute = AuthenticatedPoolsIndexRouteImport.update({
   id: '/pools/',
   path: '/pools/',
@@ -232,8 +207,6 @@ const AuthenticatedVmIdRoute = AuthenticatedVmIdRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
-  '/crag-preview': typeof CragPreviewRoute
-  '/crag-purchase': typeof CragPurchaseRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/account': typeof AuthenticatedAccountRoute
@@ -241,7 +214,6 @@ export interface FileRoutesByFullPath {
   '/api': typeof AuthenticatedApiRoute
   '/billing': typeof AuthenticatedBillingRoute
   '/cluster': typeof AuthenticatedClusterRoute
-  '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
@@ -259,7 +231,6 @@ export interface FileRoutesByFullPath {
   '/system': typeof AuthenticatedSystemRoute
   '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
-  '/wrap': typeof AuthenticatedWrapRoute
   '/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
   '/settings/$tab': typeof AuthenticatedSettingsTabRoute
   '/vm/$id': typeof AuthenticatedVmIdRoute
@@ -268,8 +239,6 @@ export interface FileRoutesByFullPath {
   '/vm/': typeof AuthenticatedVmIndexRoute
 }
 export interface FileRoutesByTo {
-  '/crag-preview': typeof CragPreviewRoute
-  '/crag-purchase': typeof CragPurchaseRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/account': typeof AuthenticatedAccountRoute
@@ -277,7 +246,6 @@ export interface FileRoutesByTo {
   '/api': typeof AuthenticatedApiRoute
   '/billing': typeof AuthenticatedBillingRoute
   '/cluster': typeof AuthenticatedClusterRoute
-  '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
@@ -295,7 +263,6 @@ export interface FileRoutesByTo {
   '/system': typeof AuthenticatedSystemRoute
   '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
-  '/wrap': typeof AuthenticatedWrapRoute
   '/': typeof AuthenticatedIndexRoute
   '/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
   '/settings/$tab': typeof AuthenticatedSettingsTabRoute
@@ -307,8 +274,6 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
-  '/crag-preview': typeof CragPreviewRoute
-  '/crag-purchase': typeof CragPurchaseRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/_authenticated/account': typeof AuthenticatedAccountRoute
@@ -316,7 +281,6 @@ export interface FileRoutesById {
   '/_authenticated/api': typeof AuthenticatedApiRoute
   '/_authenticated/billing': typeof AuthenticatedBillingRoute
   '/_authenticated/cluster': typeof AuthenticatedClusterRoute
-  '/_authenticated/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/_authenticated/database': typeof AuthenticatedDatabaseRoute
   '/_authenticated/import': typeof AuthenticatedImportRoute
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
@@ -334,7 +298,6 @@ export interface FileRoutesById {
   '/_authenticated/system': typeof AuthenticatedSystemRoute
   '/_authenticated/todo': typeof AuthenticatedTodoRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
-  '/_authenticated/wrap': typeof AuthenticatedWrapRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
   '/_authenticated/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
   '/_authenticated/settings/$tab': typeof AuthenticatedSettingsTabRoute
@@ -347,8 +310,6 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
-    | '/crag-preview'
-    | '/crag-purchase'
     | '/login'
     | '/welcome'
     | '/account'
@@ -356,7 +317,6 @@ export interface FileRouteTypes {
     | '/api'
     | '/billing'
     | '/cluster'
-    | '/crag-subscription'
     | '/database'
     | '/import'
     | '/keys'
@@ -374,7 +334,6 @@ export interface FileRouteTypes {
     | '/system'
     | '/todo'
     | '/users'
-    | '/wrap'
     | '/pools/$poolId'
     | '/settings/$tab'
     | '/vm/$id'
@@ -383,8 +342,6 @@ export interface FileRouteTypes {
     | '/vm/'
   fileRoutesByTo: FileRoutesByTo
   to:
-    | '/crag-preview'
-    | '/crag-purchase'
     | '/login'
     | '/welcome'
     | '/account'
@@ -392,7 +349,6 @@ export interface FileRouteTypes {
     | '/api'
     | '/billing'
     | '/cluster'
-    | '/crag-subscription'
     | '/database'
     | '/import'
     | '/keys'
@@ -410,7 +366,6 @@ export interface FileRouteTypes {
     | '/system'
     | '/todo'
     | '/users'
-    | '/wrap'
     | '/'
     | '/pools/$poolId'
     | '/settings/$tab'
@@ -421,8 +376,6 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/_authenticated'
-    | '/crag-preview'
-    | '/crag-purchase'
     | '/login'
     | '/welcome'
     | '/_authenticated/account'
@@ -430,7 +383,6 @@ export interface FileRouteTypes {
     | '/_authenticated/api'
     | '/_authenticated/billing'
     | '/_authenticated/cluster'
-    | '/_authenticated/crag-subscription'
     | '/_authenticated/database'
     | '/_authenticated/import'
     | '/_authenticated/keys'
@@ -448,7 +400,6 @@ export interface FileRouteTypes {
     | '/_authenticated/system'
     | '/_authenticated/todo'
     | '/_authenticated/users'
-    | '/_authenticated/wrap'
     | '/_authenticated/'
     | '/_authenticated/pools/$poolId'
     | '/_authenticated/settings/$tab'
@@ -460,8 +411,6 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   AuthenticatedRouteRoute: typeof AuthenticatedRouteRouteWithChildren
-  CragPreviewRoute: typeof CragPreviewRoute
-  CragPurchaseRoute: typeof CragPurchaseRoute
   LoginRoute: typeof LoginRoute
   WelcomeRoute: typeof WelcomeRoute
 }
@@ -473,20 +422,6 @@ declare module '@tanstack/react-router' {
       path: ''
       fullPath: '/'
       preLoaderRoute: typeof AuthenticatedRouteRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/crag-preview': {
-      id: '/crag-preview'
-      path: '/crag-preview'
-      fullPath: '/crag-preview'
-      preLoaderRoute: typeof CragPreviewRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/crag-purchase': {
-      id: '/crag-purchase'
-      path: '/crag-purchase'
-      fullPath: '/crag-purchase'
-      preLoaderRoute: typeof CragPurchaseRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -543,13 +478,6 @@ declare module '@tanstack/react-router' {
       path: '/cluster'
       fullPath: '/cluster'
       preLoaderRoute: typeof AuthenticatedClusterRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/crag-subscription': {
-      id: '/_authenticated/crag-subscription'
-      path: '/crag-subscription'
-      fullPath: '/crag-subscription'
-      preLoaderRoute: typeof AuthenticatedCragSubscriptionRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/database': {
@@ -671,13 +599,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedUsersRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/wrap': {
-      id: '/_authenticated/wrap'
-      path: '/wrap'
-      fullPath: '/wrap'
-      preLoaderRoute: typeof AuthenticatedWrapRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
     '/_authenticated/pools/': {
       id: '/_authenticated/pools/'
       path: '/pools'
@@ -729,7 +650,6 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedApiRoute: typeof AuthenticatedApiRoute
   AuthenticatedBillingRoute: typeof AuthenticatedBillingRoute
   AuthenticatedClusterRoute: typeof AuthenticatedClusterRoute
-  AuthenticatedCragSubscriptionRoute: typeof AuthenticatedCragSubscriptionRoute
   AuthenticatedDatabaseRoute: typeof AuthenticatedDatabaseRoute
   AuthenticatedImportRoute: typeof AuthenticatedImportRoute
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
@@ -747,7 +667,6 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
   AuthenticatedTodoRoute: typeof AuthenticatedTodoRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
-  AuthenticatedWrapRoute: typeof AuthenticatedWrapRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
   AuthenticatedPoolsPoolIdRoute: typeof AuthenticatedPoolsPoolIdRoute
   AuthenticatedSettingsTabRoute: typeof AuthenticatedSettingsTabRoute
@@ -763,7 +682,6 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedApiRoute: AuthenticatedApiRoute,
   AuthenticatedBillingRoute: AuthenticatedBillingRoute,
   AuthenticatedClusterRoute: AuthenticatedClusterRoute,
-  AuthenticatedCragSubscriptionRoute: AuthenticatedCragSubscriptionRoute,
   AuthenticatedDatabaseRoute: AuthenticatedDatabaseRoute,
   AuthenticatedImportRoute: AuthenticatedImportRoute,
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
@@ -781,7 +699,6 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,
   AuthenticatedTodoRoute: AuthenticatedTodoRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
-  AuthenticatedWrapRoute: AuthenticatedWrapRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
   AuthenticatedPoolsPoolIdRoute: AuthenticatedPoolsPoolIdRoute,
   AuthenticatedSettingsTabRoute: AuthenticatedSettingsTabRoute,
@@ -796,8 +713,6 @@ const AuthenticatedRouteRouteWithChildren =
 
 const rootRouteChildren: RootRouteChildren = {
   AuthenticatedRouteRoute: AuthenticatedRouteRouteWithChildren,
-  CragPreviewRoute: CragPreviewRoute,
-  CragPurchaseRoute: CragPurchaseRoute,
   LoginRoute: LoginRoute,
   WelcomeRoute: WelcomeRoute,
 }

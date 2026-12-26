@@ -36,6 +36,7 @@ import {
   POOL_MODEL_TOKEN_ANTHROPIC_LEGACY,
   POOL_MODEL_TOKEN_ANTHROPIC_NEW,
   poolModelsSummaryLabel,
+  poolSummaryMetrics,
   poolToDraft,
   resolveGlobalStickyPoolDefaults,
   secondsToTtlParts,
@@ -238,6 +239,74 @@ function makePool(overrides: Partial<SchedulerPool> = {}): SchedulerPool {
     ...overrides,
   }
 }
+
+describe('pool availability and limits', () => {
+  it('counts only enabled available members and their own restrictions', () => {
+    const member = {
+      node_type: 'codex_vm' as const,
+      node_id: 'a',
+      enabled: true,
+      member_role: 'active' as const,
+      weight_tier_override: null,
+      sub_weight_override: null,
+      member_order: 0,
+      availability_state: 'available' as const,
+      restricted: false,
+    }
+    const summary = poolSummaryMetrics(
+      makePool({
+        healthy_members: 4,
+        members: [
+          member,
+          { ...member, node_id: 'b', restricted: true },
+          { ...member, node_id: 'c', restrict_reasons: ['quota_gate_reached'] },
+          {
+            ...member,
+            node_id: 'd',
+            availability_state: 'unavailable',
+            restricted: true,
+          },
+          { ...member, node_id: 'e', enabled: false, restricted: true },
+        ],
+      })
+    )
+    expect(summary).toMatchObject({
+      totalMembers: 5,
+      healthyMembers: 4,
+      onlineMembers: 3,
+      restrictedMembers: 2,
+      unrestrictedMembers: 1,
+      unavailableMembers: 2,
+    })
+  })
+  it('uses one coherent aggregate when member details are absent', () => {
+    const basic = { total_members: 12, healthy_members: 5 }
+    const pair = { available_members: 12, restricted_members: 4 }
+    for (const input of [
+      { ...basic, ...pair },
+      { ...basic, metrics: pair },
+    ]) {
+      expect(poolSummaryMetrics(makePool(input))).toMatchObject({
+        onlineMembers: 12,
+        restrictedMembers: 4,
+        unrestrictedMembers: 8,
+      })
+    }
+    for (const change of [
+      {},
+      { available_members: 12, metrics: { restricted_members: 4 } },
+      { ...pair, restricted_members: 13 },
+      { ...pair, available_members: 13 },
+      { ...pair, restricted_members: -1 },
+      { ...pair, available_members: 9.5 },
+    ]) {
+      expect(
+        poolSummaryMetrics(makePool({ ...basic, ...change }))
+          .unrestrictedMembers
+      ).toBeNull()
+    }
+  })
+})
 
 describe('v4 locked defaults & provider prompt lock', () => {
   it('enforces all v4 locked default values on new pool drafts', () => {

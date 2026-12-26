@@ -37,7 +37,7 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
 use vm2_slot::package::PackageProxies;
 use vm2_slot::package_import::{
-    CommitOpts, PackageCommit, PackageCredentials, PackageExit, PackageIdentity, parse_vm_package,
+    CommitOpts, PackageCommit, PackageCredentials, PackageExit, PackageIdentity, parse_panel_package,
 };
 
 /// SAFEFIX M3: package commits write `credentials.json` through vm2-oauth's single writer
@@ -115,7 +115,7 @@ pub trait SlotFleetRuntime: Send + Sync {
     /// `afoBackendModeStore.getConfig()`.
     fn afo_config(&self) -> Value;
     /// Ids still referenced elsewhere (account rows, pending deletes) that a new slot must not take.
-    fn occupied_ids(&self) -> Vec<String>;
+    async fn occupied_ids(&self, native: bool) -> Result<Vec<String>, String>;
     /// `telemetryDefaultEnabled(routing)`.
     fn telemetry_default_enabled(&self) -> bool;
     /// `supplierTagStore.applyFromBody('vm', id, options, ...)`; `Err((status, code, msg))` on bad input.
@@ -299,11 +299,12 @@ pub async fn put_package(
     let out = lc
         .exec
         .run(&id, move || async move {
-            let spec = match parse_vm_package(
+            let spec = match parse_panel_package(
                 &from_serde(&doc),
                 false,
                 proxy_override.is_some() || auto_allocate,
                 now,
+                lc2.deps.env.native_only(),
             ) {
                 Ok(s) => s,
                 Err(e) => return Err(pkg_fail(&e)),
@@ -317,6 +318,7 @@ pub async fn put_package(
                 now_ms: now,
             };
             let opts = CommitOpts {
+                native_only: lc2.deps.env.native_only(),
                 tenant_owner: tenant,
                 proxy_id_override: proxy_override,
                 auto_allocate_proxy: auto_allocate,
@@ -490,11 +492,13 @@ pub async fn post_package(
     let auto_allocate =
         proxy_override.is_none() && options.get("auto_allocate_proxy") == Some(&Value::Bool(true));
     let now = lc.deps.clock.now_ms();
-    let spec = parse_vm_package(
+    let native = lc.deps.env.native_only();
+    let spec = parse_panel_package(
         &from_serde(&doc),
         force_stateless,
         proxy_override.is_some() || auto_allocate,
         now,
+        native,
     );
     let opts_v = Value::Object(options.clone());
     let mut owner_override: Option<String> = None;
@@ -569,13 +573,27 @@ pub async fn post_package(
         credentials: rt.package_credentials(),
         now_ms: now,
     };
+    let occupied = match rt.occupied_ids(native).await {
+        Ok(ids) => ids,
+        Err(message) => return fail(503, "slot_history_unavailable", &message),
+    };
+    let reservation = if native {
+        match lc.reserve_package_id(occupied.clone()) {
+            Ok(guard) => Some(guard),
+            Err(e) => return fail(e.status, &e.code, &e.message),
+        }
+    } else {
+        None
+    };
     let opts = CommitOpts {
         tenant_owner: tenant,
         owner_override: owner_override.clone(),
         proxy_id_override: proxy_override,
         auto_allocate_proxy: auto_allocate,
         telemetry_default_enabled: rt.telemetry_default_enabled(),
-        occupied: rt.occupied_ids(),
+        native_only: native,
+        reserved_create_id: reservation.as_ref().map(|g| g.id().to_owned()),
+        occupied,
         actor,
         load_source: "vm_package_create".into(),
         ..CommitOpts::default()
@@ -584,6 +602,7 @@ pub async fn post_package(
         Ok(c) => c,
         Err(e) => return pkg_fail(&e),
     };
+    drop(reservation);
     let id = committed
         .vm
         .get("id")
@@ -861,8 +880,8 @@ mod tests {
         fn afo_config(&self) -> Value {
             json!({})
         }
-        fn occupied_ids(&self) -> Vec<String> {
-            Vec::new()
+        async fn occupied_ids(&self, _: bool) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
         }
         fn telemetry_default_enabled(&self) -> bool {
             true
@@ -922,7 +941,6 @@ mod tests {
             role: Some(role.into()),
             user_id: (role == "user").then(|| "u-1".into()),
             vm_create_quota: None,
-            buyer_owner: None,
             token: String::new(),
         }
     }

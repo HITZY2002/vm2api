@@ -537,6 +537,10 @@ function scheduler(v: VendorId): SettingPage {
             hint: '每个账号每天最多生成多少张，0 不限。到上限后只停生图，对话不受影响。',
           }),
         o &&
+          S('生图优先用降智号', 'codex.quota.prefer_degraded_for_images', {
+            hint: '开启后，生图请求优先调度已被降智限制的 Codex 账号，不可用时自动回退到正常账号；不影响普通对话。',
+          }),
+        o &&
           PCT('只接老会话的起点', 'codex.quota.new_session_ratio', 0, 100, {
             gap: 30,
             hint: '用量到这里后不再接新会话，0 关闭。',

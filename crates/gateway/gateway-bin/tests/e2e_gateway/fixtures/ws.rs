@@ -1,6 +1,9 @@
 use gateway_bin::{GatewayHttpState, build_gateway_router};
 use serde_json::Value;
 use std::time::Duration;
+
+pub(crate) static RECEIVED_PINGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -55,7 +58,8 @@ pub(crate) async fn rfc6455_read_server_text(stream: &mut tokio::net::TcpStream)
             }
         }
         if opcode == 0x9 {
-            // Ping -> ignore in test loop
+            RECEIVED_PINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The fixture sends no application message in response to a transport Ping.
             continue;
         }
         assert_eq!(opcode, 0x1, "expected WS Text frame, got opcode {opcode}");

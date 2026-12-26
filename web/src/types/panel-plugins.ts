@@ -1,8 +1,44 @@
 export type OpenAiDegradationStatus = 'unknown' | 'normal' | 'degraded'
 
+export type ReviewSlotBudget = {
+  used: number
+  limit: number
+  remaining: number
+  next_release_at?: string | null
+}
+
+export type ReviewBudget = {
+  scope?: 'per_slot' | 'pool'
+  per_slot_limit?: number
+  slot_count?: number
+  limit: number
+  used: number
+  remaining: number
+  auto_limit?: number
+  auto_used?: number
+  auto_remaining?: number
+  window_hours: number
+  max_requests: number
+  manual_max_requests?: number
+  auto_method?: string
+  manual_method?: string
+  min_confidence?: number
+  bank?: string
+  next_release_at?: string | null
+  sample_minutes: number
+  min_passes: number
+  auto_slot_limit: number
+  by_slot?: Record<string, ReviewSlotBudget>
+}
+
 export type OpenAiDegradationSignals = {
+  quality?: Record<string, unknown> | null
   source?: string | null
-  degraded?: boolean
+  degraded?: boolean | null
+  audio_streak?: number
+  audio_check?: { at: string; model: string; result: string } | null
+  manual_review?: { at: string; source: string; status: string } | null
+  restriction_origin?: 'legacy' | 'audio_probe' | string
   model?: string | null
   response_model?: string | null
   model_class?: string | null
@@ -13,6 +49,64 @@ export type OpenAiDegradationSignals = {
   request_specified_top_p?: boolean
   reason?: string | null
   detail?: string | null
+  verdict?: string | null
+  dumbed_score?: number | null
+  normal_score?: number | null
+  hits?: Array<{
+    word: string
+    count: number
+    side: 'dumbed' | 'normal' | string
+  }> | null
+  stopped_by?: string | null
+  sample?: string | null
+  html?: string | null
+  has_svg?: boolean | null
+  svg_truncated?: boolean | null
+  manual_verdict?: 'normal' | 'degraded' | null
+  manual_verdict_at?: string | null
+  auto_verdict?: string | null
+  synced_openai_degraded?: boolean | null
+  char_count?: number | null
+  duration_ms?: number | null
+  reasoning_effort?: string | null
+  method?: string | null
+  bank?: string | null
+  candidates?: number | null
+  valid?: number | null
+  code?: string | null
+  prediction?: string | null
+  display_name?: string | null
+  confidence?: number | null
+  top_model?: string | null
+  top_display_name?: string | null
+  top_family?: string | null
+  top_probability?: number | null
+  target_model?: string | null
+  target_rank?: number | null
+  target_probability?: number | null
+  reported_model?: string | null
+  inherited_from?: string | null
+}
+
+export type DubiasFingerprintConfig = {
+  interval_sec: number
+  model: string
+  min_confidence: number
+  concurrency: number
+  sync_manual_suspect: boolean
+}
+
+export type PelicanBicycleConfig = {
+  interval_sec: number
+  model: string
+  reasoning_effort: string
+  prompt: string
+  keywords_dumbed: string[]
+  keywords_normal: string[]
+  sample_paragraphs: number
+  sample_max_chars: number
+  timeout_ms: number
+  concurrency: number
 }
 
 export type ProbeQuestion = {
@@ -60,6 +154,15 @@ export type PluginStats = {
 }
 
 export type PluginLastRunSummary = {
+  fingerprint?: Record<string, unknown>
+  pending?: boolean
+  reason?: string
+  verdict?: string
+  audio?: string
+  behavior?: string
+  requests?: number
+  detail?: string
+  inconclusive?: number
   probes?: Array<{ vm_id: string; source: string | null; detail: string }>
   method?: string
   model?: string
@@ -82,6 +185,8 @@ export type PluginSummary<
   Config = OpenAiDegradedConfig,
   Stats = PluginStats,
 > = {
+  review_mode?: 'on_demand' | 'scheduled'
+  review_budget?: ReviewBudget | null
   id: string
   name: string
   description: string
@@ -97,7 +202,7 @@ export type PluginSummary<
   updated_at: string | null
   /** 下一轮定时检测的时间；定时探针停用时为 null。 */
   next_scheduled_run_at?: string | null
-  /** 下一轮定时检测会探测的槽位数（降级、受限、未探测且运行中）。 */
+  /** 有资格参加按需复核的槽位上限。 */
   scheduled_target_count?: number
   stats: Stats
 }
@@ -226,7 +331,7 @@ export type PluginSlotState = {
   status: OpenAiDegradationStatus
   consecutive_degraded: number
   last_probe_at: string | null
-  last_probe_result: 'normal' | 'degraded' | 'error' | null
+  last_probe_result: 'normal' | 'degraded' | 'inconclusive' | 'error' | null
   last_probe_detail: string | null
   last_error: string | null
   last_error_at: string | null
@@ -241,7 +346,11 @@ export type PluginSlotState = {
   tried_proxies: string[]
   switches: PluginSwitchRecord[]
   updated_at: string | null
-  /** 下一轮定时检测是否会探测该槽位；normal 槽位只在手动测试时探测。 */
+  review_mode?: 'on_demand' | 'scheduled'
+  manual_hold?: boolean
+  automatic_rest?: boolean
+  suspected_recovered?: boolean
+  suspected_recovered_at?: string | null
   scheduled_eligible?: boolean
   next_scheduled_probe_at?: string | null
   degraded_threshold?: number
@@ -292,5 +401,15 @@ export type PluginRunSlotResult = {
 export type PluginRunResponse = {
   plugin_id: string
   run: PluginRunRecord
+  results: PluginRunSlotResult[]
+}
+
+export type DubiasRunResponse = {
+  plugin_id: string
+  started?: boolean
+  async?: boolean
+  total?: number
+  concurrency?: number
+  run?: PluginRunRecord
   results: PluginRunSlotResult[]
 }

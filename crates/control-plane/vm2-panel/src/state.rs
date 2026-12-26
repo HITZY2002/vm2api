@@ -68,8 +68,6 @@ pub struct PanelInner {
     pub usage: Option<Arc<crate::usage::UsageDeps>>,
     /// Version / changelog / self-update (`None`: those routes answer 503).
     pub release: Option<Arc<crate::handlers::release::ReleaseDeps>>,
-    /// P8 CRAG / kernel services (`None`: those routes answer 503 `crag_unconfigured`).
-    pub p8: Option<Arc<crate::p8::P8Deps>>,
     /// P5 risk audit / settings / notify / backup (`None`: those routes answer 503).
     pub p5: Option<Arc<crate::p5::P5Deps>>,
     /// P7 proxies / pools / cluster services (`None`: those routes answer 500).
@@ -125,7 +123,6 @@ pub struct PanelStateBuilder {
     clock: Clock,
     usage: Option<Arc<crate::usage::UsageDeps>>,
     release: Option<Arc<crate::handlers::release::ReleaseDeps>>,
-    p8: Option<Arc<crate::p8::P8Deps>>,
     p5: Option<Arc<crate::p5::P5Deps>>,
     p7: Option<Arc<crate::p7::P7Deps>>,
     p10: Option<Arc<crate::p10::P10Deps>>,
@@ -164,7 +161,6 @@ impl PanelStateBuilder {
             clock: Arc::new(crate::jscompat_local::now_ms),
             usage: None,
             release: None,
-            p8: None,
             p5: None,
             p7: None,
             p10: None,
@@ -172,12 +168,6 @@ impl PanelStateBuilder {
             slots: None,
             plugins: None,
         }
-    }
-
-    /// Services behind the P8 CRAG / kernel routes.
-    pub fn p8(mut self, v: Arc<crate::p8::P8Deps>) -> Self {
-        self.p8 = Some(v);
-        self
     }
 
     /// Risk audit / settings / notify / backup routes (P5).
@@ -363,7 +353,6 @@ impl PanelStateBuilder {
             clock: self.clock,
             usage: self.usage,
             release: self.release,
-            p8: self.p8,
             p5: self.p5,
             p7: self.p7,
             p10: self.p10,

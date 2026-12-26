@@ -230,7 +230,6 @@ pub(super) fn auth() -> axum::Extension<AuthContext> {
         role: Some("admin".into()),
         user_id: None,
         vm_create_quota: None,
-        buyer_owner: None,
         token: String::new(),
     })
 }

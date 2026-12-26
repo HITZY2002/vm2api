@@ -13,7 +13,7 @@ export const SLOT_FILTERS: { value: SlotFilter; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'restricted', label: DEGRADATION_LABEL.restricted },
   { value: 'degraded', label: DEGRADATION_LABEL.degraded },
-  { value: 'unknown', label: DEGRADATION_LABEL.unknown },
+  { value: 'unknown', label: '待确认' },
   { value: 'normal', label: DEGRADATION_LABEL.normal },
 ]
 

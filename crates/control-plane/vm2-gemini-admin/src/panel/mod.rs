@@ -13,13 +13,12 @@ mod general;
 mod package_routes;
 mod patch;
 mod proxy;
-mod subscription_routes;
 
 pub(crate) use general::spread_into;
 
 use crate::answer::{PanelAnswer, fail_code};
 use crate::collab::{
-    AutoStopReaper, BillingStats, CatalogSync, ComputerDirs, EnvCatalog, GeminiSubscriptionApi,
+    AutoStopReaper, BillingStats, CatalogSync, ComputerDirs, EnvCatalog,
     ModelProjection, NoCatalogSync, NoComputerDirs, NoScheduler, NoSlotSync, OwnersStore,
     PanelUsers, PoolMembership, ProfileSanitizer, ProxyPoolView, SchedulerView, SlotSync,
     SupplierTags, TerminalTickets,
@@ -28,7 +27,6 @@ use crate::error::{PanelError, catch_answer};
 use crate::host_api::HostApi;
 use crate::inventory::{LastGoodInventory, inventory_key_of};
 use crate::request::PanelRequest;
-use async_trait::async_trait;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::Value;
@@ -58,31 +56,9 @@ pub trait PreviewApi: Send + Sync {
     ) -> Result<Value, (Option<String>, Option<String>)>;
 }
 
-/// The maintenance socket (`callGeminiMaintenance`).
-#[async_trait]
-pub trait MaintenanceApi: Send + Sync {
-    async fn call(
-        &self,
-        op: crate::gemini_host::maintenance::MaintenanceOp,
-        body: Value,
-    ) -> Result<Value, crate::gemini_host::GeminiError>;
-}
-
-#[async_trait]
-impl MaintenanceApi for crate::gemini_host::maintenance::MaintenanceClient {
-    async fn call(
-        &self,
-        op: crate::gemini_host::maintenance::MaintenanceOp,
-        body: Value,
-    ) -> Result<Value, crate::gemini_host::GeminiError> {
-        crate::gemini_host::maintenance::MaintenanceClient::call(self, op, &body).await
-    }
-}
-
 /// Everything `createGeminiPanelHandler` is constructed with.
 pub struct GeminiPanelDeps {
     pub host: Arc<dyn HostApi>,
-    pub maintenance: Arc<dyn MaintenanceApi>,
     pub previews: Option<Arc<dyn PreviewApi>>,
     /// `proxyPool()`.
     pub proxy_pool: Option<Arc<dyn ProxyPoolView>>,
@@ -101,11 +77,6 @@ pub struct GeminiPanelDeps {
     pub dns_upstream: Option<String>,
     /// `panelUsers` (owner validation; AFO `allow_external_owner_ids` not modelled).
     pub panel_users: Option<Arc<dyn PanelUsers>>,
-    /// `cragSubscription` (seat hooks of the environment routes).
-    pub subscription: Option<Arc<dyn GeminiSubscriptionApi>>,
-    /// `cragSubscription` itself (the `crag-subscription*` / `crag-license*` routes and the
-    /// inventory's status / seat reconcile).
-    pub crag: Option<Arc<crate::subscription::GeminiCragSubscription>>,
     /// `publicBaseUrl` (the adapter evaluates `sameOriginPost` against it).
     pub public_base_url: Option<String>,
     pub catalog_sync: Arc<dyn CatalogSync>,
@@ -129,11 +100,6 @@ pub struct GeminiPanelDeps {
     pub scheduler: Arc<dyn SchedulerView>,
     /// `getRoutingConfig()` (the whole routing.json view).
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-    /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
-    pub control_plane_version: Option<String>,
-    /// The deployment's install directory as this process sees it, to tell whether a Google host
-    /// was ever installed while the maintenance service cannot be reached.
-    pub install_dir: Option<std::path::PathBuf>,
     /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
@@ -142,12 +108,11 @@ pub struct GeminiPanelDeps {
 }
 
 impl GeminiPanelDeps {
-    pub fn new(host: Arc<dyn HostApi>, maintenance: Arc<dyn MaintenanceApi>) -> Self {
+    pub fn new(host: Arc<dyn HostApi>) -> Self {
         let clock: Clock = Arc::new(now_ms);
         Self {
             prefs: Arc::new(crate::prefs::SlotPrefs::in_memory()),
             host,
-            maintenance,
             previews: None,
             scheduler: Arc::new(NoScheduler),
             proxy_pool: None,
@@ -160,8 +125,6 @@ impl GeminiPanelDeps {
             reaper: None,
             dns_upstream: None,
             panel_users: None,
-            subscription: None,
-            crag: None,
             public_base_url: None,
             catalog_sync: Arc::new(NoCatalogSync),
             terminal: None,
@@ -183,8 +146,6 @@ impl GeminiPanelDeps {
             }),
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
-            control_plane_version: None,
-            install_dir: None,
             inventory_swr_ms: None,
             clock,
         }
@@ -264,7 +225,7 @@ static ENV_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
         r"^/api/panel/gemini/environments/([A-Za-z0-9_-]{1,64})(?:/(authorization|auto-stop/cancel|",
         r"concurrency|credential-json|package|disable|enable|refresh|usage|schedulable|prefs|recover|",
         r"owner|supplier|import|terminal-ticket|fingerprint/reset|proxy/probe|proxy|models|test-chat|",
-        r"health|stats|onboarding(?:/retry)?|crag-license(?:/(?:bind|activate|release))?)(?:/([^/]+))?)?$"
+        r"health|stats|onboarding(?:/retry)?)(?:/([^/]+))?)?$"
     ))
     .expect("environment route regex")
 });
@@ -435,11 +396,6 @@ impl GeminiPanel {
     /// `handleGeminiPanelUnlocked`.
     async fn handle_unlocked(self: &Arc<Self>, req: &PanelRequest) -> Option<PanelAnswer> {
         let path = req.path.as_str();
-        if path == "/api/panel/gemini/maintenance"
-            || path.starts_with("/api/panel/gemini/maintenance/")
-        {
-            return Some(self.maintenance(req).await);
-        }
         match self.dispatch(req).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -452,35 +408,11 @@ impl GeminiPanel {
         }
     }
 
-    async fn maintenance(&self, req: &PanelRequest) -> PanelAnswer {
-        let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
-        let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
-        let maint = self.deps.maintenance.clone();
-        let mut answer = crate::gemini_host::maintenance::handle(
-            &req.method,
-            &req.path,
-            body,
-            self.deps.control_plane_version.as_deref(),
-            |op, body| {
-                let maint = Arc::clone(&maint);
-                async move { maint.call(op, body).await }
-            },
-        )
-        .await;
-        if let Some(dir) = &self.deps.install_dir {
-            crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
-        }
-        PanelAnswer::json(answer.status, answer.body)
-    }
-
     async fn dispatch(
         self: &Arc<Self>,
         req: &PanelRequest,
     ) -> Result<Option<PanelAnswer>, PanelError> {
         if let Some(answer) = self.general(req).await? {
-            return Ok(Some(answer));
-        }
-        if let Some(answer) = self.subscription_route(req).await? {
             return Ok(Some(answer));
         }
         if envs::is_inventory(req) {

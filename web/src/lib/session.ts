@@ -6,14 +6,29 @@ const COOKIE = 'kin_panel_token'
 export { LS_TOKEN, LS_USER, LS_BASE, COOKIE }
 
 export function sameOriginPanel(host = location.hostname): boolean {
-  return /^kin\.fkcodex\.com$/i.test(host || '')
+  if (/^kin\.fkcodex\.com$/i.test(host || '')) return true
+  const extra = (import.meta.env.VITE_SAME_ORIGIN_HOSTS as string | undefined) || ''
+  const target = (host || '').trim().toLowerCase()
+  if (!target || !extra) return false
+  return extra
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(target)
 }
 
 export function apiBase(): string {
-  const host = location.hostname || ''
+  const host = typeof location === 'undefined' ? '' : location.hostname || ''
   if (sameOriginPanel(host)) return ''
   const saved = (localStorage.getItem(LS_BASE) || '').replace(/\/$/, '')
   if (saved) return saved
+  // Subpath mount under /vm2api/ (e.g. embedded in sub2api admin menu).
+  if (
+    typeof location !== 'undefined' &&
+    (location.pathname === '/vm2api' || location.pathname?.startsWith('/vm2api/'))
+  ) {
+    return `${location.origin}/vm2api`
+  }
   // No saved base: talk to the backend that served this page.
   return ''
 }

@@ -16,8 +16,12 @@ use crate::prefs::{
     resolve_effective_telemetry,
 };
 use crate::request::PanelRequest;
+use regex::Regex;
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+static API_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{20,256}$").expect("re"));
 
 fn telemetry_mode(v: Option<bool>) -> &'static str {
     match v {
@@ -279,12 +283,36 @@ impl GeminiPanel {
         } else {
             override_name
         };
-        let normalized = spec
-            .credential
-            .as_ref()
-            .and_then(|c| c.get("oauth"))
-            .filter(|v| truthy(v))
-            .cloned();
+        let method = spec.vm["auth_method"]
+            .as_str()
+            .unwrap_or("oauth")
+            .to_owned();
+        let api_key = if method == "api_key" {
+            spec.credential
+                .as_ref()
+                .and_then(|c| c.get("api_key"))
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let normalized = if method == "oauth" {
+            spec.credential
+                .as_ref()
+                .and_then(|c| c.get("oauth"))
+                .filter(|v| truthy(v))
+                .cloned()
+        } else {
+            None
+        };
+        if method == "api_key" && (api_key.is_empty() || !API_KEY.is_match(&api_key)) {
+            return Ok(fail(
+                400,
+                "gemini_invalid_api_key",
+                "请提供有效格式的 Gemini API Key",
+            ));
+        }
         let max_conc = match spec.vm.get("max_concurrency").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => match parse_concurrency(Some(v)) {
@@ -308,6 +336,8 @@ impl GeminiPanel {
                 owner.clone(),
                 telemetry,
                 &custom_name,
+                &method,
+                &api_key,
                 normalized.as_ref(),
                 max_conc,
                 &mut state,
@@ -340,6 +370,8 @@ impl GeminiPanel {
             telemetry,
             sub_expires,
             &custom_name,
+            &method,
+            &api_key,
             normalized.as_ref(),
             state,
         )
@@ -369,6 +401,8 @@ impl GeminiPanel {
         owner: Option<String>,
         telemetry: Option<bool>,
         custom_name: &str,
+        method: &str,
+        api_key: &str,
         normalized: Option<&Value>,
         max_conc: Option<i64>,
         state: &mut ImportState,
@@ -602,6 +636,12 @@ impl GeminiPanel {
         if let Some(mc) = max_conc {
             payload.insert("max_concurrency".into(), Value::from(mc));
         }
+        if method == "api_key" {
+            payload.insert("auth_method".into(), Value::from("api_key"));
+            if !api_key.is_empty() {
+                payload.insert("api_key".into(), Value::from(api_key));
+            }
+        }
         if let Some(n) = normalized {
             let formatted = oi::format_for_host(n);
             if !formatted.is_null() {
@@ -667,11 +707,13 @@ impl GeminiPanel {
         req: &PanelRequest,
         options: &Value,
         spec: &pkg::GeminiPackageSpec,
-        mut created: Value,
+        created: Value,
         owner: Option<String>,
         telemetry: Option<bool>,
         sub_expires: Option<Option<String>>,
         custom_name: &str,
+        method: &str,
+        api_key: &str,
         normalized: Option<&Value>,
         state: ImportState,
     ) -> Result<PanelAnswer, PanelError> {
@@ -728,12 +770,6 @@ impl GeminiPanel {
                 .ok()
                 .flatten();
         }
-        if normalized.is_some()
-            && let Some(sub) = self.deps.subscription.as_ref()
-            && sub.ensure_environment_seat(&created_id, &created).await
-        {
-            created = self.deps.host.call("get", id_payload(&created_id)).await?;
-        }
         let fallback_email = normalized
             .and_then(|n| n.get("principal_email"))
             .filter(|v| truthy(v))
@@ -745,16 +781,23 @@ impl GeminiPanel {
             })
             .cloned()
             .unwrap_or(Value::Null);
-        let secret = normalized
-            .and_then(|n| {
-                n.get("refresh_token")
-                    .filter(|v| truthy(v))
-                    .or_else(|| n.get("access_token").filter(|v| truthy(v)))
-            })
-            .cloned()
-            .unwrap_or(Value::Null);
+        let secret = if method == "api_key" {
+            Value::from(api_key)
+        } else {
+            normalized
+                .and_then(|n| {
+                    n.get("refresh_token")
+                        .filter(|v| truthy(v))
+                        .or_else(|| n.get("access_token").filter(|v| truthy(v)))
+                })
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
         let mut sync_opts = Map::new();
-        sync_opts.insert("loaded".into(), Value::Bool(normalized.is_some()));
+        sync_opts.insert(
+            "loaded".into(),
+            Value::Bool((method == "api_key" && !api_key.is_empty()) || normalized.is_some()),
+        );
         sync_opts.insert("fallbackEmail".into(), fallback_email);
         sync_opts.insert("secretMaterial".into(), secret);
         sync_opts.insert(

@@ -46,7 +46,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/vms/:id/exit-probe").done(),
     post("/api/panel/vms/:id/fingerprint/reset").done(),
     get("/api/panel/vms/:id/health").done(),
-    post("/api/panel/vms/:id/migrate-host").done(),
     get("/api/panel/vms/:id/oauth/credential").done(),
     put("/api/panel/vms/:id/oauth/credential").done(),
     post("/api/panel/vms/:id/oauth/exchange-code").done(),

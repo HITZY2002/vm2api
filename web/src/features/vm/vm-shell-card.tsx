@@ -94,10 +94,6 @@ function stepText(s: Step | undefined): string {
   return `${GREEN}✓${RESET}${s.reason ? ` ${DIM}${s.reason}${RESET}` : ''}`
 }
 
-function flag(name: string, on?: boolean) {
-  return `${name} ${on ? `${GREEN}✓${RESET}` : `${DIM}—${RESET}`}`
-}
-
 function postVm<T>(id: string, path: string) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
     method: 'POST',
@@ -150,31 +146,8 @@ export function VmShellCard({
         },
       },
       {
-        name: '/wrap',
-        desc: '重装 kernel 与 cli-node 并重启（API：/wrap-cli/repair）',
-        run: async () => {
-          const r = await postVm<{
-            wrap?: {
-              kernel_bin?: boolean
-              wrapper?: boolean
-              glibc_shim?: boolean
-            }
-            kernel?: Step
-          }>(id, '/wrap-cli/repair')
-          onChanged()
-          return [
-            `  runtime   ${GREEN}✓${RESET} ${[
-              flag('kin-kernel', r.wrap?.kernel_bin),
-              flag('wrapper', r.wrap?.wrapper),
-              flag('glibc shim', r.wrap?.glibc_shim),
-            ].join(' · ')}`,
-            `  kernel    ${stepText(r.kernel)}`,
-          ]
-        },
-      },
-      {
         name: '/reload',
-        desc: '重载内核进程',
+      desc: '重载进程',
         run: async () => {
           const r = await postVm<{ reload?: { rust?: Step } }>(id, '/reload')
           onChanged()

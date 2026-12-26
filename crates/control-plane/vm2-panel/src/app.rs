@@ -2,25 +2,20 @@
 //! panel handler runs, in Node's order.
 //!
 //! Before: baseline security headers (server.mjs:2443), WHATWG URL normalization (respond.mjs:289),
-//! `Cache-Control: no-store` on CRAG shop paths, CORS preflight, controller role / shutdown 503s
-//! (server.mjs:2735-2781), WebSocket tickets, public routes (login/logout/device checkout),
-//! CRAG shop buyer sessions, `requireAuthAsync`, the managed-key 403, `/me` and `/2fa` (before
+//! CORS preflight, controller role / shutdown, WebSocket tickets, public login and logout,
+//! operator authentication, the managed-key 403, `/me` and `/2fa` (before
 //! RBAC), `authorizePanelRoute`, tenant 404s (`denyIfUserMissesVm/Proxy`) and the migration 409.
 //! After: CORS + `x-kin-rewrite` + JSON compression (`json()`, respond.mjs:425-508) and the
 //! post-write hooks (`handlePanel`, panel-routes.mjs:12209-12226).
 
 use crate::acl::PanelRole;
-use crate::auth::{AuthContext, AuthMode, AuthOutcome, AuthRequest, authenticate};
+use crate::auth::{AuthContext, AuthOutcome, AuthRequest, authenticate};
 use crate::handlers::RequestMeta;
 use crate::lifecycle::Gate;
 use crate::mutation::{mutation_plan, should_sync_scheduler};
 use crate::node_headers::NodeHeaders;
 use crate::origin::parse_request_url;
 use crate::response::{JsonBody, json, negotiate_encoding};
-use crate::shop_route::{
-    crag_shop_route, gemini_crag_shop_route, is_crag_device_shop_path, is_crag_shop_path,
-    is_gemini_crag_shop_path,
-};
 use crate::state::PanelState;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -146,34 +141,8 @@ static MIGRATION_ROUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/vms/([^/]+)/migration$").unwrap());
 static PROXY_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/proxies/([^/]+)").unwrap());
-static SUBSCRIPTION_BIND: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^/api/panel/vms/([^/]+)/crag-license/bind$").unwrap());
-
-/// `cragSubscriptionRoute(method, path)` is non-null (crag-subscription-routes.mjs:7-20).
-fn is_crag_subscription_route(method: &str, path: &str) -> bool {
-    const ROOT: &str = "/api/panel/crag-subscription";
-    if method == "GET" && (path == ROOT || path == "/api/panel/crag-subscription/orders") {
-        return true;
-    }
-    if method != "POST" {
-        return false;
-    }
-    matches!(
-        path.strip_prefix(ROOT),
-        Some(
-            "/redeem"
-                | "/recover"
-                | "/upgrade"
-                | "/unbind"
-                | "/claim-by-order"
-                | "/rebuild-identity"
-                | "/migrate"
-        )
-    ) || SUBSCRIPTION_BIND.is_match(path)
-}
-
 /// Routes Node dispatches before the tenant/migration checks (panel-routes.mjs:3167-3215).
-fn dispatched_before_tenant_checks(method: &str, path: &str, delegated: bool) -> bool {
+fn dispatched_before_tenant_checks(path: &str, delegated: bool) -> bool {
     path == "/api/panel/gemini"
         || path.starts_with("/api/panel/gemini/")
         || path == "/api/panel/pools"
@@ -183,7 +152,6 @@ fn dispatched_before_tenant_checks(method: &str, path: &str, delegated: bool) ->
         || path == "/api/panel/afo/mode"
         || path == "/api/panel/suppliers"
         || AFO_VM_ROUTE.is_match(path)
-        || is_crag_subscription_route(method, path)
 }
 
 const VM_COLLECTION: &[&str] = &[
@@ -299,7 +267,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     };
 
     if p.starts_with("/admin") {
-        return match authenticate(state, &areq, AuthMode::Standard, now).await {
+        return match authenticate(state, &areq, now).await {
             AuthOutcome::Authenticated(ctx) if ctx.identity().role == PanelRole::Admin => {
                 match cross_site_cookie_write(meta) {
                     Some(res) => Pre::Respond(res),
@@ -307,7 +275,6 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
                 }
             }
             AuthOutcome::Authenticated(_) => Pre::Respond(admin_forbidden()),
-            AuthOutcome::Anonymous => Pre::Respond(crate::auth::missing_credentials()),
             AuthOutcome::Rejected(r) => Pre::Respond(r),
         };
     }
@@ -320,44 +287,19 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     if m == "POST"
         && matches!(
             p,
-            "/api/panel/login" | "/api/panel/login/totp" | "/api/panel/logout"
+            "/api/panel/auth/sub2api-sso"
+                | "/api/panel/login"
+                | "/api/panel/login/totp"
+                | "/api/panel/logout"
         )
     {
         return Pre::Continue(None);
     }
 
-    if is_crag_shop_path(p) || is_gemini_crag_shop_path(p) {
-        let gemini = !is_crag_shop_path(p);
-        let route = if gemini {
-            gemini_crag_shop_route(m, p)
-        } else {
-            crag_shop_route(m, p)
-        };
-        if !gemini && is_crag_device_shop_path(p) {
-            return Pre::Continue(None);
-        }
-        let optional = route == Some("plans");
-        return match authenticate(state, &areq, AuthMode::Buyer { optional }, now).await {
-            AuthOutcome::Anonymous => Pre::Continue(None),
-            AuthOutcome::Rejected(r) => Pre::Respond(r),
-            AuthOutcome::Authenticated(ctx) => {
-                // `plans` never reaches the RBAC check in Node; every other shop route does.
-                let role = ctx.identity().role;
-                if !optional && route.is_some() && !state.authorize(m, p, role).ok {
-                    return Pre::Respond(json(
-                        StatusCode::FORBIDDEN,
-                        &crate::response::fail_body("forbidden", "Forbidden"),
-                    ));
-                }
-                Pre::Continue(Some(ctx))
-            }
-        };
-    }
-
     let ctx = if delegated {
         AuthContext::integration()
     } else {
-        match authenticate(state, &areq, AuthMode::Standard, now).await {
+        match authenticate(state, &areq, now).await {
             AuthOutcome::Authenticated(ctx) => {
                 if !ctx.is_panel_operator() {
                     return Pre::Respond(operator_required());
@@ -367,7 +309,6 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
                 }
                 ctx
             }
-            AuthOutcome::Anonymous => return Pre::Respond(crate::auth::missing_credentials()),
             AuthOutcome::Rejected(r) => return Pre::Respond(r),
         }
     };
@@ -418,7 +359,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
         ));
     }
 
-    if !dispatched_before_tenant_checks(m, p, delegated) {
+    if !dispatched_before_tenant_checks(p, delegated) {
         if let Some(res) = tenant_denial(state, &ctx, p).await {
             return Pre::Respond(res);
         }
@@ -469,16 +410,11 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         .is_some_and(|u| u.to_ascii_lowercase().contains("websocket"));
 
     let parsed = parse_request_url(&raw_url, headers.get("host"));
-    let path_for_shop = parsed.as_ref().map(|(p, _)| p.clone()).unwrap_or_default();
-    let shop = is_crag_shop_path(&path_for_shop) || is_gemini_crag_shop_path(&path_for_shop);
     let cors = state.cors.headers_for(&headers, &raw_url);
 
     let finish = |mut res: Response, extra_vary: bool| -> Response {
         let h = res.headers_mut();
         baseline_security_headers(h, &headers, transport.encrypted);
-        if shop && !h.contains_key(header::CACHE_CONTROL) {
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        }
         apply_cors(h, &cors, extra_vary);
         res
     };

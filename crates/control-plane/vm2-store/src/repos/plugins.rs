@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub const MAX_PLUGIN_RUNS_PER_PLUGIN: i64 = 168;
+pub const MAX_PLUGIN_RUNS_PER_PLUGIN: i64 = 512;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PluginRecord {
@@ -45,12 +45,6 @@ pub struct PluginSlotStateRecord {
     pub restricted_at: Option<String>,
     pub restricted_reason: Option<String>,
     pub updated_at: String,
-}
-
-impl PluginSlotStateRecord {
-    pub fn decision_id(&self) -> Option<&str> {
-        self.last_signals.as_ref()?.get("decision_id")?.as_str()
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -318,24 +312,47 @@ impl PluginsRepo {
         &self,
         rec: &PluginSlotStateRecord,
     ) -> Result<Committed<PluginSlotStateRecord>> {
-        self.write_slot_state(rec, false, None).await
+        let c = self.store.db().write().await?;
+        self.write_slot_state(&c, rec, true).await
     }
 
-    /// A probe may overlap a manual recovery or an observation on another gateway.
-    /// `None` expects the slot to still have no row.
-    pub async fn save_probe_state(
+    /// Recheck the whole decision in the write transaction. Even two edits in
+    /// one millisecond or on different controllers must not release a manual hold.
+    /// Do not hold a connection while asking the model either question.
+    pub async fn save_quality_if_current(
         &self,
         rec: &PluginSlotStateRecord,
         expected: Option<&PluginSlotStateRecord>,
     ) -> Result<Committed<PluginSlotStateRecord>> {
-        self.write_slot_state(rec, true, expected).await
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let current = tx
+            .query_opt(
+                "SELECT plugin_id, vm_id, status, consecutive_degraded, last_probe_at, \
+                 last_probe_result, last_probe_detail, last_error, last_error_at, last_model, \
+                 last_action, tried_proxies_json, switches_json, updated_at, \
+                 detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
+                 FROM plugin_slot_states WHERE plugin_id = $1 AND vm_id = $2 FOR UPDATE",
+                &[&rec.plugin_id.trim(), &rec.vm_id.trim()],
+            )
+            .await?;
+        if current.as_ref().map(decode_slot_state_row).as_ref() != expected {
+            return Err(crate::error::StoreError::rejected(
+                "stale_quality_review",
+                "Slot changed during the capability review",
+            ));
+        }
+        // An absent row has no row lock. If someone inserts first, never update it.
+        let saved = self.write_slot_state(&tx, rec, expected.is_some()).await?;
+        tx.commit().await?;
+        Ok(saved)
     }
 
-    async fn write_slot_state(
+    async fn write_slot_state<C: deadpool_postgres::GenericClient>(
         &self,
+        c: &C,
         rec: &PluginSlotStateRecord,
-        check_previous: bool,
-        expected: Option<&PluginSlotStateRecord>,
+        allow_update: bool,
     ) -> Result<Committed<PluginSlotStateRecord>> {
         let plugin_id = rec.plugin_id.trim().to_owned();
         let vm_id = rec.vm_id.trim().to_owned();
@@ -355,12 +372,6 @@ impl PluginsRepo {
         let last_action = clean_opt_str(rec.last_action.as_deref());
         let detection_source = clean_opt_str(rec.detection_source.as_deref());
         let last_signals_json = rec.last_signals.as_ref().map(|v| v.to_string());
-        // An OK observed on a different gateway must not put back an older decision. The
-        // revision also disambiguates probe conflicts with equal millisecond timestamps.
-        let passive_ok = detection_source.as_deref() == Some("passive")
-            && last_probe_result.as_deref() == Some("normal");
-        let expected_decision = if passive_ok { Some(rec) } else { expected }
-            .and_then(PluginSlotStateRecord::decision_id);
         let restricted = rec.restricted;
         let restricted_at = clean_opt_str(rec.restricted_at.as_deref());
         let restricted_reason = clean_opt_str(rec.restricted_reason.as_deref());
@@ -369,17 +380,14 @@ impl PluginsRepo {
         let switches_json =
             serde_json::to_string(&rec.switches).unwrap_or_else(|_| "[]".to_owned());
 
-        let c = self.store.db().write().await?;
         let written = c.execute(
             "INSERT INTO plugin_slot_states ( \
                plugin_id, vm_id, status, consecutive_degraded, last_probe_at, last_probe_result, \
                last_probe_detail, last_error, last_error_at, last_model, last_action, \
                tried_proxies_json, switches_json, updated_at, \
                detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
-             ) SELECT \
+             ) VALUES ( \
                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19 \
-             WHERE NOT $20 OR $21::text IS NULL OR EXISTS ( \
-               SELECT 1 FROM plugin_slot_states WHERE plugin_id = $1 AND vm_id = $2 \
              ) \
              ON CONFLICT (plugin_id, vm_id) DO UPDATE SET \
                status = EXCLUDED.status, \
@@ -399,12 +407,7 @@ impl PluginsRepo {
                restricted = EXCLUDED.restricted, \
                restricted_at = EXCLUDED.restricted_at, \
                restricted_reason = EXCLUDED.restricted_reason \
-             WHERE (NOT $20 OR (plugin_slot_states.updated_at = $21 \
-               AND plugin_slot_states.status = $22 AND plugin_slot_states.restricted = $23 \
-               AND plugin_slot_states.consecutive_degraded = $24)) \
-               AND (NOT $25 OR (CASE WHEN plugin_slot_states.last_signals_json IS JSON OBJECT \
-                    THEN plugin_slot_states.last_signals_json::json ->> 'decision_id' END) \
-                    IS NOT DISTINCT FROM $26::text)",
+             WHERE $20::boolean",
             &[
                 &plugin_id,
                 &vm_id,
@@ -425,23 +428,17 @@ impl PluginsRepo {
                 &restricted,
                 &restricted_at,
                 &restricted_reason,
-                &check_previous,
-                &expected.map(|r| r.updated_at.as_str()),
-                &expected.map(|r| r.status.as_str()),
-                &expected.map(|r| r.restricted),
-                &expected.map(|r| r.consecutive_degraded),
-                &(check_previous || passive_ok),
-                &expected_decision,
+                &allow_update,
             ],
         )
         .await?;
-
-        if written == 0 {
+        if written != 1 {
             return Err(crate::error::StoreError::rejected(
-                "stale_plugin_probe",
-                "槽位状态已变化，已丢弃旧探测结果",
+                "stale_quality_review",
+                "Slot was created during the capability review",
             ));
         }
+
         let saved = PluginSlotStateRecord {
             plugin_id,
             vm_id,
@@ -464,6 +461,51 @@ impl PluginsRepo {
             updated_at,
         };
         Ok(committed(saved, &["plugin_slot_states"]))
+    }
+
+    /// Reserve before starting a quality review. The row survives cancellation, crashes
+    /// and leadership changes. Each row permits one manual pair or three scheduled samples, without retries.
+    pub async fn reserve_quality_review(&self, rec: &PluginRunRecord) -> Result<bool> {
+        if rec.plugin_id != "openai-degraded" || !rec.id.starts_with("qrev_") || rec.vm_id.is_none() {
+            return Ok(false);
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        // Serialize the check and insert across admin requests and the elected leader.
+        tx.query_one("SELECT pg_advisory_xact_lock(178824916, 4519)", &[]).await?;
+        let n = tx.execute(
+            "INSERT INTO plugin_runs (id, plugin_id, trigger_kind, vm_id, started_at, finished_at, \
+                 total, normal_count, degraded_count, error_count, switched_count, summary_json) \
+             SELECT $1, $2, $3, $4, t.at, t.at, 1, 0, 0, 1, 0, $5 \
+             FROM (SELECT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS at) t \
+             WHERE (SELECT count(*) FROM plugin_runs WHERE plugin_id=$2 AND left(id,5)='qrev_' \
+                    AND vm_id=$4 AND started_at::timestamptz > statement_timestamp()-interval '24 hours') < 6 \
+               AND NOT EXISTS (SELECT 1 FROM plugin_runs WHERE plugin_id=$2 AND left(id,5)='qrev_' \
+                    AND vm_id=$4 AND started_at::timestamptz > statement_timestamp()-interval '30 minutes' \
+                    AND ($3='scheduled' OR (summary_json::jsonb->>'pending'='true' \
+                 AND started_at::timestamptz > statement_timestamp()-interval '25 minutes')))",
+            &[&rec.id, &rec.plugin_id, &rec.trigger_kind, &rec.vm_id, &rec.summary.to_string()],
+        ).await?;
+        if n == 1 {
+            tx.execute("DELETE FROM plugin_runs WHERE plugin_id=$1 AND id NOT IN \
+                (SELECT id FROM plugin_runs WHERE plugin_id=$1 ORDER BY started_at DESC, id DESC LIMIT $2) \
+                AND started_at::timestamptz <= statement_timestamp()-interval '24 hours'",
+                &[&rec.plugin_id,&MAX_PLUGIN_RUNS_PER_PLUGIN]).await?;
+        }
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub async fn finish_quality_review(&self, rec: &PluginRunRecord) -> Result<Committed<bool>> {
+        let c = self.store.db().write().await?;
+        let n = c.execute(
+            "UPDATE plugin_runs SET finished_at=$2, normal_count=$3, degraded_count=$4, \
+             error_count=$5, summary_json=$6 WHERE id=$1 AND plugin_id='openai-degraded' \
+             AND left(id,5)='qrev_' AND vm_id=$7 AND summary_json::jsonb->>'pending'='true'",
+            &[&rec.id,&rec.finished_at,&rec.normal_count,&rec.degraded_count,&rec.error_count,
+              &rec.summary.to_string(),&rec.vm_id],
+        ).await?;
+        Ok(committed(n == 1, &["plugin_runs"]))
     }
 
     pub async fn insert_run(&self, rec: &PluginRunRecord) -> Result<Committed<PluginRunRecord>> {
@@ -509,6 +551,7 @@ impl PluginsRepo {
             .execute(
                 "DELETE FROM plugin_runs \
                  WHERE plugin_id = $1 \
+                   AND (left(id,5)<>'qrev_' OR started_at::timestamptz <= statement_timestamp()-interval '24 hours') \
                    AND id NOT IN ( \
                      SELECT id FROM plugin_runs \
                      WHERE plugin_id = $1 \

@@ -167,9 +167,9 @@ export function CodexCredentialPanel({
       setText('')
       setFileError('')
       setPickedFile(null)
-      await refreshAfterLogin()
       if (onCommitted) onCommitted(data, vm.id, '已导入 GPT OAuth')
       else toast.success('已导入 GPT OAuth')
+      await refreshAfterLogin()
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -219,9 +219,9 @@ export function CodexCredentialPanel({
     onSuccess: async (data) => {
       setCode('')
       setLink(EMPTY_LINK)
-      await refreshAfterLogin()
       if (onCommitted) onCommitted(data, vm.id, '已完成 Codex OAuth')
       else toast.success('已完成 Codex OAuth')
+      await refreshAfterLogin()
     },
     onError: (error: Error) => toast.error(error.message),
   })

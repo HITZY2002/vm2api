@@ -227,7 +227,6 @@ pub struct ToEnvOpts<'a> {
 pub struct InvEntry {
     at: i64,
     raw_view: Arc<Value>,
-    subscription: Option<Value>,
     billing: Arc<BillingIndex>,
     slots: Option<Arc<SlotReadBatch>>,
     proxies: Option<Arc<ProxySnapshot>>,
@@ -661,12 +660,10 @@ impl GeminiPanel {
         .to_string()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn project_entry(
         &self,
         at: i64,
         raw_view: Arc<Value>,
-        subscription: Option<Value>,
         billing: Arc<BillingIndex>,
         overlay: Overlay,
         ctx: &InvCtx,
@@ -733,9 +730,6 @@ impl GeminiPanel {
             "payload_state".into(),
             pick("payload_state", PAYLOAD_STATES).unwrap_or_else(|| Value::from("unknown")),
         );
-        if raw_view.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription") {
-            inv.insert("payload_mode".into(), Value::from("crag_subscription"));
-        }
         inv.insert(
             "payload_issue".into(),
             pick("payload_issue", PAYLOAD_ISSUES).unwrap_or(Value::Null),
@@ -751,9 +745,6 @@ impl GeminiPanel {
             "oauth_runtime_issue".into(),
             pick("oauth_runtime_issue", OAUTH_ISSUES).unwrap_or(Value::Null),
         );
-        if let Some(s) = subscription.as_ref().filter(|s| truthy(s)) {
-            inv.insert("crag_subscription".into(), s.clone());
-        }
         inv.insert("environments".into(), Value::Array(env_views));
         let mut body = Map::new();
         body.insert("ok".into(), Value::Bool(true));
@@ -763,7 +754,6 @@ impl GeminiPanel {
         Ok(InvEntry {
             at,
             raw_view,
-            subscription,
             billing,
             slots: ctx.slots.clone(),
             proxies: ctx.proxies.clone(),
@@ -830,7 +820,6 @@ impl GeminiPanel {
         seq: u64,
     ) -> Result<Arc<InvEntry>, PanelError> {
         let started = Instant::now();
-        let crag = self.deps.crag.clone();
         let sample = {
             let mut st = self.inv.lock();
             if load_epoch == st.epoch {
@@ -842,10 +831,7 @@ impl GeminiPanel {
             }
         };
         let mut sample_age = 0;
-        let mut view = if let Some(sub) = crag.as_ref().filter(|s| s.has_sync_pending()) {
-            let _ = sub.recover().await;
-            self.deps.host.call("list", empty()).await?
-        } else if let Some((at, body)) = sample {
+        let view = if let Some((at, body)) = sample {
             sample_age = at.elapsed().as_millis() as i64;
             serde_json::from_slice(&body).map_err(|_| PanelError::protocol())?
         } else {
@@ -853,20 +839,6 @@ impl GeminiPanel {
         };
         if !matches!(view.get("environments"), Some(Value::Array(_))) {
             return Err(PanelError::protocol());
-        }
-        if let Some(sub) = crag.as_ref() {
-            if view.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription") {
-                let envs = view["environments"].as_array().cloned().unwrap_or_default();
-                let bound = sub
-                    .reconcile_environment_seats(&envs, Some("crag_subscription"))
-                    .await;
-                if !bound.is_empty() {
-                    view = self.deps.host.call("list", empty()).await?;
-                    if !matches!(view.get("environments"), Some(Value::Array(_))) {
-                        return Err(PanelError::protocol());
-                    }
-                }
-            }
         }
         let host_list_ms = started.elapsed().as_millis();
         let env_ids: Vec<String> = view["environments"]
@@ -883,13 +855,7 @@ impl GeminiPanel {
             .unwrap_or_default();
         let live_ids = env_ids_of(&view["environments"]);
         let billing_started = Instant::now();
-        let (subscription, billing, slots, proxies) = futures_util::future::join4(
-            async {
-                match crag.as_ref() {
-                    Some(sub) => sub.status(false).await.ok(),
-                    None => None,
-                }
-            },
+        let (billing, slots, proxies) = futures_util::future::join3(
             self.billing_index(force_refresh, &env_ids),
             self.deps.slot_sync.read_batch(&live_ids),
             self.proxy_snapshot(),
@@ -918,7 +884,6 @@ impl GeminiPanel {
                 let entry = Arc::new(panel.project_entry(
                     ctx.now - sample_age,
                     Arc::new(view),
-                    subscription,
                     Arc::new(billing),
                     overlay,
                     &ctx,
@@ -1040,7 +1005,6 @@ impl GeminiPanel {
             let re = Arc::new(self.project_entry(
                 base.at,
                 base.raw_view.clone(),
-                base.subscription.clone(),
                 base.billing.clone(),
                 current,
                 &ctx,
@@ -1253,7 +1217,6 @@ mod tests {
         }
     }
 
-    struct NoMaint;
 
     #[test]
     fn missing_test_model_rotates_through_visible_candidates_then_wraps() {
@@ -1271,7 +1234,7 @@ mod tests {
                 )
             }
         }
-        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(NoMaint));
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host));
         deps.scheduler = Arc::new(Groups);
         let panel = GeminiPanel::new(deps);
         let env =
@@ -1299,16 +1262,6 @@ mod tests {
         );
     }
 
-    #[async_trait]
-    impl crate::panel::MaintenanceApi for NoMaint {
-        async fn call(
-            &self,
-            _op: crate::gemini_host::maintenance::MaintenanceOp,
-            _body: Value,
-        ) -> Result<Value, crate::gemini_host::error::GeminiError> {
-            Ok(json!({}))
-        }
-    }
 
     #[derive(Default)]
     struct Pool {
@@ -1442,7 +1395,7 @@ mod tests {
         });
         let slots = Arc::new(Slots::default());
         let pool = Arc::new(Pool::default());
-        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(NoMaint));
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host));
         let c = clock.clone();
         deps.clock = Arc::new(move || c.load(Ordering::Relaxed));
         deps.scheduler = sched.clone();
@@ -1746,7 +1699,7 @@ mod tests {
             snapshots: AtomicUsize::new(0),
             offers_snapshot,
         });
-        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        let mut deps = GeminiPanelDeps::new(host.clone());
         deps.slot_sync = Arc::new(Slots::default());
         deps.proxy_pool = Some(pool.clone());
         (Arc::new(GeminiPanel::new(deps)), host, pool)
@@ -1908,7 +1861,7 @@ mod tests {
             steps: Mutex::new(steps.into()),
             lists: AtomicUsize::new(0),
         });
-        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        let mut deps = GeminiPanelDeps::new(host.clone());
         deps.slot_sync = Arc::new(Slots::default());
         let c = clock.clone();
         deps.clock = Arc::new(move || c.load(Ordering::Relaxed));
@@ -2097,7 +2050,6 @@ mod tests {
             Arc::new(InvEntry {
                 at: 0,
                 raw_view: Arc::new(Value::Null),
-                subscription: None,
                 billing: Arc::new(BillingIndex::default()),
                 slots: None,
                 proxies: None,

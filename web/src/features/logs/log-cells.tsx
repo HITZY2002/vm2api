@@ -8,6 +8,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
+import { historicalNativeSample } from './log-detail/codex-signal'
 import {
   copyText,
   livePhaseBadgeClass,
@@ -214,11 +215,13 @@ export function ModelDisplayWithRedirect({
   const codexDeg =
     row.codexDegradation?.degraded === true ||
     row.errorDetails?.codex_degraded === true
-  const codexDegDetail =
-    row.codexDegradation?.detail ||
-    (typeof row.errorDetails?.codex_degraded_detail === 'string'
-      ? row.errorDetails.codex_degraded_detail
-      : '上游响应命中模型降级指纹')
+  const sample = historicalNativeSample(row)
+  const codexDegDetail = sample
+    ? '旧版采样记录，仅供观察，不能确认模型降级。'
+    : row.codexDegradation?.detail ||
+      (typeof row.errorDetails?.codex_degraded_detail === 'string'
+        ? row.errorDetails.codex_degraded_detail
+        : '上游响应命中模型降级指纹')
   return (
     <div className='flex min-w-0 flex-col'>
       <div className='flex min-w-0 items-center gap-1.5'>
@@ -244,10 +247,10 @@ export function ModelDisplayWithRedirect({
           >
             <Badge
               variant='outline'
-              data-codex-degraded='true'
+              data-codex-degraded={sample ? undefined : 'true'}
               className='h-4 border-amber-500/40 bg-amber-500/15 px-1 text-[10px] font-medium whitespace-nowrap text-amber-800 dark:text-amber-300'
             >
-              降级信号
+              {sample ? '历史采样' : '降级信号'}
             </Badge>
           </TooltipButton>
         ) : null}

@@ -17,7 +17,6 @@ type GuideTo =
   | '/system'
   | '/keys'
   | '/api'
-  | '/wrap'
   | '/database'
   | '/settings/$tab'
 
@@ -139,14 +138,6 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         to: '/settings/$tab',
         summary:
           'Anthropic、OpenAI、Google 各有自己的调度、会话、脱敏和探测设置，改一家不影响另外两家。通知、日志、备份在系统里。',
-      },
-      {
-        title: '内核',
-        view: 'wrap',
-        to: '/wrap',
-        summary: '槽内 CLI 与 rust kernel 的数据面。',
-        detail:
-          '重装按当前数据面铺内核并重启，不改凭证、不改代理、不删容器。可先拉 GitHub Release 再一键重装。',
       },
       {
         title: '数据库',

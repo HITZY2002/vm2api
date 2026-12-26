@@ -1,4 +1,3 @@
-export const GEMINI_MAINTENANCE_SECTION_ID = 'gemini-maintenance'
 
 const hostIssues: Record<string, true> = {
   gemini_host_socket_missing: true,

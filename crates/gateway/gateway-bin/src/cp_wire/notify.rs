@@ -1070,9 +1070,6 @@ pub fn host_stats(started: std::time::Instant, cpu_pct: f64) -> Value {
 pub struct ProcessPorts {
     pub store: vm2_store::Store,
     pub p10: Option<Arc<vm2_panel::p10::P10Deps>>,
-    /// CRAG license reads (`createCragLicenseScan` over P8 `SlotLicenses`, 300 s cache).
-    pub p8: Option<Arc<vm2_panel::p8::P8Deps>>,
-    pub crag_cache: parking_lot::Mutex<Option<(f64, Vec<Value>)>>,
     pub notify: Arc<ProcessNotify>,
     pub started: std::time::Instant,
     /// The mounted data directory: its filesystem is the host disk the report shows.
@@ -1256,54 +1253,6 @@ impl ProcessPorts {
             .collect()
     }
 
-    /// snapshot.mjs `createCragLicenseScan` (non-Codex slots, `getCragLicense(..., { initialize:
-    /// false })`, rows with a positive finite `expires_at`; cached 300 s).
-    fn crag_licenses(&self, now: f64) -> Vec<Value> {
-        if let Some((at, rows)) = self.crag_cache.lock().as_ref() {
-            if now - at < 300_000.0 {
-                return rows.clone();
-            }
-        }
-        let mut rows = Vec::new();
-        if let Some(p8) = self.p8.as_ref() {
-            if let Some(lic) = p8.licenses.as_ref() {
-                for summary in p8.slots.list() {
-                    let (kp, _) = vm2_notify::snapshot::normalize_vm_kind(&summary);
-                    if kp == "openai" {
-                        continue;
-                    }
-                    let Some(id) = summary.get("id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(vm) = p8.slots.get(id) else { continue };
-                    let answer = lic.get(&vm, false, true);
-                    let l = answer.get("license").cloned().unwrap_or(Value::Null);
-                    let exp = l.get("expires_at").and_then(Value::as_f64);
-                    if let Some(exp) = exp.filter(|e| e.is_finite() && *e > 0.0) {
-                        let opt = |k: &str| {
-                            l.get(k)
-                                .filter(|v| is_truthy(Some(v)))
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        };
-                        rows.push(json!({
-                            "vm_id": vm.get("id"),
-                            "vm_name": vm.get("name").filter(|v| is_truthy(Some(v))).or(vm.get("id")),
-                            "license_id": opt("license_id"),
-                            "scope": opt("scope"),
-                            "host_id": opt("host_id"),
-                            "status": opt("status"),
-                            "valid": l.get("valid") == Some(&Value::Bool(true)),
-                            "expires_at": exp,
-                            "term": opt("term"),
-                        }));
-                    }
-                }
-            }
-        }
-        *self.crag_cache.lock() = Some((now, rows.clone()));
-        rows
-    }
 }
 
 /// `x ?? d` for a numeric config value.
@@ -1474,13 +1423,7 @@ impl Ports for ProcessPorts {
             local_disks: None,
             cluster: None,
             api_keys: keys,
-            crag_licenses: if cfg.pointer("/events/crag_license_expiring")
-                == Some(&Value::Bool(false))
-            {
-                None
-            } else {
-                Some(self.crag_licenses(now))
-            },
+            crag_licenses: None,
             efficiency_24h: efficiency,
             account_overload_bursts: self.account_overload_bursts(cfg, now).await,
         })

@@ -833,38 +833,6 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
     }
 }
 
-/// The slot payload a node image is built from (`slotPayload(projectRoot, …)`,
-/// cluster/slot-image.mjs:115): vm2-hostports `slot_payload`.
-pub fn slot_payload_source(
-    env: &EnvMap,
-    project_root: &std::path::Path,
-) -> Arc<vm2_hostports::slot_payload::SlotPayloadEnv> {
-    let get = |k: &str| env.get(k).map(str::trim).unwrap_or("").to_owned();
-    let pkg = crate::cp_wire::host::package_env(env, project_root);
-    let wrap = vm2_kernelops::wrap::WrapFiles {
-        catalog: vm2_crag::kernel_catalog::CatalogEnv {
-            package: pkg.clone(),
-            wrap_cli_root: get("KIN_WRAP_CLI_ROOT"),
-            kernel_bin: get("KIN_KERNEL_BIN"),
-        },
-        native_cli_capture: false,
-        now_ms: || 0,
-    };
-    let (env2, root2) = (env.clone(), project_root.to_path_buf());
-    Arc::new(vm2_hostports::slot_payload::SlotPayloadEnv {
-        project_root: project_root.to_path_buf(),
-        wrap,
-        package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
-        env: env.clone(),
-        egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(
-                &env2, &root2, true,
-            ))
-        }),
-        cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
-    })
-}
-
 /// Preflight facts for the cluster routes (`slotImageSpec`, `slotMemory`, `allowTcg`, memory
 /// pressure).
 pub struct ClusterFacts {
@@ -1133,7 +1101,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     );
     cluster.set_leader(leader);
     let images = vm2_cluster::node_images::SlotImageJobs::new(
-        slot_payload_source(env, &project_root),
+        Arc::new(vm2_hostports::slot_payload::LocalDockerOnly),
         Arc::new(vm2_cluster::node_images::ManagerImageHost(cluster.clone())),
         slot_env(env),
     );

@@ -5,8 +5,8 @@ import { VM_STATES, type VmZoneFilter } from './vm-rack-model'
 import { VM_SORTS } from './vm-sort-options'
 import type { VmKindFilter, VmSortKey } from './vm-table'
 
-/** 简明巡检 / 详细运维。两种模式共用同一份筛选、搜索和勾选。 */
-export const VM_LIST_MODES = ['brief', 'detail'] as const
+/** 简明巡检 / 详细运维 / 用量卡片。三种模式共用同一份筛选、搜索和勾选。 */
+export const VM_LIST_MODES = ['brief', 'detail', 'quota'] as const
 export type VmListMode = (typeof VM_LIST_MODES)[number]
 
 export type VmTableSort = { key: string; dir: 1 | -1 }

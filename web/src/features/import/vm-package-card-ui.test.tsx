@@ -4,14 +4,9 @@ import type * as JsxRuntime from 'react/jsx-runtime'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { VmPackageImportCard } from './vm-package-card'
 
-/**
- * 组件级：真实渲染「导入 JSON 包」卡片 → 粘贴包 → 在「模拟计算机系统」里选 → 点创建，
- * 核对发到 /api/panel/vms/package 的请求体。没有 jsdom：SSR 渲染 + 记录 JSX props 调用真实回调。
- * 全部为合成数据。
- */
+/** 以合成包触发实际回调，核对 UI 拒绝和提交到面板的请求体。 */
 const ui = vi.hoisted(() => ({
   active: false,
   values: [] as unknown[],
@@ -127,13 +122,8 @@ const claudePkg = (vm: Record<string, unknown> = {}, extra = {}) => ({
 
 beforeEach(() => {
   apiMock.mockReset()
-  apiMock.mockResolvedValue({ vm: { id: 'vm-a-01' } })
+  apiMock.mockResolvedValue({ vm: { id: 'gpt-slot-24' } })
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  qc.setQueryData(vmCreateOptionsQueryOptions().queryKey, {
-    vm: {},
-    kvm: { ok: true, accel: 'kvm', error: null },
-    crag_supported: true,
-  } as never)
   ui.active = true
   ui.values = []
 })
@@ -141,69 +131,63 @@ afterEach(() => {
   ui.active = false
 })
 
-describe('导入页组件：模拟计算机系统选择进入实际导入请求', () => {
-  it('在页面上选 macOS 后点创建：请求体 vm.computer_os / target_computer_os = macos', async () => {
+describe('本机 Docker 账号包导入', () => {
+  it('明确拒绝已退役的平台，手动触发回调也不会提交', () => {
     const html = paste(claudePkg())
-    expect(html).toContain('模拟计算机系统')
-    expect(html).toContain('槽位本身仍是 Linux 容器 / 虚拟机')
-    expect(html).not.toContain('真机')
-    ;(find(osPicker).onChange as (v: string) => void)('macos')
-    const after = render()
-    expect(after).toContain('模拟 macOS')
-    expect(after).toContain('不是真实 Apple 硬件或 macOS 主机')
-    expect(after).not.toContain('真机')
+    expect(html).toContain('此版本不支持该平台')
+    expect(html).not.toContain('模拟计算机系统')
+    expect(find(createButton).disabled).toBe(true)
+    ;(find(createButton).onClick as () => void)()
+    expect(apiMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['host', 'kvm'])('将旧 %s 包的所有运行形态统一转为 Docker', async (type) => {
+    const doc = {
+      type: 'vm2api-vm-package', version: 2, runtime_type: type,
+      vm: { platform: 'openai', runtime_type: type, runtime: { type, container: 'old' } },
+      environment: { runtime_type: type, runtime: { type } },
+    }
+    const html = paste(doc)
+    expect(html).toContain('统一改为 Docker')
     const body = await submitted()
-    expect(body.vm.computer_os).toBe('macos')
-    expect(body.vm.target_computer_os).toBe('macos')
-    expect(body.vm.platform).toBe('anthropic')
+    for (const v of [body, body.vm, body.environment]) expect(v.runtime_type).toBe('docker')
+    expect(body.vm.runtime).toEqual({ type: 'docker' })
+    expect(body.environment.runtime).toEqual({ type: 'docker' })
   })
 
-  it('不选：请求体与粘贴的包完全一致（非 macOS 回归）', async () => {
-    const doc = claudePkg({ name: '合成槽' })
-    paste(doc)
-    expect(await submitted()).toEqual(doc)
+  it('多账号包被拦截，更换为单账号包后恢复提交', async () => {
+    const doc = {
+      type: 'vm2api-vm-package', version: 2, vm: { platform: 'openai' },
+      credential: { platform: 'openai', accounts: [{ access_token: 'one' }, { access_token: 'two' }] },
+    }
+    expect(paste(doc)).toContain('每个容器限一个账号')
+    expect(find(createButton).disabled).toBe(true)
+    ;(find(createButton).onClick as () => void)()
+    expect(apiMock).not.toHaveBeenCalled()
+    doc.credential.accounts.pop()
+    expect(paste(doc)).not.toContain('每个容器限一个账号')
+    expect(find(createButton).disabled).toBe(false)
+    expect((await submitted()).credential).toEqual(doc.credential)
   })
 
-  it('改选 Linux 覆盖包里的 macOS', async () => {
-    paste(claudePkg({ computer_os: 'macos', target_computer_os: 'macos' }))
-    ;(find(osPicker).onChange as (v: string) => void)('linux')
-    render()
-    const body = await submitted()
-    expect(body.vm.computer_os).toBe('linux')
-    expect(body.vm.target_computer_os).toBe('linux')
-  })
-
-  it('换了包内容后之前的选择失效，不会带到新包', async () => {
-    paste(claudePkg())
-    ;(find(osPicker).onChange as (v: string) => void)('macos')
-    render()
-    const doc = claudePkg({ name: '另一个' })
-    paste(doc)
-    expect(await submitted()).toEqual(doc)
-  })
-
-  it('GPT 包：不显示系统选择，请求只带原有运行形态', async () => {
+  it('无运行形态的 GPT 包默认采用 Docker', async () => {
     const doc = {
       type: 'vm2api-vm-package',
       version: 1,
       vm: { id: 'vm-c-01', platform: 'openai', family: 'codex' },
-      credential: { platform: 'openai', accounts: [] },
+      credential: { platform: 'openai', accounts: [{ access_token: 'one' }] },
     }
     const html = paste(doc)
     expect(html).not.toContain('导入包模拟计算机系统')
     expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
     const body = await submitted()
-    expect(body.runtime_type).toBe('host')
+    expect(body.runtime_type).toBe('docker')
     expect('computer_os' in body.vm).toBe(false)
   })
 
-  it('自带指纹的包：不显示系统选择，请求体原样', async () => {
-    const doc = claudePkg(
-      {},
-      { environment: { fingerprint: { hostname: 'synthetic-host' } } }
-    )
-    paste(doc)
-    expect(ui.nodes.some((n) => osPicker(n.props))).toBe(false)
+  it('Gemini 包走单独的环境导入，不会被改成 Codex 包', async () => {
+    const doc = { type: 'vm2api-vm-package', version: 2, vm: { platform: 'gemini' } }
+    expect(paste(doc)).toContain('导入并创建 Gemini 环境')
     expect(await submitted()).toEqual(doc)
   })
 

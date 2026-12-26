@@ -39,7 +39,7 @@ impl FleetSnapshotStore for ImageFleet {
             vm_id: id.into(),
             node_key: format!("{kind}:{id}").into(),
             schedulable: true,
-            kernel_capabilities: if id == "o" || (id == "g" && self.1) {
+            kernel_capabilities: if id == "o" || id == "plat" || (id == "g" && self.1) {
                 vec!["image_usage_v1".into()]
             } else {
                 Vec::new()
@@ -580,10 +580,9 @@ async fn image_key_pool_writes_require_an_atomic_editor_transaction() {
     pg.cleanup().await;
 }
 
-/// `strict_pool` keys keep the pre-`all_resources` member rules in a physical pool: a node whose
-/// snapshot owner (`__platform__`) differs from its VM record (none) and a host-managed Gemini
-/// environment without a VM record both stay excluded, so routing and actual billing edits match
-/// dev.
+/// `strict_pool` keys normalize platform owners (`None` == `"__platform__"`) so platform Codex
+/// slots match the snapshot while host-managed Gemini environments without a VM record still stay
+/// excluded.
 #[tokio::test]
 async fn strict_pool_keeps_legacy_member_rules() {
     use vm2_panel::handlers::keys::image::ImageKeys;

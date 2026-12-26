@@ -7,18 +7,16 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { nativeRoutingLabel } from './native-route'
 import {
-  DEGRADATION_LABEL,
   DEGRADATION_TONE,
   RESTRICTED_CLEARED_TEXT,
-  degradationKey,
+  historyVerdict,
 } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
 
-/**
- * Codex 槽位的模型降级徽章：主标签按 受限 > 降级 > 正常 > 模型未探测 取最高；
- * 计数写「降智信号 x/阈值」；按钮可聚焦，键盘也能打开 tooltip。
- */
+export { nativeRoutingLabel } from './native-route'
+
 export function OpenAiDegradationBadge({
   vm,
   compact = false,
@@ -30,13 +28,21 @@ export function OpenAiDegradationBadge({
 }) {
   if (!isCodexVm(vm)) return null
   const deg = vm.openai_degradation ?? null
-  const key = degradationKey(deg)
+  const native = deg && nativeRoutingLabel(deg)
+  const changed =
+    deg?.native_observation?.state === 'ready' &&
+    deg.native_observation.latest?.rerouted
+  // Routing alert colors must never set the independent scheduler restriction.
+  const verdict = historyVerdict(deg)
+  const key = native && !deg?.restricted ? 'unknown' : verdict.key
   const count = deg?.consecutive_degraded ?? 0
   const threshold = deg?.degraded_threshold
   const showCount =
-    threshold != null &&
-    (count > 0 || key === 'restricted' || key === 'degraded')
-  const restrictedCleared = key === 'restricted' && count === 0
+    threshold != null && (key === 'restricted' || key === 'degraded')
+  const restrictedCleared =
+    key === 'restricted' &&
+    count === 0 &&
+    deg?.restricted_reason !== 'manual_pelican_degraded'
 
   return (
     <>
@@ -45,6 +51,7 @@ export function OpenAiDegradationBadge({
           <button
             type='button'
             data-openai-degradation={key}
+            data-native-model-rerouted={changed ? 'true' : undefined}
             data-openai-degraded-restricted={
               key === 'restricted' ? 'true' : undefined
             }
@@ -54,23 +61,40 @@ export function OpenAiDegradationBadge({
               compact
                 ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
                 : 'px-2 py-0.5 text-xs',
-              DEGRADATION_TONE[key],
+              DEGRADATION_TONE[native?.tone ?? key],
               className
             )}
           >
-            {DEGRADATION_LABEL[key]}
-            {showCount ? (
+            {native?.label ?? verdict.label}
+            {native?.metric && !compact && (
+              <span className='font-mono font-normal'>· {native.metric}</span>
+            )}
+            {showCount && !native ? (
               <span className='font-medium tabular-nums opacity-90'>
-                · <span data-count-prefix=''>降智信号 </span>
+                · <span data-count-prefix=''>历史计数 </span>
                 {count}/{threshold}
               </span>
             ) : null}
           </button>
         </TooltipTrigger>
         <TooltipContent className='max-w-xs whitespace-pre-line'>
-          {degradationTooltip(deg)}
+          {native?.tip ?? degradationTooltip(deg)}
         </TooltipContent>
       </Tooltip>
+      {key === 'restricted' && deg?.suspected_recovered === true ? (
+        <span
+          data-openai-suspected-recovered='true'
+          title='后台或指纹检测已通过（疑似恢复），人工限制不会自动解限，确认后可手动恢复'
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 font-semibold whitespace-nowrap text-emerald-800 dark:text-emerald-300',
+            compact
+              ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
+              : 'px-2 py-0.5 text-[11px]'
+          )}
+        >
+          疑似恢复
+        </span>
+      ) : null}
       {key === 'restricted' && deg?.image_key_available === true ? (
         <span
           data-openai-image-key='true'

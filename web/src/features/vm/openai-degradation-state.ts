@@ -1,10 +1,12 @@
-/** OpenAI / Codex 模型降级的展示主状态：受限 > 降级 > 正常 > 未探测。 */
+import { qualityInfo, qualityOutcome } from './quality-review'
+
+/** Historical evidence is evaluated separately from the current App Server route. */
 export type DegradationKey = 'restricted' | 'degraded' | 'normal' | 'unknown'
 
 export const DEGRADATION_LABEL: Record<DegradationKey, string> = {
   restricted: '受限',
-  degraded: '降级',
-  normal: '正常',
+  degraded: '复核异常',
+  normal: '近期通过',
   unknown: '模型未探测',
 }
 
@@ -16,19 +18,88 @@ export const DEGRADATION_EN: Record<DegradationKey, string> = {
   unknown: 'unknown',
 }
 
-/** 受限账号即使探测为 normal 也按受限展示（受限只由定时/手动探针或手动恢复解除）。 */
-export function degradationKey(
-  state: { status?: string | null; restricted?: boolean | null } | null
-): DegradationKey {
-  if (!state) return 'unknown'
-  if (state.restricted) return 'restricted'
-  if (state.status === 'degraded') return 'degraded'
-  if (state.status === 'normal') return 'normal'
-  return 'unknown'
+type History = {
+  status?: string | null
+  restricted?: boolean | null
+  last_probe_at?: string | null
+  last_probe_result?: string | null
+  detection_source?: string | null
+  last_probe_detail?: string | null
+  last_model?: string | null
+  last_signals?: Record<string, unknown> | null
+}
+
+// This only classifies the evidence displayed in the history column. The
+// scheduler's restricted flag is authoritative, even for stale probe results.
+export function historyVerdict(
+  state: History | null,
+  now = Date.now()
+): {
+  key: DegradationKey
+  label: string
+} {
+  const pending = (label: string) => ({ key: 'unknown' as const, label })
+  if (!state) return pending('模型未探测')
+  if (state.restricted) return { key: 'restricted', label: '受限' }
+  const source = state.detection_source
+  const outcome = state.last_probe_result
+  if (outcome === 'error') return pending('上次探测失败')
+  if (source === 'quality_review') {
+    const when = Date.parse(state.last_probe_at || '')
+    if (!Number.isFinite(when)) return pending('历史记录待确认')
+    if (when > now + 5000) return pending('检查探测时间')
+    if (now - when > 86_400_000) return pending('历史记录已过期')
+    const result = qualityOutcome(state.last_signals, when, state.last_model)
+    if (outcome === 'inconclusive' && result === 'mixed')
+      return pending('两项结果不一致')
+    if (outcome === 'inconclusive' && result === 'inconclusive')
+      return pending('复核无结论')
+    if (!result || result !== outcome || state.status !== outcome)
+      return pending('记录不一致')
+    const fingerprint = qualityInfo(state.last_signals).fingerprint
+    if (fingerprint && (result === 'normal' || result === 'degraded'))
+      return { key: result, label: fingerprint.title }
+    if (result === 'normal') return { key: 'normal', label: '两项通过' }
+    if (result === 'degraded') return { key: 'degraded', label: '两项异常' }
+    return pending('待复核')
+  }
+  if (outcome === 'inconclusive') return pending('上次探测无结论')
+  if (source === 'manual_recover') return pending('手动恢复')
+  if (!state.status || state.status === 'unknown') return pending('模型未探测')
+  const at = Date.parse(state.last_probe_at || '')
+  if (!Number.isFinite(at)) return pending('历史记录待确认')
+  if (at > now + 5000) return pending('检查探测时间')
+  if (now - at > (source === 'passive' ? 30 * 60_000 : 86_400_000))
+    return pending('历史记录已过期')
+  if (source === 'passive') return pending('历史采样记录')
+  if (!outcome || !source) return pending('历史记录待确认')
+  if (outcome !== state.status) return pending('记录不一致')
+  if (source === 'manual_pelican' && outcome === 'normal')
+    return { key: 'normal', label: '人工通过' }
+  if (source !== 'audio_probe') return pending('历史记录待确认')
+  const audio = state.last_signals?.audio_check
+  if (!audio || typeof audio !== 'object' || Array.isArray(audio))
+    return pending('旧探针待复核')
+  const row = audio as Record<string, unknown>
+  if (
+    row.result !== outcome ||
+    !state.last_model ||
+    row.model !== state.last_model ||
+    typeof row.at !== 'string' ||
+    Date.parse(row.at) !== at
+  )
+    return pending('记录不一致')
+  if (outcome === 'normal') return { key: 'normal', label: '音频已接受' }
+  if (outcome === 'degraded') return { key: 'degraded', label: '音频拒绝' }
+  return pending('待复核')
+}
+
+export function degradationKey(state: History | null, now = Date.now()) {
+  return historyVerdict(state, now).key
 }
 
 /** 受限且换代理后计数清零时的说明。 */
-export const RESTRICTED_CLEARED_TEXT = '计数已清零，等待定时探针确认恢复'
+export const RESTRICTED_CLEARED_TEXT = '计数已清零，调度限制待人工复核'
 
 /** 主状态胶囊配色：受限琥珀、降级红、正常绿、未探测灰。 */
 export const DEGRADATION_TONE: Record<DegradationKey, string> = {

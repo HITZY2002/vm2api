@@ -2,8 +2,7 @@ import type {
   CreateOptionDatabase,
   CreateOptionSpec,
 } from '@/types/panel-computer-specs'
-import type { SupplierTag } from '@/features/afo/types'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import type { SupplierTag, GeminiEnvironment } from './panel-accounts'
 import type {
   MainPoolKind,
   MainPoolLiveSummary,
@@ -224,12 +223,44 @@ export type VmCodexCredits = {
   fetched_at?: string | number | null
 }
 
+export type NativeModelEvent = {
+  at_ms: number
+  response_model?: string | null
+  observed_top_p?: number | null
+  astra?: boolean
+  requested?: string | null
+  reported?: string | null
+  rerouted: boolean
+  inherited_route?: boolean
+  from_model?: string | null
+  to_model?: string | null
+}
+
 /** Built-in `openai-degraded` plugin state for an OpenAI/Codex slot (`plugin_slot_states`). */
 export type OpenAiDegradationState = {
+  native_observation?: {
+    state: 'ready' | 'unavailable' | 'disabled'
+    review_progress?: {
+      model: string
+      consecutive: number
+      valid_until_ms: number | null
+    }
+    recent?: {
+      samples: number
+      valid_until_ms?: number
+      typical: number
+      atypical: number
+      rerouted: number
+      inherited?: number
+      different?: number
+    } | null
+    latest?: NativeModelEvent | null
+    last_reroute?: NativeModelEvent | null
+  }
   status: 'unknown' | 'normal' | 'degraded'
   consecutive_degraded: number
   last_probe_at?: string | null
-  last_probe_result?: 'normal' | 'degraded' | 'error' | null
+  last_probe_result?: 'normal' | 'degraded' | 'inconclusive' | 'error' | null
   last_probe_detail?: string | null
   last_error?: string | null
   last_error_at?: string | null
@@ -241,10 +272,14 @@ export type OpenAiDegradationState = {
   restricted?: boolean
   restricted_at?: string | null
   restricted_reason?: string | null
-  /** 下一轮定时检测是否会探测该槽位（normal 槽位仅手动测试）。 */
+  review_mode?: 'on_demand' | 'scheduled'
+  manual_hold?: boolean
+  automatic_rest?: boolean
+  suspected_recovered?: boolean
+  suspected_recovered_at?: string | null
   scheduled_eligible?: boolean
   next_scheduled_probe_at?: string | null
-  /** 连续降智信号达到该次数后判为降级，按配置限制调度。 */
+  /** 连续有效异常达到该次数后可触发复核。 */
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
@@ -838,6 +873,29 @@ export type Vm = {
   reset_7d?: string
   reset_7d_oi?: string
   reset_7d_sonnet?: string
+  /** Read-only status of this slot. Never used to make scheduling decisions. */
+  native_runtime?: {
+    app_server_ready?: boolean
+    app_server_version?: string
+    binding?: 'cold' | 'matched'
+    pending_tools?: number
+    tool_expires_ms?: number
+    cooldown_until_ms?: number
+    cooldown_reason?: 'native_rate_limited' | 'server_is_overloaded'
+    snapshot?: Partial<
+      Record<'5h' | '7d', { used_ms?: number; reset_ms?: number }>
+    >
+    windows?: Partial<
+      Record<
+        '5h' | '7d',
+        {
+          used_percent: number
+          at_ms: number
+          reset_at_ms: number
+        }
+      >
+    >
+  } | null
   codex_usage?: {
     windows?: Array<{
       id?: string
@@ -1119,7 +1177,7 @@ export type Vm = {
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 只能等这台 VM 的请求数；别的 VM 也能接的只计入全局排队。 */
+  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -1143,7 +1201,7 @@ export type Vm = {
   [key: string]: unknown
 }
 
-/** 全局排队：各账号池排队请求数之和，与各池排队上限里最大的一个。 */
+/** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
   claude_queue_depth?: number
@@ -1477,6 +1535,7 @@ export type OpenAIQuotaPolicy = {
   new_session_ratio?: number
   daily_session_limit?: number
   daily_image_limit?: number
+  prefer_degraded_for_images?: boolean
   limit_5h: number
   limit_7d: number
   max_concurrency: number

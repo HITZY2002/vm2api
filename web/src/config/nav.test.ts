@@ -44,9 +44,7 @@ const BACKEND_VIEWS: ViewId[] = [
   'settings',
   'plugins',
   'users',
-  'wrap',
   'billing',
-  'crag-subscription',
   'machines',
 ]
 // 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
@@ -63,7 +61,6 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'vm',
     'lifecycles',
     'specs',
-    'crag-subscription',
   ],
   user: [
     'vm',
@@ -74,7 +71,6 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'billing',
     'logs',
     'statistics',
-    'crag-subscription',
   ],
 }
 
@@ -160,12 +156,19 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.admin)).toEqual(PAGE_PATHS)
   })
 
-  it('super opens monitoring, subscriptions and the VM pages', () => {
+  it('excludes retired pages for all roles', () => {
+    for (const path of ['/wrap', '/crag-subscription', '/crag-preview', '/crag-purchase']) {
+      expect(PAGE_PATHS).not.toContain(path)
+      expect(viewForPath(path)).toBeUndefined()
+      for (const views of Object.values(ROLE_VIEWS)) expect(openPages(views)).not.toContain(path)
+    }
+  })
+
+  it('super opens monitoring and the VM pages', () => {
     expect(openPages(ROLE_VIEWS.super)).toEqual([
       '/',
       '/account',
       '/cluster',
-      '/crag-subscription',
       '/lifecycles',
       '/logs',
       '/more',
@@ -183,7 +186,6 @@ describe('pages each role can open', () => {
       '/',
       '/account',
       '/billing',
-      '/crag-subscription',
       '/keys',
       '/lifecycles',
       '/logs',

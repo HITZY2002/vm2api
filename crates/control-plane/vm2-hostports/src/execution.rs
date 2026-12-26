@@ -63,8 +63,6 @@ pub struct ExecDeps {
     pub wrap: vm2_kernelops::wrap::WrapFiles,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
-    /// The process's one CRAG host subscription (admission, install binding, stopped release).
-    pub subscription: Option<Arc<vm2_crag::subscription::HostSubscription>>,
     /// The lifecycle (record reads, the runtime's start / stop).
     pub lifecycle: Arc<vm2_slot::lifecycle::SlotLifecycle>,
     /// `routing.json` as loaded.
@@ -737,48 +735,25 @@ impl InstallOps for HostInstallOps {
         desired: &'a Value,
         run: BoxFut<'a, Value>,
     ) -> BoxFut<'a, Value> {
-        // `withCragRuntimeAdmission(desired, projectRoot, { routing, install: true }, run)`
-        // (kernel-install.mjs:946 → slot-runtime-admission.mjs:16): only a desired CRAG data
-        // plane goes through the subscription, so a switch back to wrap is not seat-checked.
-        // The switch's own slot start / rollback restart re-enter this admission instead of
-        // being refused by it (`HostSubscription::with_runtime_admission`, CRAGFIX 12-12).
         Box::pin(async move {
-            match &self.deps.subscription {
-                Some(s) if self.deps.dataplane_of(desired) == "crag" => {
-                    s.with_runtime_admission(desired, true, self.bind, || run)
-                        .await
-                }
-                _ => run.await,
+            if self.deps.dataplane_of(desired) == "crag" {
+                return json!({"ok":false, "status":410, "code":"dataplane_retired"});
             }
+            run.await
         })
     }
     fn authorize_install<'a>(
         &'a self,
-        desired: &'a Value,
-        allow_legacy_reissue: bool,
+        _desired: &'a Value,
+        _allow_legacy_reissue: bool,
     ) -> Option<BoxFut<'a, Result<(), String>>> {
-        if !self.bind {
-            return None;
-        }
-        let s = self.deps.subscription.clone()?;
-        Some(Box::pin(async move {
-            s.authorize_install(desired, allow_legacy_reissue)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.code)
-        }))
+        Some(Box::pin(async { Err("kernel_install_retired".to_owned()) }))
     }
     fn release_stopped_binding<'a>(
         &'a self,
-        vm: &'a Value,
+        _vm: &'a Value,
     ) -> Option<BoxFut<'a, Result<Value, String>>> {
-        let s = self.deps.subscription.clone()?;
-        Some(Box::pin(async move {
-            s.release_stopped_binding::<fn() -> BoxFut<'static, bool>>(vm, None)
-                .await
-                .map(|r| json!({ "released": r.released, "stopped": r.stopped, "reclaim_supported": r.reclaim_supported, "reclaim_pending": r.reclaim_pending }))
-                .map_err(|e| e.code)
-        }))
+        None
     }
     fn watchdog_hold<'a>(&'a self, id: &'a str, owner: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move { self.deps.lifecycle.deps.watchdog.hold(id, owner) })
@@ -932,18 +907,14 @@ impl KernelSwitchRuntime for HostSwitchRuntime {
     fn restart_kernel<'a>(
         &'a self,
         saved: &'a JsObject,
-        bind_subscription: bool,
+        _bind_subscription: bool,
     ) -> vm2_slot::lifecycle::BoxFut<'a, KernelRestart> {
         Box::pin(async move {
             let v = val(saved);
-            let run = async { self.deps.kernel.restart(&v, 30_000, false).await };
-            let r = match &self.deps.subscription {
-                Some(s) => {
-                    s.with_runtime_admission(&v, false, bind_subscription, || run)
-                        .await
-                }
-                None => run.await,
-            };
+            if self.deps.dataplane_of(&v) == "crag" {
+                return (false, Some("dataplane_retired".to_owned()), None);
+            }
+            let r = self.deps.kernel.restart(&v, 30_000, false).await;
             (
                 r.get("ok") == Some(&Value::Bool(true)),
                 r.get("reason")
@@ -955,25 +926,13 @@ impl KernelSwitchRuntime for HostSwitchRuntime {
         })
     }
     fn release_supported(&self) -> bool {
-        self.deps.subscription.is_some()
+        false
     }
     fn release_stopped_binding<'a>(
         &'a self,
-        saved: &'a JsObject,
+        _saved: &'a JsObject,
     ) -> vm2_slot::lifecycle::BoxFut<'a, Result<ReleaseOutcome, String>> {
-        Box::pin(async move {
-            let Some(s) = &self.deps.subscription else {
-                return Ok(ReleaseOutcome::default());
-            };
-            s.release_stopped_binding::<fn() -> BoxFut<'static, bool>>(&val(saved), None)
-                .await
-                .map(|r| ReleaseOutcome {
-                    released: r.released,
-                    needs_stop: r.stopped,
-                    reclaim_pending: r.reclaim_pending,
-                })
-                .map_err(|e| e.code)
-        })
+        Box::pin(async { Ok(ReleaseOutcome::default()) })
     }
 }
 
@@ -1708,31 +1667,8 @@ impl KernelExecution for HostKernelExecution {
         })
     }
     fn refresh_cluster_slot<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value> {
-        // `refreshClusterSlotPayloads(projectRoot, [vm], { routing })` → its item
-        // (`refreshNodeSlotPayload`: a running slot under the CRAG runtime admission).
         Box::pin(async move {
-            let id = vm.get("id").cloned().unwrap_or(Value::Null);
-            let Some(node) = self.deps.seed_hosts.node.get() else {
-                return json!({ "id": id, "ok": false, "code": "node_not_ready", "error": "cluster node runtime is not attached" });
-            };
-            if node_id(vm).is_none() {
-                return json!({ "id": id, "ok": false, "code": "not_cluster_slot", "error": "不是集群槽" });
-            }
-            let rec = obj(vm);
-            let running = vm.get("status").and_then(Value::as_str) == Some("running");
-            match (&self.deps.subscription, running) {
-                (Some(s), true) => {
-                    let run = async { node.refresh_payload(&rec, true).await };
-                    let mut out = s.with_runtime_admission(vm, false, false, || run).await;
-                    // `{ id, node_id, ...result }`.
-                    if let Some(o) = out.as_object_mut() {
-                        o.entry("id").or_insert(id.clone());
-                        o.entry("node_id").or_insert(json!(node_id(vm)));
-                    }
-                    out
-                }
-                _ => node.refresh_payload(&rec, true).await,
-            }
+            json!({ "id": vm.get("id"), "ok": false, "code": "legacy_node_payload_retired" })
         })
     }
 }

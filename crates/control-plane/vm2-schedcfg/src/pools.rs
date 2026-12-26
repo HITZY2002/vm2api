@@ -668,6 +668,9 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_image_limit"] = n(value);
     }
+    if prop(src, "prefer_degraded_for_images") == Some(&Value::Bool(true)) {
+        result["prefer_degraded_for_images"] = Value::Bool(true);
+    }
     // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
     // Absent / invalid = off, which keeps the snapshot byte-identical to before.
     if let Some(value) = prop(src, "account_max_concurrency")
@@ -874,6 +877,7 @@ fn codex_daily_image_limit_survives_panel_normalization_and_snapshot_projection(
         let quota = normalize_openai_quota_policy(Some(&json!({"daily_image_limit":input})));
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_image_limit"), expected.as_ref());
+        assert_eq!(snapshot.get("prefer_degraded_for_images"), None);
     }
     // Per-slot 3-way override: 0 (unlimited) and positive integer both project; invalid is dropped.
     assert_eq!(
@@ -885,6 +889,14 @@ fn codex_daily_image_limit_survives_panel_normalization_and_snapshot_projection(
             &json!({"policy": {"quota": {"limit_5h": 0.9, "daily_image_limit": 15}}})
         ),
         Some(json!({"limit_5h": 0.9, "daily_image_limit": 15}))
+    );
+    assert_eq!(
+        codex_quota(&json!({"codex": {"quota": {"prefer_degraded_for_images": true}}})).get("prefer_degraded_for_images"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        codex_quota(&json!({"codex": {"quota": {"prefer_degraded_for_images": false}}})).get("prefer_degraded_for_images"),
+        None
     );
     assert_eq!(
         codex_window_override(&json!({"quota_override": {"daily_image_limit": -3}})),

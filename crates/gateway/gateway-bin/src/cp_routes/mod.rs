@@ -6,7 +6,6 @@
 //! `RoutingRuntime`, `PolicyStore`, and `JudgeHealth`.
 
 pub mod api_endpoints;
-pub mod artifacts;
 mod codex_batch;
 pub mod codex_catalog;
 pub mod codex_cred_runtime;
@@ -144,7 +143,6 @@ impl CpRoutesState {
 pub fn all_extra_routes() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let mut out = Vec::new();
     out.extend(vm_codex::handlers());
-    out.extend(artifacts::handlers());
     out.extend(api_endpoints::handlers());
     out.extend(codex_catalog::handlers());
     out.extend(jev_ops::handlers());

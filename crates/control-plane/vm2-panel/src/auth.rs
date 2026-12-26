@@ -46,8 +46,6 @@ pub struct AuthContext {
     pub user_id: Option<String>,
     /// `req.panelVmCreateQuota`.
     pub vm_create_quota: Option<f64>,
-    /// `req.panelBuyerOwner` (CRAG shop buyer sessions only).
-    pub buyer_owner: Option<String>,
     /// The panel token that authenticated this request (empty for keys).
     pub token: String,
 }
@@ -61,7 +59,6 @@ impl AuthContext {
             role: Some("admin".to_owned()),
             user_id: None,
             vm_create_quota: None,
-            buyer_owner: None,
             token: String::new(),
         }
     }
@@ -217,34 +214,6 @@ pub fn resolve_active_subject(
     })
 }
 
-/// `sessionBuyerOwner(session, record, configuredAdmin)`.
-pub fn session_buyer_owner(
-    session_user: &str,
-    buyer: Option<&Value>,
-    rec: Option<(&str, bool)>,
-    admin: &PanelAdmin,
-) -> Option<String> {
-    let buyer_obj = buyer.and_then(Value::as_object);
-    if let Some((id, enabled)) = rec {
-        if enabled && !id.is_empty() {
-            if let Some(Value::String(bid)) = buyer_obj.and_then(|b| b.get("id")) {
-                if bid == id {
-                    return Some(format!("panel:{id}"));
-                }
-            }
-        }
-        return None;
-    }
-    let configured = matches!(
-        buyer_obj.and_then(|b| b.get("configuredAdmin")),
-        Some(Value::Bool(true))
-    );
-    if configured && !admin.password.is_empty() && session_user == admin.username {
-        return Some(format!("configured-admin:{session_user}"));
-    }
-    None
-}
-
 // ------------------------------------------------------------------------------- responses
 
 /// Status of a rejected/expired 2FA sign-in challenge (`TwoFactorError(..., 401)` in panel-2fa.mjs).
@@ -343,20 +312,8 @@ fn rate_limited() -> Response {
 
 // ------------------------------------------------------------------------------- authenticate
 
-/// `requireAuthAsync` options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthMode {
-    Standard,
-    /// CRAG shop buyer: only panel sessions; `optional` = public catalogue fallback.
-    Buyer {
-        optional: bool,
-    },
-}
-
 pub enum AuthOutcome {
     Authenticated(AuthContext),
-    /// Optional buyer without a usable session: continue anonymously.
-    Anonymous,
     Rejected(Response),
 }
 
@@ -373,11 +330,8 @@ pub struct AuthRequest<'a> {
 pub async fn authenticate(
     state: &PanelState,
     req: &AuthRequest<'_>,
-    mode: AuthMode,
     now: i64,
 ) -> AuthOutcome {
-    let buyer_mode = matches!(mode, AuthMode::Buyer { .. });
-    let optional = matches!(mode, AuthMode::Buyer { optional: true });
     let presented_api_key = extract_api_key(req.headers, req.raw_url);
     let panel_token = extract_panel_token(req.headers);
     let token = if panel_token.is_empty() {
@@ -386,9 +340,6 @@ pub async fn authenticate(
         panel_token
     };
     if token.is_empty() {
-        if optional {
-            return AuthOutcome::Anonymous;
-        }
         return AuthOutcome::Rejected(missing_credentials());
     }
 
@@ -426,20 +377,7 @@ pub async fn authenticate(
                 &state.config.admin,
             );
             let Some(subject) = subject else {
-                if optional {
-                    return AuthOutcome::Anonymous;
-                }
                 return AuthOutcome::Rejected(invalid_credentials());
-            };
-            let buyer_owner = if buyer_mode {
-                session_buyer_owner(
-                    &session.user,
-                    session.buyer.as_ref(),
-                    rec.as_ref().map(|r| (r.id.as_str(), r.enabled)),
-                    &state.config.admin,
-                )
-            } else {
-                None
             };
             let scope = match state.resolve_role(&subject.role) {
                 PanelRole::Unknown => return AuthOutcome::Rejected(invalid_credentials()),
@@ -456,21 +394,10 @@ pub async fn authenticate(
                 role: Some(subject.role),
                 user_id: subject.user_id,
                 vm_create_quota: Some(subject.vm_create_quota),
-                buyer_owner,
                 token,
             });
         }
         Ok(None) => {}
-    }
-
-    if buyer_mode {
-        if optional {
-            return AuthOutcome::Anonymous;
-        }
-        return AuthOutcome::Rejected(crate::response::json(
-            StatusCode::FORBIDDEN,
-            &json!({ "ok": false, "error": { "code": "shop_login_required", "message": "Sign in to the panel to access CRAG shop" } }),
-        ));
     }
 
     if let Some(master) = state.config.api_key.as_deref() {
@@ -506,7 +433,6 @@ pub async fn authenticate(
             role: None,
             user_id: None,
             vm_create_quota: None,
-            buyer_owner: None,
             token: String::new(),
         }),
     }
@@ -1010,7 +936,7 @@ mod p0_auth_tests {
             .expect("insert user");
         }
 
-        async fn auth_request(&self, token: &str, mode: AuthMode) -> AuthOutcome {
+        async fn auth_request(&self, token: &str) -> AuthOutcome {
             let mut h = http::HeaderMap::new();
             h.insert("x-panel-token", http::HeaderValue::from_str(token).unwrap());
             let headers = NodeHeaders::from_header_map(&h);
@@ -1020,7 +946,7 @@ mod p0_auth_tests {
                 method: "GET",
                 path: "/api/panel/me",
             };
-            authenticate(&self.state, &req, mode, self.clock.load(Ordering::SeqCst)).await
+            authenticate(&self.state, &req, self.clock.load(Ordering::SeqCst)).await
         }
 
         fn reset_counts(&self) {
@@ -1067,7 +993,7 @@ mod p0_auth_tests {
             .await;
 
         fx.reset_counts();
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Authenticated(ctx) => {
                 assert_eq!(ctx.user.as_deref(), Some("alice"));
                 assert_eq!(ctx.role.as_deref(), Some("user"));
@@ -1081,19 +1007,6 @@ mod p0_auth_tests {
             (1, 0),
             "hot PG session auth must use 1 joined SELECT and 0 extra UserStore lookups"
         );
-
-        // 2. Buyer mode on regular user: still 1 SQL query and preserves buyer_owner.
-        fx.reset_counts();
-        match fx
-            .auth_request(&token, AuthMode::Buyer { optional: false })
-            .await
-        {
-            AuthOutcome::Authenticated(ctx) => {
-                assert_eq!(ctx.buyer_owner.as_deref(), Some("panel:u1"));
-            }
-            _ => panic!("expected buyer session to authenticate"),
-        }
-        assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
         // 3. Configured env admin (no row in users): still authenticates in 1 SQL query.
         let env_token = fx
@@ -1111,18 +1024,11 @@ mod p0_auth_tests {
             )
             .await;
         fx.reset_counts();
-        match fx
-            .auth_request(&env_token, AuthMode::Buyer { optional: false })
-            .await
-        {
+        match fx.auth_request(&env_token).await {
             AuthOutcome::Authenticated(ctx) => {
                 assert_eq!(ctx.user.as_deref(), Some("envadmin"));
                 assert_eq!(ctx.role.as_deref(), Some("admin"));
                 assert_eq!(ctx.user_id, None);
-                assert_eq!(
-                    ctx.buyer_owner.as_deref(),
-                    Some("configured-admin:envadmin")
-                );
             }
             _ => panic!("expected configured env admin to authenticate"),
         }
@@ -1136,7 +1042,7 @@ mod p0_auth_tests {
                 .unwrap();
         }
         fx.reset_counts();
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Authenticated(ctx) => {
                 assert_eq!(ctx.role.as_deref(), Some("admin"));
             }
@@ -1144,7 +1050,7 @@ mod p0_auth_tests {
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
 
-        // 5. Disabled user is rejected with 401 (optional buyer -> Anonymous) in 1 SQL query.
+        // Disabled users must be rejected even when they have a legacy session.
         {
             let c = fx.pool.get().await.unwrap();
             c.execute("UPDATE users SET status = 'disabled' WHERE id = 'u1'", &[])
@@ -1152,16 +1058,11 @@ mod p0_auth_tests {
                 .unwrap();
         }
         fx.reset_counts();
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
             _ => panic!("expected disabled user to be rejected with 401"),
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
-        assert!(matches!(
-            fx.auth_request(&token, AuthMode::Buyer { optional: true })
-                .await,
-            AuthOutcome::Anonymous
-        ));
 
         // 6. Username reuse: soft-delete u1, create new active u2 with username 'alice';
         // u1's old session (bound to u1) must be rejected with 401 in 1 SQL query.
@@ -1177,7 +1078,7 @@ mod p0_auth_tests {
         fx.insert_user("u2", "alice", "user", "active", 1, None)
             .await;
         fx.reset_counts();
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
             _ => panic!("expected reused-username old session to be rejected with 401"),
         }
@@ -1201,7 +1102,7 @@ mod p0_auth_tests {
         let t_renew = t0 + SESSION_TTL_MS / 2 + 60_000;
         fx.clock.store(t_renew, Ordering::SeqCst);
         fx.reset_counts();
-        match fx.auth_request(&token_u2, AuthMode::Standard).await {
+        match fx.auth_request(&token_u2).await {
             AuthOutcome::Authenticated(ctx) => assert_eq!(ctx.user_id.as_deref(), Some("u2")),
             _ => panic!("expected u2 session to renew and authenticate"),
         }
@@ -1214,7 +1115,7 @@ mod p0_auth_tests {
         // 8. Expiry: advancing clock past renewed exp_ms rejects with 401 and deletes session row.
         fx.clock
             .store(t_renew + SESSION_TTL_MS + 1_000, Ordering::SeqCst);
-        match fx.auth_request(&token_u2, AuthMode::Standard).await {
+        match fx.auth_request(&token_u2).await {
             AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
             _ => panic!("expected expired session to be rejected"),
         }
@@ -1238,12 +1139,12 @@ mod p0_auth_tests {
             .await;
         assert!(fx.state.sessions.revoke(&token_rev).await);
         fx.reset_counts();
-        match fx.auth_request(&token_rev, AuthMode::Standard).await {
+        match fx.auth_request(&token_rev).await {
             AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
             _ => panic!("expected revoked session to be rejected"),
         }
         assert_eq!((fx.sessions.take_reads(), fx.users.take_lookups()), (1, 0));
-        match fx.auth_request(&token_rev, AuthMode::Standard).await {
+        match fx.auth_request(&token_rev).await {
             AuthOutcome::Rejected(res) => assert_eq!(res.status(), StatusCode::UNAUTHORIZED),
             _ => panic!("expected neg-cached revoked session to be rejected"),
         }
@@ -1279,7 +1180,7 @@ mod p0_auth_tests {
         // and must NOT populate negative cache.
         fx.sessions.set_fail(true);
         fx.users.set_fail(true);
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Rejected(res) => {
                 assert_eq!(
                     res.status(),
@@ -1294,7 +1195,7 @@ mod p0_auth_tests {
         fx.sessions.set_fail(false);
         fx.users.set_fail(false);
         fx.reset_counts();
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Authenticated(ctx) => {
                 assert_eq!(ctx.user.as_deref(), Some("bob"));
                 assert_eq!(ctx.user_id.as_deref(), Some("u1"));
@@ -1321,7 +1222,7 @@ mod p0_auth_tests {
                 t0,
             )
             .await;
-        match fx.auth_request(&fb_token, AuthMode::Standard).await {
+        match fx.auth_request(&fb_token).await {
             AuthOutcome::Rejected(res) => {
                 assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR)
             }
@@ -1329,7 +1230,7 @@ mod p0_auth_tests {
         }
         fx.sessions.set_fail(false);
         fx.users.set_fail(false);
-        match fx.auth_request(&fb_token, AuthMode::Standard).await {
+        match fx.auth_request(&fb_token).await {
             AuthOutcome::Authenticated(ctx) => assert_eq!(ctx.user_id.as_deref(), Some("u1")),
             _ => panic!("expected fallback session to promote and authenticate on recovery"),
         }
@@ -1346,7 +1247,7 @@ mod p0_auth_tests {
             .await
             .unwrap();
         }
-        match fx.auth_request(&token, AuthMode::Standard).await {
+        match fx.auth_request(&token).await {
             AuthOutcome::Rejected(res) => {
                 assert_eq!(
                     res.status(),

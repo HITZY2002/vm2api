@@ -1023,40 +1023,18 @@ describe('VM account column kernel label', () => {
     expect(kpi).toMatch(/不可用\s+3/)
   })
 
-  const kernel = (over: Partial<Vm>) =>
-    cellOf(
-      withStorage(ALL_COLS, () => render(over)),
-      'account'
-    )
-
-  it.each(['wrap', 'cc'] as const)(
-    'names %s as the default kernel',
+  it.each(['wrap', 'cc', 'crag'] as const)(
+    'shows the environment and hides legacy private kernel %s',
     (dataplane) => {
-      expect(kernel({ resolved_dataplane: dataplane })).toContain('默认内核')
+      const text = textOf(withStorage(ALL_COLS, () => render({ resolved_dataplane: dataplane })))
+      expect(text).not.toContain('默认内核')
+      expect(text).not.toContain('crag')
     }
   )
 
-  it.each(['legacy', 'v2'] as const)('names CRAG %s as crag', (version) => {
-    const cell = kernel({
-      resolved_dataplane: 'crag',
-      resolved_crag_kernel_version: version,
-    })
-    expect(cell).toContain('crag')
-    expect(cell).not.toContain('默认内核')
-  })
-
-  it('uses the resolved route instead of the configured override', () => {
-    expect(kernel({ dataplane: 'wrap', resolved_dataplane: 'crag' })).toContain(
-      'crag'
-    )
-    expect(kernel({ dataplane: 'crag', resolved_dataplane: 'wrap' })).toContain(
-      '默认内核'
-    )
-  })
-
-  it('supports older responses without a resolved route', () => {
-    expect(kernel({ dataplane: 'crag' })).toContain('crag')
-    expect(kernel({})).toContain('默认内核')
+  it('labels a native Codex docker slot and its runtime independently', () => {
+    const text = textOf(withStorage(ALL_COLS, () => render({ id: 'gpt-slot-12', platform: 'openai', runtime_type: 'docker' })))
+    expect(text).toContain('Docker')
   })
 
   it('shows the platform mark, stable VM number, email and enrollment independently of the auth scheme', () => {
@@ -2445,7 +2423,8 @@ describe('VM list secondary info columns', () => {
     expect(cell('id')).toContain('Pro')
     expect(cell('id')).toContain('>account@example.com</button>')
     expect(cell('id')).toContain('>slot-alpha</span>')
-    expect(cell('account')).toContain('crag')
+    expect(cell('account')).toContain('历史配置')
+    expect(cell('account')).not.toContain('crag')
     expect(cell('account')).toContain('kvm')
     expect(cell('sched')).toContain('预热中')
     expect(cell('exit')).toContain('US-East-01')
@@ -3363,10 +3342,11 @@ describe('状态、额度与占位', () => {
           <OpenAiDegradationBadge vm={vm} compact={compact} />
         </TooltipProvider>
       )
-    const mainLabel = (markup: string) =>
-      markup.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
-    const text = (markup: string) => markup.replace(/<[^>]+>/g, '')
+    const mainLabel = (html: string) =>
+      html.match(/data-openai-degradation="[^"]*"[^>]*>([^<]*)/)?.[1]
+    const text = (html: string) => html.replace(/<[^>]+>/g, '')
 
+    const at = new Date().toISOString()
     const degradedCodex: Vm = {
       id: 'vm-cx-deg',
       platform: 'openai',
@@ -3374,7 +3354,13 @@ describe('状态、额度与占位', () => {
         status: 'degraded',
         consecutive_degraded: 2,
         degraded_threshold: 3,
-        last_probe_detail: '400/AUDIO_REJECT (120ms)',
+        last_probe_at: at,
+        detection_source: 'audio_probe',
+        last_probe_result: 'degraded',
+        last_model: 'test',
+        last_signals: {
+          audio_check: { at, model: 'test', result: 'degraded' },
+        },
       },
     }
     const normalCodex: Vm = {
@@ -3384,7 +3370,11 @@ describe('状态、额度与占位', () => {
         status: 'normal',
         consecutive_degraded: 0,
         degraded_threshold: 3,
-        last_probe_detail: '200/OK (240ms)',
+        last_probe_at: at,
+        detection_source: 'audio_probe',
+        last_probe_result: 'normal',
+        last_model: 'test',
+        last_signals: { audio_check: { at, model: 'test', result: 'normal' } },
       },
     }
     const unprobedCodex: Vm = {
@@ -3425,9 +3415,8 @@ describe('状态、额度与占位', () => {
     )
     expect(degHtml).toContain('focus-visible:ring-ring')
     expect(degHtml).not.toMatch(/focus-visible:ring-[a-z-]+\/\d+/)
-    // Item 2: Chinese main label and 「降智信号 x/3」, no English / ×N.
-    expect(mainLabel(degHtml)).toBe('降级')
-    expect(text(degHtml)).toContain('· 降智信号 2/3')
+    expect(mainLabel(degHtml)).toBe('音频拒绝')
+    expect(text(degHtml)).toContain('· 历史计数 2/3')
     expect(degHtml).not.toContain('×')
     expect(degHtml).not.toContain('>degraded')
 
@@ -3467,17 +3456,16 @@ describe('状态、额度与占位', () => {
     expect(mainLabel(resNormHtml)).toBe('受限')
     expect(resNormHtml).not.toContain('status-ok')
     expect(resNormHtml).not.toContain('正常')
-    expect(text(resNormHtml)).toContain('· 降智信号 0/3')
-    // Round 3 item 3: 「降智信号 」 is a separate span so the phone list can hide it.
+    expect(text(resNormHtml)).toContain('· 历史计数 0/3')
     expect(resNormHtml).toContain(
-      '<span data-count-prefix="">降智信号 </span>0/3'
+      '<span data-count-prefix="">历史计数 </span>0/3'
     )
     // Item 11: image key tag only when the field is explicitly true.
     expect(resNormHtml).not.toContain('生图可用')
     // Non-compact (detail page) spells out the cleared count; compact keeps it in the tooltip.
     expect(resNormHtml).not.toContain('计数已清零')
     expect(renderBadge(restrictedNormalCleared, false)).toContain(
-      '计数已清零，等待定时探针确认恢复'
+      '计数已清零，调度限制待人工复核'
     )
     const restrictedNoField = renderBadge({
       ...restrictedNormalCleared,
@@ -3490,23 +3478,23 @@ describe('状态、额度与占位', () => {
 
     const okHtml = renderBadge(normalCodex)
     expect(okHtml).toContain('data-openai-degradation="normal"')
-    expect(mainLabel(okHtml)).toBe('正常')
-    expect(okHtml).not.toContain('降智信号')
+    expect(mainLabel(okHtml)).toBe('音频已接受')
+    expect(okHtml).not.toContain('历史计数')
 
     // Item 7: unprobed Codex slots show a gray 「模型未探测」 (distinct from quota 「额度未探测」).
     for (const vm of [unprobedCodex, unknownCodex]) {
-      const badge = renderBadge(vm)
-      expect(badge).toContain('data-openai-degradation="unknown"')
-      expect(mainLabel(badge)).toBe('模型未探测')
+      const html = renderBadge(vm)
+      expect(html).toContain('data-openai-degradation="unknown"')
+      expect(mainLabel(html)).toBe('模型未探测')
     }
     // Round 3 item 2: the shared label is 「模型未探测」 and the tooltip doesn't double the prefix.
     expect(DEGRADATION_LABEL.unknown).toBe('模型未探测')
     const unknownTip = degradationTooltip(unknownCodex.openai_degradation)
     expect(unknownTip.split('\n')[0]).toBe(
-      '模型未探测（unknown）：尚未完成有效降级探测'
+      '模型未探测（unknown） · 尚未完成有效降级探测'
     )
     expect(degradationTooltip(null)).toBe(
-      '模型未探测：尚未执行 OpenAI 降级探测'
+      '模型未探测 · 尚未执行 OpenAI 降级探测'
     )
     expect(unknownTip + degradationTooltip(null)).not.toContain('模型模型')
     // Claude and Gemini never show a degradation badge.
@@ -3518,7 +3506,7 @@ describe('状态、额度与占位', () => {
       <Table vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]} />
     )
     const platformCell = (id: string) => cellOf(table, 'fable', id)
-    expect(textOf(platformCell('vm-cx-deg'))).toMatch(/降智信号\s*2\/3/)
+    expect(textOf(platformCell('vm-cx-deg'))).toMatch(/历史计数\s*2\/3/)
     expect(platformCell('vm-cx-ok')).toContain(
       'data-openai-degradation="normal"'
     )
@@ -3534,6 +3522,9 @@ describe('状态、额度与占位', () => {
         status: 'degraded',
         consecutive_degraded: 3,
         restricted: true,
+        restricted_reason: 'openai_quality_rest',
+        automatic_rest: true,
+        last_signals: { quality: { confirmations: 1 } },
         degraded_threshold: 3,
         image_key_available: true,
         scheduled_eligible: true,
@@ -3541,10 +3532,10 @@ describe('状态、额度与占位', () => {
       },
       now
     )
-    expect(restrictedTip.split('\n')[0]).toContain('受限（restricted）')
-    expect(restrictedTip).toContain('降智信号 3/3')
+    expect(restrictedTip.split('\n')[0]).toContain('自动静置')
+    expect(restrictedTip).toContain('恢复确认 1/2')
     expect(restrictedTip).toContain('生图专属密钥仍可用')
-    expect(restrictedTip).toContain('下次定时检测：12 分钟后')
+    expect(restrictedTip).toContain('最早 12 分钟后复核')
     expect(restrictedTip).not.toContain('需手动恢复')
     expect(restrictedTip).not.toContain('计数已清零')
 
@@ -3559,11 +3550,10 @@ describe('状态、额度与占位', () => {
       },
       now
     )
-    expect(clearedTip.split('\n')[0]).toBe(
-      '受限（restricted）；最近探测：正常（normal）'
-    )
+    expect(clearedTip.split('\n')[0]).toBe('受限 · 常规密钥不调度')
     expect(clearedTip).not.toMatch(/^正常/)
-    expect(clearedTip).toContain('计数已清零，等待定时探针确认恢复')
+    expect(clearedTip).toContain('仅手动恢复，不参加自动复核')
+    expect(clearedTip).not.toContain('5 分钟后')
     // Item 11: missing image_key_available must not claim the key works.
     expect(clearedTip).not.toContain('生图专属密钥仍可用')
     expect(clearedTip).toContain('生图可用性未知')
@@ -3577,13 +3567,14 @@ describe('状态、额度与占位', () => {
       },
       now
     )
-    expect(normalTip.split('\n')[0]).toMatch(/^正常（normal）/)
-    expect(normalTip).toContain('降智信号 0/3')
-    expect(normalTip).toContain('下次定时检测：仅手动')
+    expect(normalTip.split('\n')[0]).toBe('历史记录待确认 · unknown')
+    expect(normalTip).not.toContain('历史计数 0/3')
+    expect(normalTip).toContain('当前不参与自动复核')
     expect(normalTip).not.toContain('生图')
   })
 
   it('OpenAI 的降级徽章和原因都在「模型降级」列，调度列不再出现，手动关掉的也不变淡', () => {
+    const at = new Date().toISOString()
     const vm: Vm = {
       id: 'vm-cx-sched',
       platform: 'openai',
@@ -3594,7 +3585,13 @@ describe('状态、额度与占位', () => {
         status: 'degraded',
         consecutive_degraded: 1,
         degraded_threshold: 3,
+        last_probe_at: at,
         detection_source: 'audio_probe',
+        last_probe_result: 'degraded',
+        last_model: 'test',
+        last_signals: {
+          audio_check: { at, model: 'test', result: 'degraded' },
+        },
         last_probe_detail: '400/AUDIO_REJECT (120ms)',
       },
     }
@@ -3656,10 +3653,19 @@ describe('状态、额度与占位', () => {
     )?.[1]
     expect(why).toBeTruthy()
     expect(textOf(cellOf(cooled, 'sched', cooling.id))).not.toContain(why!)
-    // 抽屉里写全信号数和生图密钥。
-    const drawer = textOf(html(<Drawer vm={off} />))
-    expect(drawer).toContain('3/3')
-    expect(drawer).toContain('生图')
+    // 普通成员无权查看复核详情。旧版计数不能冒充三次有效指纹采样。
+    expect(textOf(html(<Drawer vm={off} />))).not.toContain('复核依据')
+    perms.admin = true
+    try {
+      const drawer = textOf(html(<Drawer vm={off} />))
+      expect(drawer).toContain('复核依据')
+      expect(drawer).toContain('仅手动恢复')
+      expect(drawer).toContain('生图专属密钥仍可用')
+      expect(drawer).toMatch(/历史计数\s+3\/3/)
+      expect(drawer).not.toContain('3/3 有效')
+    } finally {
+      perms.admin = false
+    }
 
     expect(
       cellOf(
@@ -3688,7 +3694,8 @@ describe('状态、额度与占位', () => {
       },
     }
     const banner = textOf(html(<Drawer vm={vm} />))
-    expect(banner).toContain('受限：模型降级')
+    expect(banner).toContain('受限：常规密钥受限')
+    expect(banner).not.toContain('定时检测测到正常会自动解除')
     expect(banner).not.toContain('额度限制')
   })
 

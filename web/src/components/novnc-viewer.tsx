@@ -299,7 +299,8 @@ export function NoVncViewer({
           if (disposed) return
           const url = new URL(apiBase() || window.location.origin)
           url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-          url.pathname = socketPath
+          const prefix = url.pathname.replace(/\/$/, '')
+          url.pathname = `${prefix}${socketPath}`
           url.search = new URLSearchParams({ ticket }).toString()
           rfb = new RFB(host, url.toString(), {
             shared: true,

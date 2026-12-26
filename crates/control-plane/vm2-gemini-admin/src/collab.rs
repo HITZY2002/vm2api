@@ -352,22 +352,6 @@ pub struct NoSlotSync;
 
 impl SlotSync for NoSlotSync {}
 
-/// The Gemini CRAG subscription (`cragSubscription`, gemini/subscription.mjs) as the panel and the
-/// background jobs drive it. Implemented by [`crate::subscription`]; `None` in the deps = Node
-/// without a subscription (`license_unconfigured`).
-#[async_trait]
-pub trait GeminiSubscriptionApi: Send + Sync {
-    /// `ensureEnvironmentSeat(id, { env }).catch(() => ({ bound: false })).bound`.
-    async fn ensure_environment_seat(&self, env_id: &str, env: &Value) -> bool;
-    /// `releaseEnvironment(id, { ignoreMissing, deferOnFailure })`.
-    async fn release_environment(
-        &self,
-        env_id: &str,
-        ignore_missing: bool,
-        defer_on_failure: bool,
-    ) -> Result<Value, crate::error::PanelError>;
-}
-
 /// `syncDiscoveredAgySlotModels(env)` (routes.mjs:3658-3677: grows the model policy, G2).
 pub trait CatalogSync: Send + Sync {
     fn sync_discovered_models(&self, _env: &Value) {}

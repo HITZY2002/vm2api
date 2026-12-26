@@ -1,9 +1,5 @@
-//! I1b: the slot-side port implementations of vm2-hostports (I2) and the CRAG / kernel services
-//! of vm2-crag + vm2-kernelops (S8 / S6c), assembled once per process.
-//!
-//! [`HostPlane`] is built right after the slot lifecycle exists (the subscription host reads the
-//! lifecycle's registry, the lifecycle's runtime reads the subscription — the cycle is closed by
-//! the late cells in [`crate::cp_wire::slotexec`]).
+//! Local slot host services for the Docker App Server deployment.
+//! The control plane has no subscription, package installer or remote grant service.
 //!
 //! Stores: the AFO backend-mode and supplier-tag stores persist through one `PgSettingsKv`
 //! (H-1): read once here, `reload()` when a standby becomes the leader, `flush()` before the lock
@@ -11,17 +7,15 @@
 
 use crate::cp_wire::telemetry::WorkerHealthCache;
 use scheduler_core::SchedulerEngine;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use vm2_core::EnvMap;
 use vm2_crag::license::slot::{FsLicense, FsLicenseConfig};
 use vm2_crag::package::{FsPackageTrust, PackageEnv};
-use vm2_crag::subscription::HostSubscription;
 use vm2_hostports::host::DockerHosts;
 use vm2_hostports::kernel::{KernelHooks, KernelSupervisor};
 use vm2_hostports::stores::{AfoBackendModeStore, SupplierTagStore};
-use vm2_kernelops::installer::{SharedRouting, SlotKernelInstaller};
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::from_serde;
 
@@ -33,10 +27,7 @@ pub struct HostPlane {
     pub tags: Arc<SupplierTagStore>,
     pub package: Arc<FsPackageTrust>,
     pub license: Arc<FsLicense>,
-    pub catalog: vm2_crag::kernel_catalog::CatalogEnv,
     pub wrap: vm2_kernelops::wrap::WrapFiles,
-    pub kvm: Arc<vm2_crag::kvm::KvmProjection>,
-    pub subscription: Arc<HostSubscription>,
     pub supervisor: Arc<KernelSupervisor>,
     /// PR #4294 Codex kernel supervisor (ABI 2 shared / ABI 1 per-slot) for clean delegation on
     /// Codex slots without touching Claude's `KernelSupervisor`.
@@ -44,16 +35,12 @@ pub struct HostPlane {
     pub kvm_probe: Arc<vm2_hostports::create_env::LocalKvmProbe>,
     pub exec: Arc<vm2_hostports::execution::HostKernelExecution>,
     pub exec_deps: Arc<vm2_hostports::execution::ExecDeps>,
-    pub installer: Arc<SlotKernelInstaller>,
-    pub kernel_routing: Arc<SharedRouting>,
     pub official_cc_jobs: Arc<vm2_slot::official_cc::OfficialCcJobs>,
-    pub remote_grant: Arc<vm2_kernelops::remote_grant::ClusterRemoteGrant>,
     pub desktop: Arc<vm2_hostports::desktop::SlotDesktop>,
     pub node_boot: Arc<vm2_hostports::node_boot::HostNodeBootEnv>,
     /// Cluster-node slot runtime populated by [`attach`] and shared with `HostCredentialsService`
     /// for remote RFPUB / custom-erofs KVM credential projection and wiping.
     pub node_runtime: OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
-    pub fetch: Arc<dyn vm2_crag::fetch::Fetch>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub project_root: PathBuf,
     pub env: vm2_slot::env::SlotEnv,
@@ -69,14 +56,13 @@ pub struct HostPlane {
 impl HostPlane {
     /// P6's store-backed / slot-side halves (`desktop` + `kvm` attached).
     pub fn p6(&self) -> vm2_hostports::p6::P6Host {
-        let root = self.project_root.clone();
         vm2_hostports::p6::P6Host {
             afo: self.afo.clone(),
             tags: self.tags.clone(),
             desktop: Some(self.desktop.clone()),
             kvm: Some(self.kvm_probe.clone()),
-            crag_supported: crag_supported(&self.package),
-            crag_debian13_assets: Arc::new(move || crag_debian13_assets(&root)),
+            crag_supported: false,
+            crag_debian13_assets: Arc::new(|| false),
             routing: self.routing.clone(),
         }
     }
@@ -101,18 +87,6 @@ impl HostPlane {
             kv.flush().await;
         }
     }
-}
-
-pub fn crag_supported(package: &FsPackageTrust) -> bool {
-    cfg!(target_os = "linux") && matches!(package.env().host_arch.as_str(), "amd64" | "arm64")
-}
-
-/// `hasCragDebian13ErofsAssets(projectRoot)`.
-pub fn crag_debian13_assets(root: &Path) -> bool {
-    let dir = root.join("share/os/crag-debian13");
-    ["rootfs.erofs", "vmlinuz", "initrd.img"]
-        .iter()
-        .all(|f| dir.join(f).is_file())
 }
 
 fn env_str(env: &EnvMap, k: &str) -> String {
@@ -144,9 +118,6 @@ fn now_ms() -> i64 {
 
 /// `routing.json` as the slot side reads it (`resolveSlotRouting`).
 pub type RoutingFn = Arc<dyn Fn() -> Value + Send + Sync>;
-
-/// Routing patch persister (`persistRoutingPatch(patch)`).
-pub type PersistPatchFn = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
 
 /// The kernel supervisor's slot-side hooks (vm2-hostports README §5).
 pub struct SupervisorHooks {
@@ -244,7 +215,6 @@ pub struct HostInputs<'a> {
     pub store: &'a vm2_store::Store,
     pub plane: &'a crate::cp_wire::slots::SlotPlane,
     pub routing: RoutingFn,
-    pub routing_file: PathBuf,
     /// Shared embedded scheduler engine (drain waits, health resets).
     pub sched: Arc<SchedulerEngine>,
     /// Shared worker health cache (`reset_slot_health` → `WorkerHealthCache::forget`).
@@ -253,8 +223,6 @@ pub struct HostInputs<'a> {
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
     /// Live `getModelPolicy().models` for every kernel.json write.
     pub model_policy_models: vm2_hostports::execution::ModelPolicyModels,
-    /// Optional `persistRoutingPatch(patch)` hook routed through `RoutingRuntime`.
-    pub persist_patch: Option<PersistPatchFn>,
     /// Optional callback fired whenever supplier tags change.
     pub tags_on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -327,7 +295,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
     ));
     let tags = Arc::new(SupplierTagStore::new(kv_dyn, i.tags_on_change, now.clone()));
 
-    // 2. CRAG package trust, license layer, catalog, wrap files.
+    // Shared host interfaces still require the filesystem trust checks for old records.
     let pkg_env = package_env(env, &root);
     let package = Arc::new(FsPackageTrust::new(pkg_env.clone()));
     let records = plane.vm_store.clone();
@@ -364,20 +332,15 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         now_ms,
     };
 
-    // 3. CRAG guest transport, KVM projection, runtime inventory, readiness.
+    // Common host interfaces for legacy record inspection.
     let transport = Arc::new(vm2_hostports::crag::HostGuestTransport {
         docker: docker.clone(),
         project_root: root.clone(),
     });
-    let scripts = match vm2_crag::kvm::GuestScripts::load(&root) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "[crag] docker/kin-kvm/guest scripts missing; KVM CRAG projection refuses");
-            vm2_crag::kvm::GuestScripts {
-                subscription: String::new(),
-                license: String::new(),
-            }
-        }
+    // No guest projection scripts ship with the local Docker profile.
+    let scripts = vm2_crag::kvm::GuestScripts {
+        subscription: String::new(),
+        license: String::new(),
     };
     let mut kvm = vm2_crag::kvm::KvmProjection::new(
         &root,
@@ -390,36 +353,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         vm2_slot::kind::is_custom_kvm_mode(&from_serde(vm), &Default::default(), &kvm_env)
     });
     let kvm = Arc::new(kvm);
-    let run_root = env_str(env, "KIN_SLOT_RUN_ROOT");
-    let mgr = plane.cluster.clone();
-    let lic_check = license.clone();
-    let kernel_health = Arc::new(vm2_kernelops::kernel_health::SlotKernelHealth {
-        project_root: root.clone(),
-        list: list_vms.clone(),
-        routing: routing.clone(),
-        run_root: run_root.clone(),
-        relay_paths: Some(Arc::new(move |node: &str, vm: &str| {
-            Some(mgr.slot_relay_paths(node, vm))
-        })),
-        check: Arc::new(move |vm: &Value| {
-            let mut v = vm.clone();
-            v["dataplane"] = json!("crag");
-            v["crag_kernel_version"] = json!("v2");
-            lic_check.check_license(&v, "crag", true)
-        }),
-        linux: cfg!(target_os = "linux"),
-        now_ms: Arc::new(vm2_jscompat::time::now_millis),
-    });
-    let inventory = Arc::new(vm2_crag::inventory::RuntimeInventory::new(
-        Arc::new(vm2_hostports::crag::HostInventoryProbe {
-            docker: docker.clone(),
-            kernel: kernel_health.clone(),
-            run_root: run_root.clone(),
-        }),
-        license.clone() as Arc<dyn vm2_crag::license::LicenseBackend>,
-        host_env.clone(),
-    ));
-    let kin_data_dir = opt_path(env, "KIN_DATA_DIR");
     let node_kvm = Arc::new(vm2_hostports::node_boot::NodeKvmLicensePublisher {
         project_root: root.clone(),
         projection: kvm.clone(),
@@ -427,59 +360,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         guest: transport.clone() as Arc<dyn vm2_crag::kvm::GuestTransport>,
         state: Arc::new(vm2_hostports::node_boot::NodeLicensePublishing::default()),
     });
-    let sub_host = Arc::new(vm2_kernelops::subhost::SlotSubscriptionHost {
-        project_root: root.clone(),
-        registry: Arc::new(vm2_kernelops::subhost::LifecycleRegistry(
-            plane.lifecycle.clone(),
-        )),
-        routing: routing.clone(),
-        trust: Arc::new(vm2_kernelops::subhost::FsTrust {
-            license: license.clone(),
-            package: package.clone(),
-        }),
-        kvm: kvm.clone(),
-        inventory: Some(inventory),
-        cluster: Some(Arc::new(
-            vm2_kernelops::cluster_publish::ClusterSubscriptionPublisher::new(
-                Arc::new(vm2_kernelops::remote_grant::ManagerSessions {
-                    mgr: plane.cluster.clone(),
-                    env: senv.clone(),
-                }),
-                license.clone(),
-            ),
-        )),
-        node_kvm: Some(node_kvm.clone()),
-        docker: Arc::new(vm2_hostports::readiness::HostReadiness {
-            docker: docker.clone(),
-        }),
-        public_dir: vm2_kernelops::subhost::public_directory(&root, kin_data_dir.as_deref()),
-        linux: cfg!(target_os = "linux"),
-        slot_env: senv.clone(),
-    });
-    let origin = env
-        .get("VM2API_CRAG_AUTHORITY_ORIGIN")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(vm2_crag::authority::AUTHORITY)
-        .to_owned();
-    let subscription =
-        vm2_kernelops::subhost::build_host_subscription(vm2_kernelops::subhost::HostParts {
-            project_root: root.clone(),
-            kin_data_dir: kin_data_dir.clone(),
-            origin,
-            sources: vm2_crag::host_id::IdentitySources::system(),
-            env: host_env.clone(),
-            fetch: fetch.clone(),
-            host: sub_host,
-            license: license.clone() as Arc<dyn vm2_crag::license::LicenseBackend>,
-        })
-        .unwrap_or_else(|e| {
-            panic!(
-                "kin-gateway: CRAG host subscription could not be built ({}: {})",
-                e.code, e.message
-            )
-        });
-
     // 4. Kernel supervisor (restartRustKernel) on the slot's own host.
     let hooks = Arc::new(SupervisorHooks {
         project_root: root.clone(),
@@ -511,7 +391,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         vm2_hostports::host::SlotDocker::Local(plane.engine.clone()),
     ));
 
-    // 5. Kernel execution (S6c) and the installer.
+    // Slot execution. This image cannot install or switch an upstream kernel.
     let lifecycle = plane.lifecycle.clone();
     let sched = i.sched.clone();
     let sched2 = i.sched.clone();
@@ -565,7 +445,6 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         wrap: wrap.clone(),
         package: package.clone(),
         license: license.clone(),
-        subscription: Some(subscription.clone()),
         lifecycle: lifecycle.clone(),
         routing: routing.clone(),
         wait_drain: Arc::new(move |id: String| {
@@ -587,123 +466,18 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         telemetry_hooks,
         official_cc_hooks: Arc::new(OnceLock::new()),
     });
-    let registry = vm2_kernelops::install::InstallRegistry::new();
-    let installer_cell: Arc<OnceLock<Arc<SlotKernelInstaller>>> = Arc::new(OnceLock::new());
-    let cell = installer_cell.clone();
-    let install_fn: vm2_hostports::execution::InstallFn = Arc::new(move |targets: Vec<Value>| {
-        let cell = cell.clone();
-        Box::pin(async move {
-            match cell.get() {
-                Some(ki) => {
-                    vm2_panel::p8::wiring::KernelInstaller::install(
-                        ki.as_ref(),
-                        targets,
-                        false,
-                        false,
-                    )
-                    .await
-                }
-                None => json!({ "ok": false, "code": "kernel_installer_unavailable" }),
-            }
-        })
-    });
-    let cell = installer_cell.clone();
-    let kernel_sync: vm2_hostports::execution::KernelSyncFn =
-        Arc::new(move |ids: Vec<String>, routing_cfg: Value| {
-            let cell = cell.clone();
-            Box::pin(async move {
-                match cell.get() {
-                    Some(ki) => {
-                        vm2_panel::p8::wiring::KernelInstaller::sync(
-                            ki.as_ref(),
-                            &json!({ "ids": ids, "routingConfig": routing_cfg }),
-                        )
-                        .await
-                    }
-                    None => json!({ "ok": false, "code": "kernel_installer_unavailable" }),
-                }
-            })
-        });
     let dataplane_ops = Arc::new(vm2_hostports::execution::HostDataplaneOps {
         deps: exec_deps.clone(),
-        kernel_sync: Some(kernel_sync),
+        kernel_sync: None,
     });
     let exec = Arc::new(vm2_hostports::execution::HostKernelExecution {
         deps: exec_deps.clone(),
         fleet: Arc::new(vm2_hostports::execution::HostFleetOps {
             deps: exec_deps.clone(),
-            installer: Some(install_fn),
+            installer: None,
         }),
         dataplane: dataplane_ops.clone(),
     });
-    let routing_file = i.routing_file.clone();
-    let kernel_routing = Arc::new(SharedRouting {
-        cur: parking_lot::RwLock::new(routing()),
-        persist: match i.persist_patch.clone() {
-            Some(persist) => persist,
-            None => Arc::new(move |patch: &Value| {
-                let mut doc = std::fs::read_to_string(&routing_file)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| serde_json::json!({}));
-                if let (Some(d), Some(p)) = (doc.as_object_mut(), patch.as_object()) {
-                    for (k, v) in p {
-                        d.insert(k.clone(), v.clone());
-                    }
-                }
-                write_routing(&routing_file, &doc)
-            }),
-        },
-    });
-    let token = env
-        .get("GITHUB_TOKEN")
-        .or_else(|| env.get("VM2API_GITHUB_TOKEN"))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    let official_routing = routing.clone();
-    let installer = Arc::new(SlotKernelInstaller {
-        lifecycle: lifecycle.clone(),
-        installer: Arc::new(vm2_kernelops::install::Installer::new(
-            lifecycle.clone(),
-            registry.clone(),
-        )),
-        registry: registry.clone(),
-        pull: Arc::new(vm2_kernelops::release::PullEnv {
-            project_root: root.clone(),
-            package: FsPackageTrust::new(pkg_env.clone()),
-            crag_v2_root: pkg_env.crag_v2_root.clone(),
-            wrap_cli_root: catalog.wrap_cli_root.clone(),
-            kernel_bin: catalog.kernel_bin.clone(),
-            registry: registry.clone(),
-            now_ms,
-            uuid: Arc::new(vm2_slot::lifecycle::power::uuid_v4),
-        }),
-        release: vm2_kernelops::release::ReleaseSource::github(fetch.clone(), token),
-        wrap: wrap.clone(),
-        dataplane: Arc::new(vm2_kernelops::dataplane::DataplaneSwitch {
-            lifecycle: lifecycle.clone(),
-            routing: kernel_routing.clone(),
-            ops: dataplane_ops,
-            batch_lock: tokio::sync::Mutex::new(()),
-        }),
-        routing: kernel_routing.clone(),
-        exec: exec.clone(),
-        official_cc_config: Arc::new(move || {
-            official_routing()
-                .get("official_cc")
-                .cloned()
-                .unwrap_or_else(|| json!({}))
-        }),
-    });
-    let _ = installer_cell.set(installer.clone());
-    let remote_grant = Arc::new(vm2_kernelops::remote_grant::ClusterRemoteGrant::new(
-        Arc::new(vm2_kernelops::remote_grant::ManagerSessions {
-            mgr: plane.cluster.clone(),
-            env: senv.clone(),
-        }),
-    ));
 
     // 6. Desktop companion (P2 / P6) and the node boot environment (S10b).
     let desktop = Arc::new(vm2_hostports::desktop::SlotDesktop::new(
@@ -724,7 +498,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         wrap: wrap.clone(),
         package: package.clone(),
         license: license.clone(),
-        remote_grant: Some(remote_grant.clone() as vm2_hostports::node_boot::RemoteGrantFn),
+        remote_grant: None,
         node_kvm,
         egress_bin,
         pool_config: None,
@@ -754,23 +528,16 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         tags,
         package,
         license,
-        catalog,
         wrap,
-        kvm,
-        subscription,
         supervisor,
         codex_supervisor: i.codex_supervisor,
         kvm_probe,
         exec,
         exec_deps,
-        installer,
-        kernel_routing,
         official_cc_jobs: Arc::new(Default::default()),
-        remote_grant,
         desktop,
         node_boot,
         node_runtime: OnceLock::new(),
-        fetch,
         routing,
         project_root: root,
         env: senv,

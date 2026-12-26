@@ -13,7 +13,7 @@
 //! * "not found" is only an Engine 404 that names the object (vm2-slot's Engine client);
 //! * a runner is (re)created only through `runner_image::resolve_runner_image`; an unpinned KVM
 //!   container is never recreated because the image changed;
-//! * a CRAG seat is reclaimed only after a confirmed destroy.
+//! * shared state is released only after a confirmed destroy.
 
 pub mod console;
 pub mod crag;
@@ -32,7 +32,6 @@ pub mod node_console;
 pub mod official_cc;
 pub mod p6;
 pub mod package_exit;
-pub mod readiness;
 pub mod rollback;
 pub mod seed;
 pub mod settings;

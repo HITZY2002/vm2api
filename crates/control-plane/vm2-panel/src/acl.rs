@@ -8,7 +8,6 @@
 //! endpoint (plus edge paths) x methods x roles.
 
 use crate::jscompat_local::js_trim;
-use crate::shop_route::{crag_shop_route, gemini_crag_shop_route};
 use regex::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
@@ -36,7 +35,6 @@ pub const PANEL_VIEWS: &[&str] = &[
     "users",
     "wrap",
     "billing",
-    "crag-subscription",
     "machines",
 ];
 
@@ -50,7 +48,6 @@ const USER_VIEWS: &[&str] = &[
     "billing",
     "logs",
     "statistics",
-    "crag-subscription",
 ];
 const SUPER_VIEWS: &[&str] = &[
     "overview",
@@ -59,7 +56,6 @@ const SUPER_VIEWS: &[&str] = &[
     "statistics",
     "vm",
     "specs",
-    "crag-subscription",
 ];
 
 const USER_CAPS: &[&str] = &[
@@ -449,14 +445,6 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
     let m = normalize_method(method);
     let m = m.as_str();
     let p = path;
-
-    let shop_route = crag_shop_route(m, p).or_else(|| gemini_crag_shop_route(m, p));
-    if shop_route == Some("apply-renewal") {
-        return AclDecision::deny(r, "Forbidden");
-    }
-    if shop_route.is_some() {
-        return AclDecision::allow(r);
-    }
 
     if RE_MIGRATION.is_match(p) {
         return AclDecision::deny(r, MSG_MIGRATION);

@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { meQueryOptions } from '@/features/auth/queries'
 
 export function GeminiMaintenanceLink() {
@@ -10,15 +9,14 @@ export function GeminiMaintenanceLink() {
       {me.data?.role === 'admin' ? (
         <Link
           to='/settings/$tab'
-          params={{ tab: 'google-host' }}
-          hash={GEMINI_MAINTENANCE_SECTION_ID}
+          params={{ tab: 'gemini-config' }}
           className='text-primary underline underline-offset-4'
         >
-          设置 › Google › 宿主
+          查看 Gemini 配置
         </Link>
       ) : (
         <span className='text-muted-foreground'>
-          请管理员到「设置 › Google › 宿主」处理。
+          请联系管理员检查服务状态。
         </span>
       )}
     </span>

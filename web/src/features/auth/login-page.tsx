@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { ApiError, loginRequest, loginTotpRequest } from '@/lib/api'
 import { resetPanelQuerySession } from '@/lib/query-session'
 import { apiBase, sameOriginPanel, setApiBase } from '@/lib/session'
+import { pendingPanelChallenge, setPanelChallenge } from '@/lib/sub2api-sso'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -37,7 +38,8 @@ export function LoginPage() {
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
   // 两步验证：密码通过后留在本页输验证码，密码不再重发。
-  const [challenge, setChallenge] = useState('')
+  const [challenge, setChallenge] = useState(pendingPanelChallenge)
+  useEffect(() => { setPanelChallenge('') }, [])
   const [code, setCode] = useState('')
   const [recoveryMode, setRecoveryMode] = useState(false)
   const hideBase = sameOriginPanel()
@@ -207,12 +209,6 @@ export function LoginPage() {
                 </Link>
                 。
               </p>
-              <Link
-                to='/crag-purchase'
-                className='mt-3 inline-block text-sm underline underline-offset-4'
-              >
-                免登录购买 CRAG 订阅
-              </Link>
             </>
           )}
 

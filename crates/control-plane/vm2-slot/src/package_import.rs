@@ -1224,6 +1224,52 @@ fn classify_platform(v: Option<&JsValue>) -> Option<String> {
     }
 }
 
+/// Validate every location used by supported package versions before normalization.
+pub fn parse_panel_package(
+    doc: &JsValue,
+    force_stateless: bool,
+    ignore_proxy: bool,
+    now_ms: i64,
+    native_only: bool,
+) -> Result<PackageSpec, PkgError> {
+    if native_only {
+        for item in [Some(doc), doc.get("vm"), doc.get("environment")].into_iter().flatten() {
+            if item.get("node_id").is_some_and(JsValue::truthy) {
+                return Err(fail("native_local_required", "账号包不能指向远端节点"));
+            }
+            let nested = item.get("runtime");
+            for rt in [item.get("runtime_type"), nested.and_then(|r| r.get("type")),
+                       nested.filter(|v| !v.is_null() && v.as_object().is_none())].into_iter().flatten() {
+                if !rt.is_null() && rt.as_str().is_none_or(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("docker")) {
+                    return Err(fail("native_docker_required", "请将账号包的运行形态统一为 Docker"));
+                }
+            }
+            if ["dataplane", "crag_kernel_version"].iter().any(|k| item.get(k).is_some_and(JsValue::truthy)) {
+                return Err(fail("dataplane_retired", "账号包包含已停用的推理组件"));
+            }
+        }
+        if let Some(accounts) = doc.get("credential").and_then(|v| v.get("accounts"))
+            && !matches!(accounts, JsValue::Array(items) if items.len() == 1) {
+            return Err(fail("native_single_account_required", "每个 Docker 容器只能导入一个 Codex 账号"));
+        }
+    }
+    let spec = parse_vm_package(doc, force_stateless, ignore_proxy, now_ms)?;
+    if native_only {
+        validate_native_package(&spec)?;
+    }
+    Ok(spec)
+}
+
+fn validate_native_package(spec: &PackageSpec) -> Result<(), PkgError> {
+    crate::kind::native_slot_check(&JsValue::Object(spec.vm.clone()), true)
+        .map_err(|(code, msg)| fail(code, msg))?;
+    if let Some(cred) = &spec.credential
+        && (cred.get("platform").and_then(JsValue::as_str) != Some("openai")
+            || !matches!(cred.get("accounts"), Some(JsValue::Array(items)) if items.len() == 1)) {
+        return Err(fail("native_single_account_required", "每个 Docker 容器只能导入一个 Codex 账号"));
+    }
+    Ok(())
+}
 /// `parseVmPackage(doc, { forceStateless, ignoreProxy })` for Claude packages.
 pub fn parse_vm_package(
     doc: &JsValue,
@@ -2567,6 +2613,9 @@ impl Drop for PinDrop {
 /// Commit options (`commitVmPackage`'s arguments the routes pass).
 #[derive(Clone, Debug, Default)]
 pub struct CommitOpts {
+    pub native_only: bool,
+    /// Issued by SlotLifecycle while the caller holds the matching reservation guard.
+    pub reserved_create_id: Option<String>,
     /// `owner.role === 'user'` (tenant import): seed policy dropped, owner pinned.
     pub tenant_owner: Option<String>,
     /// Admin `user_id` / `owner_user_id` override.
@@ -2708,6 +2757,13 @@ impl PackageCommit<'_> {
     ) -> Result<Committed, PkgError> {
         let create = target_id.is_none();
         let mut spec = spec.clone();
+        if opts.native_only {
+            validate_native_package(&spec)?;
+            spec.vm.set("runtime_type", "docker");
+            spec.vm.set("kernel", "debian-12");
+            spec.vm.remove("inference_engine");
+            spec.vm.remove("persona_preset");
+        }
         if opts.tenant_owner.is_some() {
             spec.vm.set("seed_policy", JsValue::Null);
         }
@@ -2742,6 +2798,22 @@ impl PackageCommit<'_> {
                     return Err(fail("invalid_id", "vm.id 无效"));
                 }
                 t.to_string()
+            }
+            None if opts.native_only => {
+                let id = opts.reserved_create_id.as_deref()
+                    .filter(|s| crate::kind::native_slot_index(s).is_some_and(|n| n > 1))
+                    .ok_or_else(|| fail("native_reservation_required", "需要预留本机账号编号"))?;
+                if self.store.exists(id) || self.vms_dir().join(id).exists() || opts.occupied.iter().any(|s| s == id) {
+                    return Err(PkgError { status: 409, ..fail("vm_id_exists", "账号编号已存在") });
+                }
+                if let Some(want) = spec.id.as_deref().filter(|want| *want != id) {
+                    renamed_from = Some(want.to_owned());
+                    let name = spec.vm.get("name").and_then(JsValue::as_str).unwrap_or_default();
+                    if name == want || is_auto_slot_display_name(name, want, None) {
+                        spec.vm.set("name", "");
+                    }
+                }
+                id.to_owned()
             }
             None if stateless => {
                 let mut extra = opts.occupied.clone();
@@ -3130,6 +3202,13 @@ impl PackageCommit<'_> {
                 Ok(JsValue::Object(o)) => o,
                 _ => return Err(fail("vm_read_failed", "vm.json")),
             };
+            if opts.native_only {
+                if vm.get("id").and_then(JsValue::as_str) != Some(id.as_str()) {
+                    return Err(fail("native_slot_invalid", "目标账号记录与编号不一致"));
+                }
+                crate::kind::native_slot_check(&JsValue::Object(vm.clone()), false)
+                    .map_err(|(code, msg)| fail(code, msg))?;
+            }
             prev_raw = Some(raw);
             if vm.get("node_id").is_some_and(JsValue::truthy) {
                 return Err(PkgError {
@@ -4466,6 +4545,64 @@ mod computer_system_import_tests {
         fn lifecycle(&self, _: JsObject) {}
     }
 
+    #[test]
+    fn native_package_rejects_conflicting_runtime_and_multiple_accounts() {
+        let base = JsObject::new().with("type", VM_PACKAGE_TYPE).with("version", 1.0)
+            .with("vm", JsObject::new().with("platform", "openai").with("id", "vm-08"));
+        let parse = |pkg| parse_panel_package(&JsValue::Object(pkg), false, true, 0, true);
+        let account = JsValue::Object(JsObject::new().with("access_token", "test"));
+        let cred = |items| JsObject::new().with("platform", "openai").with("accounts", JsValue::Array(items));
+        assert!(parse(base.clone().with("credential", cred(vec![account.clone()]))).is_ok());
+        let err = parse(base.clone().with("credential", cred(vec![account.clone(), account]))).unwrap_err();
+        assert_eq!(err.code, "native_single_account_required");
+        for section in ["vm", "environment"] {
+            let other = JsObject::new().with("platform", "openai")
+                .with("runtime", JsObject::new().with("type", "kvm"));
+            let err = parse(base.clone().with("runtime_type", "docker").with(section, other)).unwrap_err();
+            assert_eq!(err.code, "native_docker_required");
+        }
+        assert_eq!(parse(base.clone().with("runtime_type", "host")).unwrap_err().code, "native_docker_required");
+        assert!(parse(base.with("vm", JsObject::new().with("platform", "anthropic"))).is_err());
+    }
+
+    #[test]
+    fn native_package_create_uses_reserved_docker_id_and_writeback_checks_ownership() {
+        let root = scratch("native-package");
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let identity = IdentityPackage {
+            identity: Arc::new(SlotIdentity::new(
+                root_str.clone(), Arc::new(Tool::default()), Arc::new(crate::machine_spec::SystemRandom),
+                crate::env::SlotEnv::empty(), Arc::new(FixedPepper("pepper".into())),
+                Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            )),
+            rest: Arc::new(Rest),
+        };
+        let store = crate::vm_file::VmStore::new(root_str.clone(), Arc::new(crate::util::FixedClock(1_700_000_000_000)));
+        let doc = JsObject::new().with("type", VM_PACKAGE_TYPE).with("version", 1.0)
+            .with("vm", JsObject::new().with("platform", "openai").with("id", "vm-08"));
+        let spec = parse_panel_package(&JsValue::Object(doc), false, true, 0, true).unwrap();
+        let commit = PackageCommit {
+            project_root: &root_str, store: &store, exit: &Exit, identity: &identity,
+            credentials: &UnlockedPackageCredentials, now_ms: 1_700_000_000_000,
+        };
+        let mut opts = CommitOpts { native_only: true, ..Default::default() };
+        assert_eq!(commit.commit(&spec, None, &opts, &|_| false).unwrap_err().code, "native_reservation_required");
+        let id = "gpt-slot-37";
+        opts.reserved_create_id = Some(id.into());
+        let saved = commit.commit(&spec, None, &opts, &|_| false).unwrap();
+        assert_eq!(saved.renamed_from.as_deref(), Some("vm-08"));
+        assert!(!store.exists("vm-08"));
+        let mut vm = store.read(id).unwrap().unwrap();
+        assert_eq!(vm.get("kernel").and_then(JsValue::as_str), Some("debian-12"));
+        assert!(crate::kind::native_slot_check(&JsValue::Object(vm.clone()), false).is_ok());
+        assert_eq!(commit.commit(&spec, None, &opts, &|_| false).unwrap_err().code, "vm_id_exists");
+        assert!(commit.commit(&spec, Some(id), &opts, &|_| false).is_ok());
+        vm.set("runtime", JsObject::new().with("type", "docker").with("container", "kin-gpt-slot-04"));
+        store.write(id, &vm).unwrap();
+        assert_eq!(commit.commit(&spec, Some(id), &opts, &|_| false).unwrap_err().code, "native_container_mismatch");
+        fs::remove_dir_all(root).unwrap();
+    }
     /// Round-2 P2-2: a package without identity files that names `computer_os` builds a new
     /// slot as that system, through the full commit: the computer is created with `--os
     /// macos` (persona stamped on the record) and the profile is `darwin` from the start. An

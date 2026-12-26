@@ -4,19 +4,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { Tabs } from '@/components/ui/tabs'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import {
-  CRAG_DEBIAN13_SLOT_NOTICE,
-  isCragDebian13Kernel,
-} from './create-options'
-import {
   CreateVmForm,
   draftSpecRows,
-  resolveCreateVmRuntime,
 } from './create-vm-form'
 import { VmOpsTab } from './detail-ops-tab'
 import { VmPhysicalFeaturesCard } from './physical-features-card'
 import { RuntimeChip } from './runtime-chip'
 
-// The Claude form links to /specs from its 规格来源 section.
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: React.ReactNode }) => children,
 }))
@@ -24,24 +18,12 @@ vi.mock('@tanstack/react-router', () => ({
 const draft = {
   name: '测试槽',
   setName: () => {},
-  platform: 'anthropic',
-  setPlatform: () => {},
-  dataplane: 'wrap',
-  setDataplane: () => {},
-  cragDisabledReason: null,
+  platform: 'openai',
   kernel: 'ubuntu-24.04',
   setKernel: () => {},
-  placement: { visible: false, nodeId: '', nodes: [] },
-  kvmAvail: { status: 'ready' },
-  kvmBlocked: false,
   runtimeType: 'docker',
-  setRuntime: () => {},
   memory: '1g',
   setMemory: () => {},
-  vcpus: 2,
-  setVcpus: () => {},
-  diskGb: 1,
-  setDiskGb: () => {},
   region: 'auto',
   setRegion: () => {},
   locale: 'en_US.UTF-8',
@@ -49,48 +31,22 @@ const draft = {
   typedName: '测试槽',
   create: { isPending: false, mutate: () => {} },
   blocked: false,
-  placementChecks: [],
   pinnedAfter: true,
 }
 
 describe('slot name wording', () => {
-  it('offers the computer source selector on Claude slots, defaulting to builtin', () => {
-    const html = renderToStaticMarkup(
-      <CreateVmForm
-        draft={
-          {
-            ...draft,
-            computerSource: 'user_db',
-            computerOs: 'macos',
-            computerDatabase: {
-              id: 'shared',
-              name: '共享真机数据库',
-              entries: 3,
-              kinds: ['pc'],
-              distribution: { macos: 0, pc: 3 },
-            },
-            computerSourceBlocked: '共享真机数据库还没有 macOS 机型模板',
-          } as never
-        }
-        variant='dialog'
-      />
-    )
-    expect(html).toContain('规格来源')
-    expect(html).toContain(
-      '共享真机数据库：macOS 0 条 · PC 3 条（当前系统可用 0 条）'
-    )
-    expect(html).toContain('共享真机数据库还没有 macOS 机型模板')
-    expect(html).toContain('管理共享规格')
+  it('requires a local Docker App Server and keeps retired runtime choices hidden', () => {
+    const html = renderToStaticMarkup(<CreateVmForm draft={draft as never} variant='flow' />)
+    expect(html).toContain('官方 Codex App Server')
+    expect(html).toContain('本机 Docker')
+    expect(html).not.toMatch(/CRAG|cli-node|KVM|宿主机服务/)
   })
-
   it('keeps the display-name explanation visible', () => {
     const html = renderToStaticMarkup(
       <CreateVmForm draft={draft as never} variant='dialog' />
     )
     expect(html).toContain('aria-describedby="slot-name-help"')
-    expect(html).toContain(
-      '名称会显示在列表中；可用的字母或数字也会用于生成槽位 ID。留空或只填中文时自动编号'
-    )
+    expect(html).toContain('名称只用于显示。系统自动分配固定账号编号')
     expect(html).toContain('并发跟随设置里的全局默认')
   })
 
@@ -134,64 +90,15 @@ describe('slot name wording', () => {
     expect(adminHtml).toContain('aria-label="出口"')
   })
 
-  it('lists crag-debian13 in import flow with explicit CRAG slot occupancy notice and locks CRAG dataplane when selected', () => {
-    expect(isCragDebian13Kernel('crag-debian13')).toBe(true)
-    expect(isCragDebian13Kernel('debian-13')).toBe(true)
-    expect(isCragDebian13Kernel('ubuntu-24.04')).toBe(false)
-
-    const flowHtml = renderToStaticMarkup(
-      <CreateVmForm
-        draft={
-          { ...draft, kernel: 'crag-debian13', dataplane: 'crag' } as never
-        }
-        variant='flow'
-      />
-    )
-    expect(flowHtml).toContain('CRAG Debian 13')
-    expect(flowHtml).toContain('使用会占用 CRAG 槽位')
-    expect(flowHtml).toContain(CRAG_DEBIAN13_SLOT_NOTICE)
-    expect(flowHtml).toContain('CRAG Debian 13 仅支持 CRAG 推理内核')
-
-    const specRows = draftSpecRows({
-      ...draft,
-      kernel: 'crag-debian13',
-      dataplane: 'crag',
-    } as never)
-    const osRow = specRows.find((r) => r.label === '系统')
-    expect(osRow?.value).toBe('CRAG Debian 13（占用 CRAG 槽位）')
-
-    const codexHtml = renderToStaticMarkup(
-      <CreateVmForm
-        draft={
-          {
-            ...draft,
-            platform: 'openai',
-            runtimeType: 'host',
-            kernel: 'ubuntu-24.04',
-          } as never
-        }
-        variant='flow'
-      />
-    )
-    expect(codexHtml).toContain('宿主机服务（推荐）')
-    expect(codexHtml).toContain('槽位形态')
-    expect(codexHtml).not.toContain('客体系统')
-    expect(codexHtml).not.toContain('槽位内存')
-
-    const codexSpecRows = draftSpecRows({
-      ...draft,
-      platform: 'openai',
-      runtimeType: 'host',
-    } as never)
-    expect(codexSpecRows.find((r) => r.label === '形态')?.value).toBe(
-      '宿主机服务（无容器 / KVM）'
-    )
-    expect(codexSpecRows.find((r) => r.label === '系统')).toBeUndefined()
-    expect(codexSpecRows.find((r) => r.label === '规格')).toBeUndefined()
+  it('shows the actual container and browser lifecycle in the receipt', () => {
+    const rows = draftSpecRows(draft as never)
+    expect(rows.find((r) => r.label === '形态')?.value).toBe('本机 Docker · 独立容器')
+    expect(rows.find((r) => r.label === '浏览器')?.value).toBe('按需启动')
+    expect(rows.find((r) => r.label === '系统')?.value).toBe('Ubuntu 24.04')
   })
 })
 
-describe('Codex host runtime UI', () => {
+describe('Codex Docker runtime UI', () => {
   it('renders RuntimeChip for host, docker, and kvm', () => {
     expect(
       renderToStaticMarkup(<RuntimeChip vm={{ runtime_type: 'host' }} />)
@@ -304,7 +211,7 @@ describe('Codex host runtime UI', () => {
     expect(claudeHtml).not.toContain('重置硬件指纹')
   })
 
-  it('hides container card for host Codex and shows migration button for legacy Docker/KVM Codex in VmOpsTab', () => {
+  it('keeps Docker isolation and never offers host migration', () => {
     const baseProps = {
       proxy: {},
       savingTimezone: false,
@@ -347,7 +254,8 @@ describe('Codex host runtime UI', () => {
       runtime_type: 'docker',
       runtime: { type: 'docker', container: 'kin-vm-c-02' },
     })
-    expect(legacyHtml).toContain('迁移至宿主机并清理空壳容器')
+    expect(legacyHtml).not.toContain('迁移至宿主机并清理空壳容器')
+    expect(legacyHtml).toContain('重载 Codex 服务')
     expect(legacyHtml).toContain('kin-vm-c-02')
     expect(legacyHtml).not.toContain('>采集特征<')
     expect(legacyHtml).not.toContain('>刷新凭证<')
@@ -364,72 +272,11 @@ describe('Codex host runtime UI', () => {
     expect(claudeOpsHtml).not.toContain('>执行官方初装<')
   })
 
-  it('lets GPT/Codex choose host service (default, no container/KVM) or switch to Docker/KVM in import flow', () => {
-    expect(
-      resolveCreateVmRuntime({
-        platform: 'openai',
-        defaultRuntime: 'kvm',
-        runtimeOverride: null,
-        kvmBlocked: false,
-      })
-    ).toBe('host')
-    expect(
-      resolveCreateVmRuntime({
-        platform: 'openai',
-        defaultRuntime: 'docker',
-        runtimeOverride: 'docker',
-        kvmBlocked: false,
-      })
-    ).toBe('docker')
-    expect(
-      resolveCreateVmRuntime({
-        platform: 'openai',
-        defaultRuntime: 'docker',
-        runtimeOverride: 'kvm',
-        kvmBlocked: true,
-      })
-    ).toBe('host')
-    expect(
-      resolveCreateVmRuntime({
-        platform: 'anthropic',
-        defaultRuntime: 'host',
-        runtimeOverride: 'host',
-        kvmBlocked: false,
-      })
-    ).toBe('docker')
-
-    const codexHostDraft = {
-      ...draft,
-      platform: 'openai',
-      runtimeType: 'host',
-    }
-    const hostHtml = renderToStaticMarkup(
-      <CreateVmForm draft={codexHostDraft as never} variant='flow' />
+  it('blocks the remote-node shortcut instead of accidentally creating a local slot', () => {
+    const html = renderToStaticMarkup(
+      <CreateVmForm draft={{ ...draft, blocked: true } as never} variant='dialog' />
     )
-    expect(hostHtml).toContain('宿主机服务（推荐）')
-    expect(hostHtml).toContain('容器 (Docker)')
-    expect(hostHtml).toContain('虚拟机 (KVM)')
-    expect(hostHtml).toContain('宿主机服务模式 · 无需配置容器 / KVM')
-    expect(hostHtml).not.toContain('客体系统')
-    expect(
-      draftSpecRows(codexHostDraft as never).find((r) => r.label === '形态')
-        ?.value
-    ).toBe('宿主机服务（无容器 / KVM）')
-
-    const codexDockerDraft = {
-      ...draft,
-      platform: 'openai',
-      runtimeType: 'docker',
-    }
-    const dockerHtml = renderToStaticMarkup(
-      <CreateVmForm draft={codexDockerDraft as never} variant='flow' />
-    )
-    expect(dockerHtml).toContain('宿主机服务（推荐）')
-    expect(dockerHtml).toContain('客体系统')
-    expect(dockerHtml).not.toContain('宿主机服务模式 · 无需配置容器 / KVM')
-    expect(
-      draftSpecRows(codexDockerDraft as never).find((r) => r.label === '形态')
-        ?.value
-    ).toBe('容器 (Docker)')
+    expect(html).toContain('当前选择了远端节点')
+    expect(html).toMatch(/<button\b(?=[^>]*\btype="submit")(?=[^>]*\bdisabled)[^>]*>/)
   })
 })

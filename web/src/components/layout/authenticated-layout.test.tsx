@@ -84,7 +84,7 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
     invalidate: mocks.invalidate,
     history: { go: vi.fn() },
   }),
-  useRouterState: () => '/crag-subscription',
+  useRouterState: () => '/billing',
 }))
 vi.mock('@/lib/cookies', () => ({ getCookie: () => undefined }))
 vi.mock('@/hooks/use-mobile', () => ({
@@ -393,7 +393,7 @@ describe('mobile shell primitives', () => {
           JSON.stringify({
             user: 'alice',
             role: 'admin',
-            views: ['overview', 'crag-subscription'],
+            views: ['overview', 'billing'],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
@@ -409,8 +409,8 @@ describe('mobile shell primitives', () => {
       .beforeLoad?.({
         context: { queryClient },
         location: {
-          pathname: '/crag-subscription',
-          href: '/crag-subscription',
+          pathname: '/billing',
+          href: '/billing',
         },
         preload: false,
       })

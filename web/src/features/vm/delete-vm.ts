@@ -6,7 +6,7 @@ import { nodeReachable } from '@/features/cluster/model'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { cragHostStatusQueryOptions, vmsListQueryOptions } from './queries'
+import { vmsListQueryOptions } from './queries'
 
 export type VmDeleteResult = {
   deleted: string
@@ -50,7 +50,7 @@ export async function completeVmDeletion(
 ) {
   const notes = [
     result.reclaim_pending &&
-      'CRAG 绑定额度待回收确认；旧订阅需先启用槽位回收。',
+      '旧版本的资源回收尚未确认，请检查删除结果。',
     result.remote_teardown === 'skipped' &&
       '节点不可达，节点上的容器没有清理。',
   ].filter(Boolean)
@@ -62,7 +62,6 @@ export async function completeVmDeletion(
   await Promise.all([
     qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: cragHostStatusQueryOptions().queryKey }),
   ])
 }
 
@@ -73,7 +72,7 @@ export async function completeGeminiDeletion(
 ) {
   if (result.reclaim_pending) {
     toast.warning(`已删除 ${id}`, {
-      description: 'CRAG 授权名额已加入待回收队列，权威端恢复后将自动补释放。',
+      description: '旧版本的资源回收尚未确认，请检查删除结果。',
     })
   } else {
     toast.success(`已删除 ${id}`)

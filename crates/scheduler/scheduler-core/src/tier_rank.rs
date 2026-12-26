@@ -24,8 +24,8 @@ use crate::node_state::NodeMetricsSnapshot;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    DecisionExplain, IntraTierStrategy, MemberRole, NodeKey, OrderEntry, PoolConfig, PoolId,
-    RestrictReason,
+    DecisionExplain, IntraTierStrategy, MemberRole, NodeKey, NodeType, OrderEntry, PoolConfig,
+    PoolId, RestrictReason,
 };
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashMap};
@@ -91,6 +91,15 @@ fn soonest_reset_tiebreak(sa: &NodeMetricsSnapshot, sb: &NodeMetricsSnapshot) ->
     }
 }
 
+#[inline]
+pub fn degraded_image_rank(cand: &AdmittedCandidate<'_>, prefer_degraded: bool) -> u8 {
+    if prefer_degraded {
+        u8::from(!(cand.node_type == NodeType::CodexVm && cand.openai_degraded_restricted))
+    } else {
+        0
+    }
+}
+
 /// Pure, read-only ranking with optional `CacheFirst` intra-tier `machine_home` & `occupancy`
 /// and optional `DecisionExplain` population (lazy skip when `None` on hot path).
 pub fn rank_candidates_with_context<'a, 'b>(
@@ -99,20 +108,44 @@ pub fn rank_candidates_with_context<'a, 'b>(
     swrr_states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
     machine_home: Option<&NodeKey>,
     occupancy: &Occupancy,
+    explain: Option<&mut DecisionExplain>,
+) -> Vec<&'a AdmittedCandidate<'b>> {
+    rank_candidates_with_policy(
+        pool,
+        eligible,
+        swrr_states,
+        machine_home,
+        occupancy,
+        explain,
+        false,
+    )
+}
+
+/// Same as [`rank_candidates_with_context`], optionally prioritizing available
+/// `openai_degraded_restricted` Codex slots ahead of healthy slots for `openai.images`.
+pub fn rank_candidates_with_policy<'a, 'b>(
+    pool: &PoolConfig,
+    eligible: &[&'a AdmittedCandidate<'b>],
+    swrr_states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
+    machine_home: Option<&NodeKey>,
+    occupancy: &Occupancy,
     mut explain: Option<&mut DecisionExplain>,
+    prefer_degraded_for_images: bool,
 ) -> Vec<&'a AdmittedCandidate<'b>> {
     let strategy = pool.intra_tier_strategy.canonical();
 
     // 1. Strict global partition:
     //    restricted_band ASC (0 unrestricted < 1 soft-restricted < 2 hard-restricted)
+    //    -> degraded_image_rank ASC (0 degraded-first when enabled for openai.images, else 0)
     //    -> member_role ASC (Active 0 < Standby 1)
     //    -> effective_weight_tier DESC (10 -> 1).
-    let mut buckets: BTreeMap<(u8, u8, Reverse<u16>), Vec<&'a AdmittedCandidate<'b>>> =
+    let mut buckets: BTreeMap<(u8, u8, u8, Reverse<u16>), Vec<&'a AdmittedCandidate<'b>>> =
         BTreeMap::new();
     for &c in eligible {
         buckets
             .entry((
                 c.restricted_band,
+                degraded_image_rank(c, prefer_degraded_for_images),
                 role_ordinal(c.member_role),
                 Reverse(c.effective_weight_tier),
             ))
@@ -121,7 +154,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
     }
 
     let mut result = Vec::with_capacity(eligible.len());
-    for ((band, role_ord, Reverse(tier)), mut group) in buckets {
+    for ((band, _deg_ord, role_ord, Reverse(tier)), mut group) in buckets {
         // 2. Sort within `(restricted_band, member_role, weight_tier)`
         group.sort_by(|a, b| {
             // Q1 = B: a half-open transient-ban probe goes first inside its own group (it never

@@ -426,6 +426,7 @@ impl SchedulerEngine {
                     continuing: false,
                     continuing_known_session: false,
                     continuing_own_session: false,
+                    openai_degraded_restricted: cls.openai_degraded_restricted,
                 },
                 rt,
             ));

@@ -114,9 +114,6 @@ export const Route = createFileRoute('/_authenticated')({
 function Authenticated() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const onKernelPage = useRouterState({
-    select: (state) => state.location.pathname === '/wrap',
-  })
   const onOverviewPage = useRouterState({
     select: (state) =>
       state.matches.some(
@@ -144,7 +141,6 @@ function Authenticated() {
     <PanelCapabilitiesProvider>
       <PanelLayout
         actions={
-          onKernelPage ? null : (
             <FleetActions
               onRefresh={
                 onOverviewPage && isAdmin
@@ -156,7 +152,6 @@ function Authenticated() {
                   : undefined
               }
             />
-          )
         }
       />
     </PanelCapabilitiesProvider>

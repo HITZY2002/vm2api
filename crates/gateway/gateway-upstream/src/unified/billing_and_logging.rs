@@ -260,6 +260,23 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) codex_degradation: Option<crate::codex_degraded::CodexDegradedObservation>,
 }
 
+fn is_preserved_native_stream_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && (code.starts_with("native_")
+            || code.starts_with("app_server_")
+            || code.starts_with("required_tool_")
+            || code.starts_with("invalid_native_")
+            || code.starts_with("empty_native_")
+            || code.starts_with("unexpected_local_")
+            || matches!(code,
+                "missing_custom_input" | "invalid_custom_input_format" | "invalid_tool_args"
+                | "unadvertised_tool" | "missing_native_text" | "context_length_exceeded"))
+}
+
 pub(super) fn committed_stream_log_outcome(
     incomplete: bool,
     transport_error: Option<crate::error::UpstreamTransportKind>,
@@ -273,6 +290,8 @@ pub(super) fn committed_stream_log_outcome(
         || event_code == Some("stream_timeout")
     {
         "stream_timeout"
+    } else if let Some(ec) = event_code.filter(|c| is_preserved_native_stream_code(c)) {
+        ec
     } else {
         "upstream_stream_error"
     };
@@ -1960,5 +1979,39 @@ impl FailoverRunner {
             Some((deadline, inflight_token)),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod native_stream_code_tests {
+    use super::committed_stream_log_outcome;
+
+    #[test]
+    fn preserves_native_bridge_stream_error_codes() {
+        for code in ["missing_custom_input", "invalid_custom_input_format", "invalid_tool_args",
+                     "native_turn_idle_timeout", "context_length_exceeded"] {
+            assert_eq!(committed_stream_log_outcome(true, None, Some(code)),
+                       ("incomplete", Some(code.to_owned())));
+        }
+        for other in ["invalid_tool_args_user_data", "native_with private data", "missing_custom_input:fields=2"] {
+            assert_eq!(committed_stream_log_outcome(true, None, Some(other)),
+                       ("incomplete", Some("upstream_stream_error".to_owned())));
+        }
+        assert_eq!(
+            committed_stream_log_outcome(true, None, Some("native_event_queue_overflow")),
+            ("incomplete", Some("native_event_queue_overflow".to_owned()))
+        );
+        assert_eq!(
+            committed_stream_log_outcome(true, None, Some("app_server_disconnected")),
+            ("incomplete", Some("app_server_disconnected".to_owned()))
+        );
+        assert_eq!(
+            committed_stream_log_outcome(true, None, Some("stream_reset")),
+            ("incomplete", Some("upstream_stream_error".to_owned()))
+        );
+        assert_eq!(
+            committed_stream_log_outcome(false, None, Some("native_event_queue_overflow")),
+            ("verified", None)
+        );
     }
 }

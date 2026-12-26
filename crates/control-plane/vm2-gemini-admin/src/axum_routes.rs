@@ -287,10 +287,7 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/gemini/environments/:id/usage",
             p(),
         ),
-        (Method::Get, "/api/panel/gemini/maintenance", g()),
-        (Method::Post, "/api/panel/gemini/maintenance/jobs", p()),
         (Method::Post, "/api/panel/gemini/package", p()),
-        (Method::Post, "/api/panel/gemini/payload/redeem", p()),
         (
             Method::Post,
             "/api/panel/gemini/tool-description-rules/preview",
@@ -299,71 +296,5 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Get, "/api/panel/gemini/usage-probe", g()),
         (Method::Post, "/api/panel/gemini/usage-probe", p()),
         (Method::Post, "/api/panel/gemini/waf-sanitizer/preview", p()),
-    ]
-}
-
-/// The Gemini CRAG subscription routes (route table group CRAG/内核, handler: the Gemini panel,
-/// routes.mjs:4151-4237 / :6062-6085). Registered by whoever owns that group's registry (P8 /
-/// integration) next to [`handlers`].
-pub fn crag_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
-    let g = || get(dispatch);
-    let p = || post(dispatch);
-    vec![
-        (Method::Get, "/api/panel/gemini/crag-subscription", g()),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/claim-by-order",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/migrate",
-            p(),
-        ),
-        (
-            Method::Get,
-            "/api/panel/gemini/crag-subscription/orders",
-            g(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/rebuild-identity",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/redeem",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/sync",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/crag-subscription/upgrade",
-            p(),
-        ),
-        (
-            Method::Get,
-            "/api/panel/gemini/environments/:id/crag-license",
-            g(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/environments/:id/crag-license/activate",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/environments/:id/crag-license/bind",
-            p(),
-        ),
-        (
-            Method::Post,
-            "/api/panel/gemini/environments/:id/crag-license/release",
-            p(),
-        ),
     ]
 }

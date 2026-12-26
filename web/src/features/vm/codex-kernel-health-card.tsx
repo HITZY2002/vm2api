@@ -1,4 +1,4 @@
-import type { VmKernelHealth } from '@/types/panel-vm'
+import type { Vm, VmKernelHealth } from '@/types/panel-vm'
 import { Field } from '@/features/vm/detail-section-primitives'
 
 function formatCodexMode(
@@ -54,31 +54,37 @@ function formatAccounts(
 
 export function CodexKernelHealthFields({
   health,
+  runtime,
 }: {
-  health?:
-    | (VmKernelHealth & {
-        proxy_ok?: boolean | null
-        accounts?:
-          number | { total?: number; ready?: number; failing?: number } | null
-        vm_id?: string | null
-      })
-    | null
+  health?: VmKernelHealth | null
+  runtime?: Vm['native_runtime']
 }) {
-  const up = Boolean(health?.reachable)
+  const up = health?.reachable
   const modeLabel = formatCodexMode(health)
   const isSharedAccounts =
     typeof health?.accounts === 'object' && health.accounts !== null
+  const binding = runtime?.binding
+  const ready = runtime?.app_server_ready === true &&
+    (binding === 'cold' || binding === 'matched')
+  const version = ready ? runtime.app_server_version : null
   return (
     <>
-      <Field label='Codex 内核' compact>
-        {up ? '可达' : health?.error_code || '不可达'}
+      <Field label='官方 App Server' compact>
+        {ready ? '进程就绪' : '待确认'}
+        {version ? ' · ' + version : null}
+      </Field>
+      <Field label='账号绑定' compact>
+        {!ready ? '待确认' : binding === 'matched' ? '与当前账号匹配' : '已预热，待首次请求'}
+      </Field>
+      <Field label='本地适配器' compact>
+        {up ? '可达' : health?.error_code || (up === false ? '不可达' : '待确认')}
       </Field>
       {modeLabel ? (
         <Field label='运行模式' compact>
           {modeLabel}
         </Field>
       ) : null}
-      <Field label='版本' compact>
+      <Field label='适配器版本' compact>
         {health?.worker_version || health?.version || '—'}
       </Field>
       <Field label='SOCKS' compact>

@@ -104,6 +104,10 @@ import {
 } from './vm-tree-model'
 
 // 表格、抽屉和批量条用到时才下载，默认的简明巡检不等它们。
+const VmQuotaGrid = lazy(() =>
+  import('./vm-quota-grid').then((m) => ({ default: m.VmQuotaGrid }))
+)
+const QUOTA_PAGE_SIZE = 20
 const VmTable = lazy(() =>
   import('./vm-list-table').then((m) => ({ default: m.VmTable }))
 )
@@ -123,6 +127,7 @@ export const DETAIL_MODE_STORAGE_KEY = 'kin.vm.detail-mode'
 const MODES: [VmListMode, string][] = [
   ['brief', '简明巡检'],
   ['detail', '详细运维'],
+  ['quota', '用量卡片'],
 ]
 
 /** 排序下拉里的「自定义顺序」：方格树里拖出来的。 */
@@ -233,13 +238,23 @@ export function VmListPage({
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
   // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
-  const mode: VmListMode = detail ? 'detail' : 'brief'
+  const [priorQuota] = useState(() => {
+    try {
+      const previous = localStorage.getItem('kin.vm.usage-view.v1')
+      return previous === null || previous === 'quota'
+    } catch {
+      return false
+    }
+  })
+  const [quota, setQuota] = useBoolFlag('kin.vm.quota-mode', priorQuota && !detail)
+  const canUseQuota = isAdmin && !readOnly
+  const mode: VmListMode = canUseQuota && quota ? 'quota' : detail ? 'detail' : 'brief'
   const [savedView] = useState(() => readListViewState(platform ?? 'all', mode))
   // 窄屏的详细运维也用卡片，表格放不下。
   const isMobile = useIsMobile()
   const [prefs, setPrefs] = useTreePrefs()
   const isTree = prefs.theme === 'tree'
-  const cards = isTree || mode === 'brief' || isMobile
+  const cards = isTree || mode !== 'detail' || isMobile
   const [q, setQ] = useState(savedView?.q ?? '')
   const [filter, setFilter] = useState<VmZoneFilter>(savedView?.filter ?? 'all')
   const [page, setPage] = useState(savedView?.page ?? 1)
@@ -329,6 +344,7 @@ export function VmListPage({
   const changeMode = (next: VmListMode) => {
     if (next === mode) return
     setDetail(next === 'detail')
+    setQuota(next === 'quota')
     setPage(1)
     setRestoreY(0)
     window.scrollTo(0, 0)
@@ -343,7 +359,7 @@ export function VmListPage({
   const searchRef = useRef<HTMLInputElement>(null)
   const toggleModeRef = useRef(() => {})
   toggleModeRef.current = () =>
-    changeMode(mode === 'brief' ? 'detail' : 'brief')
+    changeMode(mode === 'brief' ? 'detail' : mode === 'detail' && canUseQuota ? 'quota' : 'brief')
   const toggleThemeRef = useRef(() => {})
   toggleThemeRef.current = () => changeTheme(isTree ? 'list' : 'tree')
   useEffect(() => {
@@ -408,8 +424,20 @@ export function VmListPage({
     [slots]
   )
   const groups = useMemo(
-    () => (cards && !isTree ? groupSlots(list, pinAttention) : []),
-    [cards, isTree, list, pinAttention]
+    () => (cards && mode !== 'quota' && !isTree ? groupSlots(list, pinAttention) : []),
+    [cards, isTree, list, pinAttention, mode]
+  )
+  const quotaPages = Math.max(1, Math.ceil(list.length / QUOTA_PAGE_SIZE))
+  const quotaPage = Math.min(Math.max(1, page), quotaPages)
+  const quotaRows = useMemo(
+    () =>
+      mode === 'quota'
+        ? list.slice(
+            (quotaPage - 1) * QUOTA_PAGE_SIZE,
+            quotaPage * QUOTA_PAGE_SIZE
+          )
+        : [],
+    [list, quotaPage, mode]
   )
   // 看不到节点的账号只能按厂牌分。
   const canGroupByNode =
@@ -439,12 +467,14 @@ export function VmListPage({
   /** 屏幕上从上到下的顺序：Shift 连选和抽屉的上一台、下一台都按它走。 */
   const orderedVisibleIds = useMemo(
     () =>
-      isTree
-        ? treeIds(tree, prefs.collapsed)
-        : cards
-          ? groups.flatMap((group) => group.vms.map((vm) => vm.id))
-          : pageIds,
-    [isTree, tree, prefs.collapsed, cards, groups, pageIds]
+      mode === 'quota'
+        ? quotaRows.map((vm) => vm.id)
+        : isTree
+          ? treeIds(tree, prefs.collapsed)
+          : cards
+            ? groups.flatMap((group) => group.vms.map((vm) => vm.id))
+            : pageIds,
+    [isTree, tree, prefs.collapsed, cards, groups, pageIds, mode, quotaRows]
   )
   const batch = useVmBatch({
     enabled: canBatch,
@@ -535,7 +565,7 @@ export function VmListPage({
             aria-keyshortcuts='V'
             className='ve-seg solid'
           >
-            {MODES.map(([key, label]) => (
+            {MODES.filter(([key]) => key !== 'quota' || canUseQuota).map(([key, label]) => (
               <button
                 key={key}
                 type='button'
@@ -785,7 +815,7 @@ export function VmListPage({
             </ActiveChip>
           ) : null}
           <div className='opts'>
-            {cards ? (
+            {cards && mode !== 'quota' ? (
               <label className='pin'>
                 <Switch
                   checked={pinAttention}
@@ -838,7 +868,7 @@ export function VmListPage({
         <VmBatchToolbar
           batch={batch}
           visible={list}
-          pageIds={isTable ? pageIds : undefined}
+          pageIds={mode === 'quota' ? orderedVisibleIds : isTable ? pageIds : undefined}
           role={me.data?.role}
         />
         <VmActionsProvider
@@ -860,6 +890,19 @@ export function VmListPage({
               }
               onCreate={openCreate}
             />
+          ) : mode === 'quota' ? (
+            <Suspense fallback={<Skeleton className='h-96 w-full' />}>
+              <VmQuotaGrid
+                rows={quotaRows}
+                total={list.length}
+                page={quotaPage}
+                pages={quotaPages}
+                onPageChange={setPage}
+                selection={batchSelection}
+                showSlotCode={showSlotCode}
+                onOpen={handleOpen}
+              />
+            </Suspense>
           ) : isTree ? (
             <Suspense fallback={<Skeleton className='h-96 w-full' />}>
               <VmTree

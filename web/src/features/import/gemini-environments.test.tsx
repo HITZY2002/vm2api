@@ -11,10 +11,8 @@ import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
-import {
-  GOOGLE_AI_PLAN_STATUS_KEY,
-  patchGeminiConfig,
-} from '@/features/settings/queries'
+import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
+import { patchGeminiConfig } from '@/features/settings/queries'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   GeminiBasicPrefs,
@@ -373,7 +371,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'admin'
   )
   expect(asAdmin).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asAdmin).toContain('设置 › Google › 宿主')
+  expect(asAdmin).toContain('查看 Gemini 配置')
   expect(asAdmin).not.toContain('创建 Gemini 环境')
   expect(asAdmin).not.toContain('启动 Google 授权终端并开始导入')
 
@@ -385,7 +383,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
     'user'
   )
   expect(asUser).toContain('控制面无权访问 Gemini 控制 socket')
-  expect(asUser).toContain('请管理员到「设置 › Google › 宿主」处理。')
+  expect(asUser).toContain('请联系管理员检查服务状态。')
   expect(asUser).not.toContain('创建 Gemini 环境')
   expect(asUser).not.toContain('启动 Google 授权终端并开始导入')
 })
@@ -439,7 +437,7 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
 test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without API key or clutter', () => {
   const html = showGemini(true)
   expect(html).toContain('不创建虚拟机')
-  expect(html).toContain('兑换当前版本的 CRAGGemini 内核')
+  expect(html).not.toMatch(/兑换|订阅 CRAG/)
   expect(html).toContain('配置或选择出口代理')
   expect(html).toContain('粘贴代理配置')
   expect(html).toContain('导入并选用')
@@ -499,7 +497,7 @@ test('retired Gemini API key environment can only be inspected, exported and del
   expect(html).not.toContain('已用 0%')
 })
 
-test('CRAGGemini subscription mode renders subscription status and seat bind/release controls', () => {
+test('retired payloads offer no subscription or seat actions', () => {
   const unboundClient = new QueryClient()
   unboundClient.setQueryData(['panel', 'me'], { role: 'admin' })
   unboundClient.setQueryData(['panel', 'gemini-environments'], {
@@ -571,17 +569,14 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
       <GeminiEnvironments environmentId='gemini-unbound' />
     </QueryClientProvider>
   )
-  expect(unboundHtml).toContain('CRAGGemini 宿主订阅已激活')
-  expect(unboundHtml).toContain('未绑定 CRAGGemini 订阅授权名额')
-  expect(unboundHtml).toContain('绑定 CRAG 授权名额')
+  expect(unboundHtml).toContain('旧运行组件已退役')
 
   const boundHtml = renderToStaticMarkup(
     <QueryClientProvider client={unboundClient}>
       <GeminiEnvironments environmentId='gemini-bound' />
     </QueryClientProvider>
   )
-  expect(boundHtml).toContain('已绑定授权名额 #1')
-  expect(boundHtml).toContain('释放 CRAG 授权名额')
+  expect(boundHtml).toContain('旧运行组件已退役')
 
   const syncPendingClient = new QueryClient()
   syncPendingClient.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -633,11 +628,9 @@ test('CRAGGemini subscription mode renders subscription status and seat bind/rel
       <GeminiEnvironments environmentId='gemini-mismatch' />
     </QueryClientProvider>
   )
-  expect(syncPendingHtml).toContain('CRAGGemini 宿主订阅正在同步上次变更')
-  expect(syncPendingHtml).toContain('继续同步订阅')
-  expect(syncPendingHtml).toContain('CRAGGemini 许可与当前载荷版本不匹配')
-  expect(syncPendingHtml).toContain('重新绑定 CRAG 授权名额')
-  expect(syncPendingHtml).not.toContain('CRAGGemini 宿主订阅未激活')
+  for (const html of [unboundHtml, boundHtml, syncPendingHtml]) {
+    expect(html).not.toMatch(/绑定 CRAG|授权名额|继续同步订阅|兑换|购买 CRAG/)
+  }
 })
 
 test('CRAG host resource exhaustion does not offer seat rebind', () => {
@@ -735,7 +728,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(authLaunchHtml).toContain('未能拉起授权进程')
-  expect(authLaunchHtml).toContain('设置 › Google › 宿主')
+  expect(authLaunchHtml).toContain('查看 Gemini 配置')
 
   const apiKeyHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -751,7 +744,7 @@ test('GeminiOperationError renders remediation guidance and maintenance link for
     </QueryClientProvider>
   )
   expect(apiKeyHtml).toContain('Google AI Studio 核对 API Key 有效性')
-  expect(apiKeyHtml).not.toContain('设置 › Google › 宿主')
+  expect(apiKeyHtml).not.toContain('查看 Gemini 配置')
 })
 
 test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency, and falls back safely', () => {
@@ -2335,7 +2328,7 @@ test('Gemini environment dialog exposes regular reauth and bridges from unconfig
     expect(reauthButtons).toHaveLength(1)
     expect(initialHtml).toContain('data-google-ai-plan-oauth-unconfigured=""')
     expect(initialHtml).toContain(
-      'Google AI Plan OAuth 未配置（仅用于独立 Google AI Plan 模式，不影响常规 Antigravity / craggemini 授权）'
+      'Google AI Plan OAuth 未配置，请先配置 OAuth 客户端。'
     )
     const goRegularBtn = geminiHarness.buttonClicks.find(
       (b) => b.label === '前往常规重新授权'

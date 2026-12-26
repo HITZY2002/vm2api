@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
   api,
-  cragDeviceApi,
   loginRequest,
   loginTotpRequest,
   normalizePanelError,
@@ -349,61 +348,6 @@ describe('没有 message 的失败响应', () => {
     )
   })
 
-  it('cragDeviceApi 走同一套兜底', async () => {
-    stubStatus(502)
-    await expect(cragDeviceApi('/orders')).rejects.toThrow('请求失败 (502)')
-  })
-})
-
-describe('CRAG device checkout', () => {
-  afterEach(() => vi.unstubAllGlobals())
-
-  it('uses the serving host without requiring or sending panel credentials', async () => {
-    const values = installBrowser()
-    values.set('kin_api_base', 'https://other-console.example')
-    const fetchMock = vi.fn(async () =>
-      Response.json({ ok: true, data: { orders: [] } })
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    expect(hasSession()).toBe(false)
-    await expect(cragDeviceApi('/orders')).resolves.toEqual({ orders: [] })
-    setSession('kin-panel-test-token')
-    await cragDeviceApi('/orders')
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    for (const call of fetchMock.mock.calls) {
-      expect(call).toEqual([
-        '/api/panel/crag-shop/device/orders',
-        {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: {},
-        },
-      ])
-    }
-  })
-
-  it('sets Content-Type on cragDeviceApi only when sending a JSON body and keeps custom headers', async () => {
-    installBrowser()
-    const fetchMock = vi.fn(async () => Response.json({ ok: true, data: {} }))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await cragDeviceApi('/orders', {
-      method: 'POST',
-      headers: { 'X-Device-Trace': 't1' },
-      body: JSON.stringify({ plan: 'starter' }),
-    })
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/panel/crag-shop/device/orders',
-      expect.objectContaining({
-        method: 'POST',
-        headers: {
-          'X-Device-Trace': 't1',
-          'Content-Type': 'application/json',
-        },
-      })
-    )
-  })
 })
 
 describe('request Content-Type header', () => {

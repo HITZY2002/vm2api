@@ -4,6 +4,7 @@ import type { Vm } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
+import { hasQualityRestriction } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -26,9 +27,9 @@ import {
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
+import { qualityHint } from '@/features/vm/clear-restriction'
 import { NodeGoneDeleteOption } from '@/features/vm/delete-active-hint'
 import {
-  cragHostStatusQueryOptions,
   vmQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
@@ -183,13 +184,7 @@ export function VmBatchDialog({
       keys.push(
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
       )
-      if (action === 'delete') {
-        keys.push(
-          qc.invalidateQueries({
-            queryKey: cragHostStatusQueryOptions().queryKey,
-          })
-        )
-      } else {
+        if (action !== 'delete') {
         for (const vm of targets) {
           if (!vm.gemini) {
             keys.push(
@@ -294,6 +289,9 @@ export function VmBatchDialog({
 
         {phase === 'confirm' ? (
           <div className='space-y-3'>
+            {action === 'recover' && eligible.some(hasQualityRestriction) ? (
+              <p className='text-xs text-muted-foreground'>{qualityHint}</p>
+            ) : null}
             {action === 'reset' ? (
               <ChoiceTiles
                 label='重建方式'
@@ -348,8 +346,7 @@ export function VmBatchDialog({
                   </p>
                 ) : (
                   <p className='text-destructive'>
-                    删除槽位不可恢复：容器、家目录、凭证与代理绑定将一并清除；Gemini
-                    环境会释放已绑定的 CRAGGemini 授权名额。
+                删除槽位后，容器、家目录、凭据与代理绑定将一并清除，无法恢复。
                   </p>
                 )}
 

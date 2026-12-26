@@ -498,7 +498,7 @@ fn iso_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    crate::shop::iso_millis(ms)
+    crate::iso_millis(ms)
 }
 
 fn rand_hex(n: usize) -> String {

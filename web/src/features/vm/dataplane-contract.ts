@@ -6,6 +6,29 @@ import {
   normalizeInferenceEngine,
 } from './engine-contract'
 
+/** Only offer slots that can be started on this controller. Runtime display
+ * defaults for old records must not make an unknown slot eligible. */
+export function localCodexDocker(vm: Vm): boolean {
+  if (vm.node_id || vm.gemini || vm.dataplane || !isCodexVm(vm)) return false
+  if (vm.platform && vm.platform !== 'openai') return false
+  if (vm.family && vm.family !== 'codex') return false
+  if (!/^gpt-slot-(?:0[2-9]|[1-9][0-9]{1,5})$/.test(vm.id)) return false
+  const kinds = [vm.runtime_type, vm.runtime?.type].filter((value) => value != null && value !== '')
+  return kinds.length > 0 && kinds.every((value) => value === 'docker') &&
+    (vm.runtime?.container == null || vm.runtime.container === 'kin-' + vm.id)
+}
+
+export function availableForOnboarding(vm: Vm) {
+  return localCodexDocker(vm) && vm.has_token === false && !vm.has_refresh
+}
+
+export function slotRuntimeLabel(vm: Vm) {
+  if (vm.gemini) return 'Google'
+  if (localCodexDocker(vm)) return 'Docker'
+  if (isCodexVm(vm) && !vm.runtime?.type && !vm.runtime_type && !vm.dataplane) return '待确认'
+  return '历史配置'
+}
+
 export function kernelRouteLabel(
   dataplane: unknown,
   cragVersion?: unknown
@@ -51,6 +74,12 @@ export function slotKernel(vm: Vm): { label: string; title: string } {
     )
   )
   if (isCodexVm(vm)) {
+    if (localCodexDocker(vm)) {
+      return {
+        label: 'Codex 官方',
+        title: `内核：官方 Codex App Server · 网关引擎 ${engine}`,
+      }
+    }
     return { label: `Codex ${engine}`, title: `内核：Codex · 引擎 ${engine}` }
   }
   const dataplane = vm.resolved_dataplane ?? vm.dataplane

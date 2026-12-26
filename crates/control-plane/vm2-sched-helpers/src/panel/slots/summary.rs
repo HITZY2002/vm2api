@@ -735,6 +735,9 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
     {
         result["daily_image_limit"] = num(value);
     }
+    if at(src, "prefer_degraded_for_images") == Some(&Value::Bool(true)) {
+        result["prefer_degraded_for_images"] = Value::Bool(true);
+    }
     result
 }
 

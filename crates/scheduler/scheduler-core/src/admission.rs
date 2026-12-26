@@ -60,6 +60,8 @@ pub struct NodeClassification {
     /// Structured transient-ban state whenever the node has a live ban (R9 explain; reported on
     /// the node's `ExcludedEntry` whichever classification check excluded it).
     pub transient_ban: Option<TransientBanExplain>,
+    /// Snapshot of `NodeMutable::openai_degraded_restricted` for image-priority ranking.
+    pub openai_degraded_restricted: bool,
 }
 
 impl NodeClassification {
@@ -125,6 +127,8 @@ pub struct AdmittedCandidate<'a> {
     /// Strictly this session's own stick (or server-verified `req.continuing_node_keys`) —
     /// NEVER grants `daily_session_gate` exemption via caller-supplied `parent_session_id`.
     pub continuing_own_session: bool,
+    /// Snapshot of `NodeMutable::openai_degraded_restricted` for image-priority ranking.
+    pub openai_degraded_restricted: bool,
 }
 
 struct CooledCandidate<'a> {
@@ -1351,6 +1355,7 @@ pub fn classify_node_with_state(
         last_probe_at_ms: 0,
         ban_probe: false,
         transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
+        openai_degraded_restricted: st_opt.is_some_and(|st| st.openai_degraded_restricted),
     };
 
     let mut metrics = match st_opt {
@@ -2053,7 +2058,9 @@ pub fn classify_node(
         let needs_caps = !pool.required_runtime_capabilities.is_empty();
         let has_static_cold = (node.node_type == NodeType::CodexVm
             && (snap.raw.codex_quota.daily_session_limit > 0
-                || (req.requested_image_count > 0 && snap.raw.codex_quota.daily_image_limit > 0)))
+                || (req.requested_image_count > 0 && snap.raw.codex_quota.daily_image_limit > 0)
+                || (req.protocol == "openai.images"
+                    && snap.raw.codex_quota.prefer_degraded_for_images)))
             || req.api_key_scope.image_model_ids.is_some()
             || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
@@ -2109,6 +2116,7 @@ pub fn classify_node(
                         last_probe_at_ms: 0,
                         ban_probe: false,
                         transient_ban: None,
+                        openai_degraded_restricted: false,
                     };
                     if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
                         cls.push_restrict(RestrictReason::RateLimited429);
@@ -2585,6 +2593,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continuing,
             continuing_known_session,
             continuing_own_session,
+            openai_degraded_restricted: cls.openai_degraded_restricted,
         };
 
         if !cls.dispatchable_now {
@@ -3303,6 +3312,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         continuing: false,
         continuing_known_session: false,
         continuing_own_session: false,
+        openai_degraded_restricted: cls.openai_degraded_restricted,
     })
 }
 
@@ -4663,5 +4673,162 @@ mod api_endpoint_protocol_tests {
                 .restrict_reasons
                 .contains(&RestrictReason::OpenaiDegraded)
         );
+    }
+
+    #[tokio::test]
+    async fn prefer_degraded_for_images_toggle_controls_image_priority_and_fallback() {
+        use scheduler_proto::{
+            ConfigSyncRequest, ReleaseOutcome, ReleaseRequest, TelemetryBatchRequest,
+            TelemetrySource,
+        };
+        let make_codex = |id: &str, tier: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 1,
+                max_sessions: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+        let deg_node = make_codex("deg-low", 1);
+        let ok_node = make_codex("ok-high", 10);
+        let pool = PoolConfig {
+            id: CompactString::const_new("pool-img-deg"),
+            name: "Img Deg Pool".into(),
+            provider_scope: ProviderScope::Openai,
+            enabled: true,
+            members: vec![
+                PoolMemberConfig {
+                    node_key: deg_node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: deg_node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                },
+                PoolMemberConfig {
+                    node_key: ok_node.node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: ok_node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let engine = crate::SchedulerEngine::new(crate::EngineOptions::default());
+        let sync_with = |ver: u64, prefer: bool| {
+            let sync = engine.sync_config(ConfigSyncRequest {
+                config_version: ver,
+                config_snapshot: ConfigSnapshot {
+                    config_version: ver,
+                    pools: vec![pool.clone()],
+                    nodes: vec![deg_node.clone(), ok_node.clone()],
+                    codex_quota: scheduler_proto::CodexQuotaPolicy {
+                        prefer_degraded_for_images: prefer,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+            assert!(sync.ok);
+        };
+        let release_ok = |lease_id| {
+            let _ = engine.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: Some(200),
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                quota_headers: None,
+                upstream_reason: None,
+                action_url: None,
+                wording_only_ban: false,
+                exit_id: None,
+                cooldown_scope: None,
+                ttft_ms: None,
+                tokens_used: None,
+                html_or_edge_403: false,
+                quota_exhausted_confirmed: None,
+            });
+        };
+        let img_req = |rid: &str| {
+            let mut r = acq_req("gpt-image-2", ModelFamily::Openai, "openai.images");
+            r.request_id = CompactString::from(rid);
+            r.origin_pool_id = pool.id.clone();
+            r.api_key_scope.default_pool_id = Some(pool.id.clone());
+            r.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+            r.session_id = CompactString::from(format!("sess-{rid}"));
+            r.no_queue = true;
+            r
+        };
+
+        // Mark deg-low as degraded-restricted.
+        sync_with(1, false);
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: deg_node.node_key.clone(),
+                openai_degraded_restricted: Some(true),
+                ..Default::default()
+            }],
+        });
+
+        // 1. Toggle OFF: higher-tier healthy slot wins.
+        let l1 = engine.acquire(img_req("off-1")).await.unwrap();
+        assert_eq!(l1.selected_node.node_key, ok_node.node_key);
+        release_ok(l1.lease_id);
+
+        // 2. Toggle ON + openai.images: available lower-tier degraded slot wins.
+        sync_with(2, true);
+        let l2 = engine.acquire(img_req("on-1")).await.unwrap();
+        assert_eq!(l2.selected_node.node_key, deg_node.node_key);
+
+        // 3. While degraded slot is saturated (max_concurrency=1), fallback picks healthy slot.
+        let l3 = engine.acquire(img_req("on-fallback")).await.unwrap();
+        assert_eq!(l3.selected_node.node_key, ok_node.node_key);
+        release_ok(l2.lease_id);
+        release_ok(l3.lease_id);
+
+        // 4. Toggle ON + openai.responses: degraded slot remains strictly blocked.
+        let mut chat = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
+        chat.request_id = "chat-1".into();
+        chat.origin_pool_id = pool.id.clone();
+        chat.api_key_scope.default_pool_id = Some(pool.id.clone());
+        chat.api_key_scope.allowed_pool_ids = vec![pool.id.clone()];
+        chat.session_id = "sess-chat-1".into();
+        chat.no_queue = true;
+        let l4 = engine.acquire(chat).await.unwrap();
+        assert_eq!(l4.selected_node.node_key, ok_node.node_key);
+        release_ok(l4.lease_id);
     }
 }

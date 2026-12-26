@@ -259,7 +259,7 @@ impl DesktopSlot {
             DesktopSlot::NoContainer => Some(Refusal::new(
                 409,
                 "no_container",
-                "GPT 槽没有容器，无法挂载桌面",
+                "宿主机模式槽位没有独立容器，无法挂载浏览器桌面",
             )),
             DesktopSlot::Kvm => Some(Refusal::new(
                 409,

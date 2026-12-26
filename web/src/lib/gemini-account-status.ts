@@ -303,7 +303,7 @@ export function geminiHostBlocker(
     inventory?.payload_state === 'awaiting_redemption' ||
     inventory?.release_activated === false
   ) {
-    return '请先兑换 CRAGGemini 内核'
+    return '旧版 Gemini 环境已停用'
   }
   if (environment.auth_method === 'oauth' && inventory?.oauth_runtime_issue) {
     const code = inventory.oauth_runtime_issue
@@ -393,10 +393,10 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_inference_output_limit: '回复超过长度上限',
   gemini_inference_tool_blocked: '当前测试不支持工具调用',
   gemini_inference_start_failed: '本地运行进程启动失败',
-  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核未就绪',
-  gemini_native_config_invalid: 'CRAGGemini 配置校验未通过',
+  gemini_native_worker_unavailable: '旧版 Gemini 运行环境未就绪',
+  gemini_native_config_invalid: '旧版 Gemini 配置校验未通过',
   gemini_native_tty_unavailable: '宿主机虚拟终端资源不足',
-  gemini_native_bridge_timeout: 'CRAGGemini 通道握手超时',
+  gemini_native_bridge_timeout: '旧版 Gemini 通道握手超时',
   gemini_authorization_unavailable: 'Google 授权服务暂不可用',
   gemini_terminal_unavailable: '宿主机终端服务不可用',
   gemini_host_unavailable: 'Gemini 宿主服务暂不可用',
@@ -410,14 +410,14 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
-  license_required: '未绑定 CRAGGemini 订阅授权名额',
-  license_expired: 'CRAGGemini 订阅许可已过期',
-  license_not_yet_valid: 'CRAGGemini 许可尚未生效',
-  license_invalid: 'CRAGGemini 许可无效',
-  license_binding_mismatch: 'CRAGGemini 许可绑定不匹配',
-  license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
-  license_unconfigured: 'CRAGGemini 订阅未配置',
-  gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
+  license_required: '旧版 Gemini 环境未获授权',
+  license_expired: '旧版 Gemini 授权已过期',
+  license_not_yet_valid: '旧版 Gemini 授权尚未生效',
+  license_invalid: '旧版 Gemini 授权无效',
+  license_binding_mismatch: '旧版 Gemini 授权绑定不匹配',
+  license_payload_key_mismatch: '旧版 Gemini 授权版本不匹配',
+  license_unconfigured: '旧版 Gemini 未配置授权',
+  gemini_subscription_sync_pending: '旧版 Gemini 授权同步未完成',
   // Rust 健康状态管理原样写进 account_health.reason / runtime_fault 的代码：
   // reauth_required、model_test_pending、transport_error 由 credential-health 写入；
   // 大写代码是模型测试失败时的 upstream_reason（gateway quota_headers 提取）。
@@ -1007,7 +1007,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_location_unsupported:
     '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持（UNSUPPORTED_REGION），也可能因账号已停用；资格查询或模型列表有时仍显示正常，请以实际对话测试为准。若为地区限制，请在「代理」页更换支持地区（如美国住宅）的代理后刷新或重测；若账号已停用，请提交申诉或更换账号。',
   gemini_client_unsupported:
-    '处理方式：Google 拒绝当前 Antigravity 客户端版本或指纹标识（403 UNSUPPORTED_CLIENT），并非账号订阅失效；请先前往「设置 › Google › 宿主」更新 CRAGGemini 与官方 CLI 基准，再刷新账号或重新测试。',
+    '当前客户端不受 Google 支持（403 UNSUPPORTED_CLIENT）。请核对官方客户端版本和账号资格。',
   gemini_account_ineligible:
     '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）；资格查询不一定及时反映停用状态，请以实际对话测试确认。若上游提示 TOS_VIOLATION，请在 Google 侧提交申诉或更换账号。',
   gemini_account_suspended:
@@ -1047,37 +1047,32 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：连通性测试通道仅支持文本对话验证，请改用纯文本提示词重试。',
   gemini_inference_failed: '请查看测试模型返回的错误原因。',
   gemini_native_worker_unavailable:
-    '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 › Google › 宿主」检查载荷与宿主服务。',
+    '旧版环境无法启动。请核对历史配置，或使用独立 Google AI Plan。',
   gemini_native_config_invalid:
-    '处理方式：CRAGGemini 拒绝了当前运行配置（版本或字段不兼容），请前往「设置 › Google › 宿主」对齐宿主脚本与签名载荷版本后重试。',
+    '旧版配置校验失败。请核对历史配置，或使用独立 Google AI Plan。',
   gemini_native_tty_unavailable:
     '处理方式：宿主机可用虚拟终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
-  gemini_native_bridge_timeout:
-    '处理方式：CRAGGemini 本地通信通道握手超时，请稍候重试或检查宿主机 vm2api-gemini 服务日志。',
+  gemini_native_bridge_timeout: '旧版通信通道超时。请检查宿主日志。',
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
   gemini_sandbox_apparmor_restricted:
-    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 › Google › 宿主」执行「修复安装」或在宿主机运行 prepare-gemini。',
+    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 → Gemini 维护」执行「修复安装」或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
-    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 › Google › 宿主」诊断宿主并检查 bubblewrap 与服务日志。',
+    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 → Gemini 维护」诊断宿主并检查 bubblewrap 与服务日志。',
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
-    '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅授权名额。',
+    '旧版环境未获授权。请核对已有授权，或使用独立 Google AI Plan。',
   license_expired:
-    '处理方式：CRAGGemini 订阅已过期，请前往订阅页续费或兑换新码后再试。',
-  license_not_yet_valid:
-    '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
-  license_invalid:
-    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 › Google › 宿主」检查载荷与宿主订阅目录。',
-  license_binding_mismatch:
-    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 授权名额」。',
-  license_payload_key_mismatch:
-    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 授权名额」以换签当前版本许可。',
+    '旧版环境授权已过期。请核对已有授权，或使用独立 Google AI Plan。',
+  license_not_yet_valid: '请核对宿主机系统时间和原授权有效期。',
+  license_invalid: '授权校验失败。请核对已有授权，或使用独立 Google AI Plan。',
+  license_binding_mismatch: '原授权与当前设备不符。请核对已有授权。',
+  license_payload_key_mismatch: '原授权与运行版本不符。请核对已有授权。',
   license_unconfigured:
-    '处理方式：请先在「订阅 CRAG」或「导入 → Gemini」完成 CRAGGemini 兑换与激活。',
+    '旧版环境未配置授权。请核对已有授权，或使用独立 Google AI Plan。',
   gemini_subscription_sync_pending:
-    '处理方式：宿主机上次订阅变更尚未完成同步，请点击「继续同步订阅」或稍候等待自动恢复。',
+    '旧版授权同步未完成。请核对已有授权和宿主日志。',
 }
 
 export function geminiInferenceErrorLabel(
@@ -1118,7 +1113,7 @@ export function geminiInferenceErrorAction(
   )
     return INFERENCE_ERROR_ACTIONS[code]
   return isGeminiHostIssue(code)
-    ? '处理方式：请前往「设置 › Google › 宿主」检查宿主机服务、签名载荷与日志。'
+    ? '处理方式：请前往「设置 → Gemini 维护」检查宿主机服务、签名载荷与日志。'
     : null
 }
 
@@ -1431,7 +1426,7 @@ export function geminiEligibilityNotice(
     action: validationUrl
       ? '请使用对应 Google 账号打开验证链接，完成后立即复测。'
       : reason === 'UNSUPPORTED_CLIENT'
-        ? '请在设置 › Google › 宿主中更新内核并复测。'
+        ? '请检查官方客户端版本并复测。'
         : '可立即复测。',
     detail: retry,
     validationUrl,

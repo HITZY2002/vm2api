@@ -556,7 +556,7 @@ async fn reply_display_eof_handles_real_tail_and_translation_only_tail() {
         .await;
         let (tx, mut rx) = mpsc::channel(4);
         flush_stream_tail(
-            &tx,
+            &mut native_terminal::DecodedDelivery::new(&tx, false, false, false),
             tail,
             Some(&mut reply),
             &mut output.restorer,

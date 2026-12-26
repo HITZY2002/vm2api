@@ -570,16 +570,6 @@ impl NodeKvmLicensePublisher {
     }
 }
 
-impl vm2_kernelops::subhost::ClusterPublisher for NodeKvmLicensePublisher {
-    fn publish<'a>(
-        &'a self,
-        vm: &'a Value,
-        force: bool,
-    ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::CragResult<bool>> {
-        Box::pin(self.publish(vm, force))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

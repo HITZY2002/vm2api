@@ -1,10 +1,18 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 
-/** 该日志是否命中 Codex 降智指纹（实时字段或 error_details 回落）。 */
+/** Older native rows marked sampling differences as quality verdicts. */
+export function historicalNativeSample(row: UsageLogRow): boolean {
+  return (
+    row.codexDegradation?.transport === 'app-server' ||
+    row.errorDetails?.codex_transport === 'app-server'
+  )
+}
+
 export function hasCodexDegradation(row: UsageLogRow): boolean {
   return (
-    row.codexDegradation?.degraded === true ||
-    row.errorDetails?.codex_degraded === true
+    !historicalNativeSample(row) &&
+    (row.codexDegradation?.degraded === true ||
+      row.errorDetails?.codex_degraded === true)
   )
 }
 

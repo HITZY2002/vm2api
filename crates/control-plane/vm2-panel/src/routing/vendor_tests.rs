@@ -361,6 +361,7 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/inference/prewarm_enabled", json!(false)),
         ("/codex/quota/daily_session_limit", json!(0)),
         ("/codex/quota/daily_image_limit", json!(0)),
+        ("/codex/quota/prefer_degraded_for_images", json!(false)),
         ("/codex/quota/new_session_ratio", json!(0.0)),
         ("/gemini/default_google_search", json!(true)),
         ("/failover/max_request_mib", json!(32)),
@@ -383,6 +384,16 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         .unwrap();
     assert_eq!(changed["gemini"]["default_google_search"], false);
     assert_eq!(rt.current()["gemini"]["default_google_search"], false);
+    let toggled = rt
+        .put(json!({"codex":{"quota":{"prefer_degraded_for_images":true}}}))
+        .await
+        .unwrap();
+    assert_eq!(toggled["codex"]["quota"]["prefer_degraded_for_images"], true);
+    assert_eq!(rt.current()["codex"]["quota"]["prefer_degraded_for_images"], true);
+    let bad = rt
+        .put(json!({"codex":{"quota":{"prefer_degraded_for_images":"yes"}}}))
+        .await;
+    assert!(bad.is_err());
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
 

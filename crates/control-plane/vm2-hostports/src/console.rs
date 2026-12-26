@@ -251,7 +251,7 @@ impl SlotConsole for DockerSlotConsole {
         let Some(vm) = self.slot.get(vm_id) else {
             return SlotShellCheck::Missing;
         };
-        if vm2_slot::kind::is_codex_vm(&Self::js(&vm)) {
+        if vm2_slot::kind::is_host_runtime(&Self::js(&vm)) {
             return SlotShellCheck::NoContainer;
         }
         if self.slot.native(&vm) {

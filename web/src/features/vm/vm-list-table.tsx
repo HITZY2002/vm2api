@@ -1,3 +1,6 @@
+import { degradationKey } from './openai-degradation-state'
+import { slotRuntimeLabel } from './dataplane-contract'
+import { NativeRuntimeStatus } from './native-quota-detail'
 import {
   memo,
   useEffect,
@@ -421,7 +424,6 @@ function IdentityCell({
 
 /** 实例：运行方式、内核、所在机器。默认不显示。 */
 function InstanceCell({ vm }: { vm: Vm }) {
-  const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
   const type = (vm.runtime as { type?: unknown } | undefined)?.type
   const { revealNode } = usePanelCapabilities()
   const node = slotNodeLabel(vm, revealNode)
@@ -434,7 +436,7 @@ function InstanceCell({ vm }: { vm: Vm }) {
             ? 'kvm'
             : 'vm'}
         {vm.gemini ? null : (
-          <span title='当前内核'> · {crag ? 'crag' : '默认内核'}</span>
+          <span title='运行环境'> · {slotRuntimeLabel(vm)}</span>
         )}
       </div>
       <div className='sub' title={node}>
@@ -555,11 +557,14 @@ function fullReason(vm: Vm, now: number): string | null {
 
 /** 开关、优先级和推理内核。OpenAI 的提醒和原因都在「模型降级」列，这里不重复。 */
 function SchedCell({ vm, now }: { vm: Vm; now: number }) {
-  const readOnly = useVmActions().readOnly === true
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const readOnly = actions.readOnly === true
   const codex = isCodexVm(vm)
   const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   return (
     <>
+      {perms.admin && !readOnly ? <NativeRuntimeStatus vm={vm} /> : null}
       <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={readOnly} />
       <div className='min-w-0'>
         <div className='flex items-center gap-1.5'>
@@ -694,6 +699,7 @@ function QuotaCell({
  */
 function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
   const deg = vm.openai_degradation ?? null
+  const key = degradationKey(deg)
   const state = vmListState(vm)
   const base = fullReason(vm, now)
   // 只因降级受限、或者一切正常时，槽位原因没有新信息。
@@ -714,6 +720,11 @@ function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
     <div className='min-w-0'>
       <div className='flex items-center gap-1.5'>
         <OpenAiDegradationBadge vm={vm} compact />
+        {deg && (key === 'restricted' || key === 'degraded') ? (
+          <span className='text-[color:var(--status-warn)]'>
+            历史计数 {deg.consecutive_degraded}/{deg.degraded_threshold ?? '—'}
+          </span>
+        ) : null}
         <SlotHealth vm={vm} now={now} />
         {reason ? <SlotAutoStop vm={vm} /> : null}
       </div>
@@ -872,7 +883,11 @@ const OVERFLOW_LIMIT_TEXT = {
 }
 
 function overflowShortfall(vm: Vm): string {
-  const v = vm.gemini ?? vm
+  const v = (vm.gemini ?? vm) as {
+    sticky_overflow_limit?: keyof typeof OVERFLOW_LIMIT_TEXT | null
+    sticky_overflow_usable?: number | null
+    sticky_overflow?: number | null
+  }
   if (!v.sticky_overflow_limit) return ''
   const why =
     vm.gemini && v.sticky_overflow_limit === 'kernel_not_reloaded'

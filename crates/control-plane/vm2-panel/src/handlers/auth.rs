@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
+        (Method::Post, "/api/panel/auth/sub2api-sso", post(sub2api_sso)),
         (Method::Post, "/api/panel/login", post(login)),
         (Method::Post, "/api/panel/login/totp", post(login_totp)),
         (Method::Post, "/api/panel/logout", post(logout)),
@@ -130,6 +131,121 @@ async fn grant_panel_session(
         res.headers_mut().insert(header::SET_COOKIE, v);
     }
     res
+}
+
+/// Verify a sub2api admin Bearer JWT against the loopback sub2api server.
+async fn verify_sub2api_admin_token(token: &str) -> bool {
+    let tok = token.trim();
+    if tok.is_empty()
+        || tok.len() > 8192
+        || tok.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let addr = std::env::var("SUB2API_INTERNAL_HOST_PORT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+    let Ok(addr) = addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return false;
+    }
+    let req = format!(
+        "GET /api/v1/auth/me HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let io = async {
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.ok()?;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes())
+            .await
+            .ok()?;
+        let mut buf = Vec::with_capacity(2048);
+        let mut reader = tokio::io::AsyncReadExt::take(stream, 65537);
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf)
+            .await
+            .ok()?;
+        (buf.len() <= 65536).then_some(buf)
+    };
+    let Some(raw) = tokio::time::timeout(std::time::Duration::from_secs(5), io)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    sub2api_admin_response(&raw)
+}
+
+fn sub2api_admin_response(raw: &[u8]) -> bool {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status_line = head.lines().next().unwrap_or("");
+    if status_line.split_ascii_whitespace().nth(1) != Some("200") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&raw[sep + 4..]) else {
+        return false;
+    };
+    let user_obj = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+    let role = user_obj.get("role").and_then(Value::as_str).unwrap_or("");
+    let status = user_obj.get("status").and_then(Value::as_str).unwrap_or("");
+    role == "admin" && status == "active"
+}
+
+/// `POST /api/panel/auth/sub2api-sso`: exchange a valid sub2api admin JWT for a panel session.
+async fn sub2api_sso(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let body = read_json_body_or_empty(body, 16 * 1024).await;
+    let mut token = body_field(&body, &["token"]);
+    if token.is_empty() {
+        if let Some(auth) = meta.headers.get("authorization") {
+            let s = auth.trim();
+            if let Some(rest) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                token = rest.trim().to_owned();
+            }
+        }
+    }
+    let ip = meta.client_ip();
+    let now = state.now();
+    let gate = state.login_guard.check(&ip, &state.config.admin.username, now);
+    if !gate.ok {
+        return login_rate_limited(
+            gate.reason.unwrap_or("ip_rate"),
+            gate.retry_after.unwrap_or(60),
+        );
+    }
+    if !verify_sub2api_admin_token(&token).await {
+        state.login_guard.fail(&ip, now);
+        return login_rejected();
+    }
+    let authed = LoginIdentity {
+        username: state.config.admin.username.clone(),
+        role: "admin".to_owned(),
+        id: None,
+        from_env: true,
+    };
+    match state.two_factor.is_enabled(&authed.username).await {
+        Err(e) => return two_factor_failure(&e),
+        Ok(true) => {
+            let claims = json!({ "role": authed.role, "id": null, "source": "env" });
+            return match state.two_factor.issue_challenge(
+                &authed.username, CHALLENGE_TTL_MS, claims, now,
+            ).await {
+                Ok(ch) => totp_required(&ch.challenge, ch.expires_in),
+                Err(e) => two_factor_failure(&e),
+            };
+        }
+        Ok(false) => {}
+    }
+    state.login_guard.success(&ip);
+    grant_panel_session(&state, &meta, &authed, "").await
 }
 
 /// `POST /api/panel/login`.
@@ -909,5 +1025,24 @@ mod tests {
         );
         let (status, _) = login(&fx.state, "admin", CUSTOM).await;
         assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod sso_tests {
+    use super::sub2api_admin_response;
+    #[test]
+    fn only_http_ok_active_admin_can_exchange() {
+        for (status, role, state, expected) in [
+            ("200 OK", "admin", "active", true),
+            ("400 200", "admin", "active", false),
+            ("200 OK", "user", "active", false),
+            ("200 OK", "admin", "banned", false),
+        ] {
+            let user = serde_json::json!({"data": {"role": role, "status": state}});
+            let data = format!("HTTP/1.0 {status}\r\n\r\n{user}");
+            assert_eq!(sub2api_admin_response(data.as_bytes()), expected);
+        }
+        assert!(!sub2api_admin_response(b"HTTP/1.0 200 OK\r\n\r\n{"));
     }
 }

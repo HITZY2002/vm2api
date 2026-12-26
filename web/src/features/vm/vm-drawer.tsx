@@ -67,6 +67,8 @@ import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { runPlugin } from '@/features/plugins/queries'
+import { degradationTooltip } from './openai-degradation-tooltip'
+import { reviewLabel } from './quality-review'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
@@ -531,6 +533,8 @@ function ClaudeSection({ vm, now }: { vm: Vm; now: number }) {
 
 const PROBE_SOURCE: Record<string, string> = {
   passive: '被动流量检测',
+  quality_review: '按需复核',
+  manual_pelican: '鹈鹕人工复核',
   audio_probe: '音频探针',
   manual_recover: '手动恢复',
 }
@@ -546,15 +550,16 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: ['panel', 'plugins'] }),
       ])
-      const switched = run.switched_count > 0 ? '，已切换代理' : ''
-      if (run.error_count > 0) toast.error(`检测没有完成${switched}`)
-      else if (run.degraded_count > 0)
-        toast.warning(`检测到降智信号${switched}`)
-      else toast.success(`检测正常${switched}`)
+      const summary = run.summary
+      const count = typeof summary?.requests === 'number' ? ' · ' + summary.requests + ' 条请求' : ''
+      const message = (summary?.detail || reviewLabel(summary?.verdict)) + count
+      if (run.error_count > 0) toast.error(message)
+      else if (summary?.verdict === 'pass') toast.success(message)
+      else toast.info(message)
     },
     onError: (error: Error) => toast.error(error.message || '触发检测失败'),
   })
-  const threshold = deg?.degraded_threshold ?? 0
+  const automatic = deg?.automatic_rest || deg?.restricted_reason === 'openai_quality_rest'
   return (
     <Section
       title='OpenAI 降级检测'
@@ -566,7 +571,7 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
             variant='outline'
             loading={probe.isPending}
             disabled={probe.isPending}
-            title='与插件页的「立即测试」相同；连续降智时可能自动切换代理'
+            title='音频与规则题，最多 2 条短请求，计入全池每日复核预算'
             onClick={() => probe.mutate()}
           >
             立即检测
@@ -578,22 +583,8 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
         <Item label='状态' wide>
           <OpenAiDegradationBadge vm={vm} />
         </Item>
-        <Item label='连续降智信号'>
-          {deg && threshold ? (
-            <>
-              <span aria-hidden className='ve-steps'>
-                {Array.from({ length: threshold }, (_, i) => (
-                  <i
-                    key={i}
-                    data-on={i < deg.consecutive_degraded ? '' : undefined}
-                  />
-                ))}
-              </span>
-              {deg.consecutive_degraded}/{threshold}
-            </>
-          ) : (
-            '—'
-          )}
+        <Item label='复核依据' wide>
+          <span className='whitespace-pre-line break-words'>{degradationTooltip(deg, now)}</span>
         </Item>
         <Item label='最近检测'>
           {deg?.last_probe_at
@@ -605,18 +596,15 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
                 .join('，')
             : '尚未检测'}
         </Item>
-        <Item label='下次定时检测'>
-          {deg?.scheduled_eligible === false
-            ? '正常账号不参与定时'
-            : deg?.next_scheduled_probe_at
-              ? fmtIn(deg.next_scheduled_probe_at, now)
-              : deg?.scheduled_eligible
-                ? '定时已停用'
-                : '—'}
+        <Item label='自动复核'>
+          {deg?.restricted && !automatic
+            ? '仅手动恢复'
+            : automatic && deg?.next_scheduled_probe_at
+              ? Date.parse(deg.next_scheduled_probe_at) <= now
+                ? '等待空闲与预算'
+                : fmtIn(deg.next_scheduled_probe_at, now)
+              : deg?.scheduled_eligible ? '按需触发' : '当前不参与'}
         </Item>
-        {deg?.last_probe_detail ? (
-          <Item label='最近结果'>{deg.last_probe_detail}</Item>
-        ) : null}
         {deg?.last_error ? (
           <Item label='最近瞬时错误' wide>
             {deg.last_error}
@@ -626,7 +614,9 @@ function OpenAiSection({ vm, now }: { vm: Vm; now: number }) {
       </dl>
       {deg?.restricted ? (
         <p className='ve-note mt-3'>
-          受限期间常规密钥不再调度这台；定时检测测到正常会自动解除，也可以手动解除。
+          {automatic
+            ? '静置到期后，间隔至少 30 分钟连续两轮通过才会自动恢复。'
+            : '保留人工或历史限制。需要解除时请到插件页手动恢复。'}
         </p>
       ) : null}
     </Section>
@@ -656,8 +646,6 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
         .join('，')
     : null
   const business = env.last_business_success
-  const license = env.auth_method === 'oauth' ? env.crag_license : null
-  const licenseCode = license?.code ?? 'license_required'
   const quotaLabel = geminiQuotaLabel(env)
   const credits =
     slotQuota(vm, now).kind === 'text'
@@ -725,33 +713,6 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
             '暂无记录'
           )}
         </Item>
-        {license ? (
-          <Item
-            label='CRAGGemini 授权名额'
-            title={
-              license.valid
-                ? undefined
-                : (geminiInferenceErrorAction(licenseCode) ?? undefined)
-            }
-          >
-            {license.valid ? (
-              license.seat ? (
-                `已绑定 #${license.seat}`
-              ) : (
-                '许可有效'
-              )
-            ) : (
-              <span className='text-[color:var(--status-bad)]'>
-                {geminiInferenceErrorLabel(licenseCode)}
-              </span>
-            )}
-            {license.sync_pending ? (
-              <span className='text-[color:var(--status-warn)]'>
-                同步待处理
-              </span>
-            ) : null}
-          </Item>
-        ) : null}
         {quotaLabel ? <Item label='额度'>{quotaLabel}</Item> : null}
         {credits ? <Item label='AI 积分'>{credits.display}</Item> : null}
       </dl>
@@ -1275,7 +1236,9 @@ export function VmDrawerBody({
   lead?: ReactNode
 }) {
   // 只读视图只看额度、平台诊断和成本，其余各段都是运维信息和写操作。
-  const readOnly = useVmActions().readOnly === true
+  const actions = useVmActions()
+  const readOnly = actions.readOnly === true
+  const perms = useVmPerms(actions.perms)
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (section)
@@ -1292,7 +1255,7 @@ export function VmDrawerBody({
       {vm.gemini ? (
         <GeminiSection vm={vm} now={now} />
       ) : vm.siwc ? null : isCodexVm(vm) ? (
-        <OpenAiSection vm={vm} now={now} />
+        perms.admin && !readOnly ? <OpenAiSection vm={vm} now={now} /> : null
       ) : (
         <ClaudeSection vm={vm} now={now} />
       )}

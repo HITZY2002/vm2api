@@ -1022,16 +1022,52 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
               item.healthy !== false)
         ).length
       : totalMembers)
-  const restrictedMembers = pool.members
-    ? pool.members.filter(
-        (item) =>
-          item.availability_state !== 'unavailable' &&
-          item.enabled !== false &&
-          item.healthy !== false &&
-          Boolean(item.restricted || (item.restrict_reasons?.length ?? 0) > 0)
+  // Only 'available' members can be restricted in the panel contract.
+  // Never subtract a count of restrictions from the independent health flag.
+  // Use one complete snapshot, or fall back to the matching aggregate pair.
+  const members = pool.members ?? []
+  const full =
+    members.length === totalMembers &&
+    members.every(
+      (item) =>
+        item.enabled === false ||
+        item.availability_state === 'unavailable' ||
+        (item.availability_state === 'available' &&
+          (typeof item.restricted === 'boolean' ||
+            Array.isArray(item.restrict_reasons)))
+    )
+  const online = members.filter(
+    (item) => item.enabled !== false && item.availability_state === 'available'
+  )
+  const aggregate =
+    m.available_members != null && m.restricted_members != null ? m : pool
+  const available = full ? online.length : aggregate.available_members
+  const restricted = full
+    ? online.filter(
+        (item) => item.restricted || (item.restrict_reasons?.length ?? 0) > 0
       ).length
-    : 0
-  const unavailableMembers = Math.max(0, totalMembers - healthyMembers)
+    : aggregate.restricted_members
+  const onlineMembers =
+    available != null &&
+    Number.isSafeInteger(available) &&
+    available >= 0 &&
+    available <= totalMembers
+      ? available
+      : null
+  const restrictedMembers =
+    onlineMembers != null &&
+    restricted != null &&
+    Number.isSafeInteger(restricted) &&
+    restricted >= 0 &&
+    restricted <= onlineMembers
+      ? restricted
+      : null
+  const unrestrictedMembers =
+    onlineMembers != null && restrictedMembers != null
+      ? onlineMembers - restrictedMembers
+      : null
+  const unavailableMembers =
+    onlineMembers == null ? null : totalMembers - onlineMembers
   const inflight =
     m.inflight ??
     pool.inflight ??
@@ -1058,6 +1094,8 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
   return {
     totalMembers,
     healthyMembers,
+    onlineMembers,
+    unrestrictedMembers,
     restrictedMembers,
     unavailableMembers,
     inflight,

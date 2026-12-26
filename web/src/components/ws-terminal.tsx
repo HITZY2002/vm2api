@@ -345,7 +345,8 @@ export const WsTerminal = forwardRef<
         if (cli_bin) onCliBinRef.current?.(cli_bin)
         const base = new URL(apiBase() || window.location.origin)
         base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
-        base.pathname = socketPath
+        const prefix = base.pathname.replace(/\/$/, '')
+        base.pathname = `${prefix}${socketPath}`
         base.search = new URLSearchParams({
           ticket,
           cols: String(term.cols),

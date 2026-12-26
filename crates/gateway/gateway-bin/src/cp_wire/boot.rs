@@ -880,6 +880,11 @@ impl LocalSlots {
         let rjs = from_serde(&routing);
         let id = s(vm, "id");
         let js_init = from_serde(vm);
+        if self.env.native_only()
+            && let Err((code, error)) = vm2_slot::kind::native_slot_check(&js_init, false)
+        {
+            return json!({ "ok": false, "status": 409, "code": code, "error": error });
+        }
         if vm2_slot::kind::uses_host_codex_runtime(&js_init, &self.env) {
             let mut rt = vm
                 .get("runtime")
@@ -1644,6 +1649,25 @@ impl LocalSlots {
                     library: dir.join("system").join("Library").is_dir(),
                 }
             }),
+            physical_persona: if !kvm && !node && host.linux {
+                let fp_dir = Path::new(&computer.dir);
+                let (proc_cpuinfo, proc_meminfo) =
+                    vm2_slot::spec::ensure_persona_proc_files(fp_dir);
+                let is_reg = |p: &Path| {
+                    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+                };
+                vm2_slot::spec::PhysicalPersonaFacts {
+                    sys_dmi_id: fp_dir.join("system").join("dmi").join("id").is_dir(),
+                    usr_lib_os_release: is_reg(&etc_dir.join("os-release")),
+                    utc_localtime: is_reg(&etc_dir.join("localtime")),
+                    etc_timezone: is_reg(&etc_dir.join("timezone")),
+                    proc_cpuinfo,
+                    proc_meminfo,
+                    host_alias: !computer.hostname.trim().is_empty(),
+                }
+            } else {
+                vm2_slot::spec::PhysicalPersonaFacts::default()
+            },
         };
         // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
         // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as
@@ -1707,6 +1731,11 @@ impl LocalSlots {
     /// `reloadSlotWorker` (see slotexec module docs).
     pub async fn reload(&self, vm: &mut Value) -> Value {
         let js_init = from_serde(vm);
+        if self.env.native_only()
+            && let Err((code, error)) = vm2_slot::kind::native_slot_check(&js_init, false)
+        {
+            return json!({ "ok": false, "status": 409, "code": code, "error": error });
+        }
         if vm2_slot::kind::uses_host_codex_runtime(&js_init, &self.env) {
             return json!({ "ok": true, "host": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true });
         }

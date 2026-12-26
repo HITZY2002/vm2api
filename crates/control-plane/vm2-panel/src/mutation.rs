@@ -56,7 +56,8 @@ pub fn is_read_only_panel_post(method: &str, pathname: &str) -> bool {
     }
     if matches!(
         pathname,
-        "/api/panel/login"
+        "/api/panel/auth/sub2api-sso"
+            | "/api/panel/login"
             | "/api/panel/login/totp"
             | "/api/panel/logout"
             | "/api/panel/scheduler/explain"

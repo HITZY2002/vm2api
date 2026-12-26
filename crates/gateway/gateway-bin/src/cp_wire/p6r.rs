@@ -13,7 +13,6 @@
 
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_wire::host::HostPlane;
-use crate::cp_wire::plugins::DegradedUpdate;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -36,7 +35,7 @@ use vm2_panel::handlers::slots::credw::port::{
 use vm2_panel::handlers::slots::fleet::SlotFleetRuntime;
 use vm2_panel::handlers::slots::ops::{Answer, OpsError, SlotOpsRuntime};
 use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
-use vm2_panel::p8::wiring::KernelInstaller as _;
+use vm2_kernelops::installer::KernelExecution as _;
 use vm2_sched_helpers::dataplane::{quota_oauth, window};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
@@ -2163,7 +2162,7 @@ pub async fn lookup_recorded_proxy_geo(
 
 /// The five P6 / P6b runtimes wired into `SlotsService`.
 pub struct P6Runtime {
-    update_degraded: DegradedUpdate,
+    pub degraded_decisions: Arc<vm2_monitors::openai_degraded::SlotDecisions>,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub engine: Arc<SchedulerEngine>,
@@ -2201,7 +2200,6 @@ pub struct P6Runtime {
 
 /// Inputs of [`P6Runtime::new`].
 pub struct P6Inputs {
-    pub(crate) update_degraded: DegradedUpdate,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub engine: Arc<SchedulerEngine>,
@@ -2248,7 +2246,7 @@ impl P6Runtime {
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
             routing: host.routing.clone(),
-            crag_supported: crate::cp_wire::host::crag_supported(&host.package),
+            crag_supported: false,
             wrap: host.wrap.clone(),
             package: host.package.clone(),
             ensure_slot: Arc::new(
@@ -2316,7 +2314,6 @@ impl P6Runtime {
         };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
-            update_degraded: i.update_degraded,
             package_credentials,
             slots: i.slots,
             host,
@@ -2340,6 +2337,7 @@ impl P6Runtime {
             monitors: OnceLock::new(),
             quota_feed: OnceLock::new(),
             billing: OnceLock::new(),
+            degraded_decisions: Arc::default(),
         })
     }
 
@@ -2789,8 +2787,8 @@ impl P6Runtime {
         }
     }
 
-    fn users_pool(&self) -> crate::cp_wire::panel::ShopPgUsers {
-        crate::cp_wire::panel::ShopPgUsers(
+    fn users_pool(&self) -> crate::cp_wire::panel::PanelPgUsers {
+        crate::cp_wire::panel::PanelPgUsers(
             self.store
                 .db()
                 .pool(vm2_store::pool::PoolRole::Write)
@@ -2840,7 +2838,8 @@ impl P6Runtime {
     }
 
     fn official_cc(&self, vm_id: &str, manual: bool, incoming: JsObject) -> Value {
-        let (exec, config) = self.host.installer.official_cc();
+        let exec = self.host.exec.official_cc();
+        let config = (self.host.routing)().get("official_cc").cloned().unwrap_or_else(|| json!({}));
         let req = vm2_slot::official_cc::BootstrapReq {
             vm_id: vm_id.to_owned(),
             force: true,
@@ -2966,46 +2965,6 @@ impl P6Runtime {
 
 // ----------------------------------------------------------------------------- sched
 
-pub(crate) async fn recover_degraded_slot(
-    store: &vm2_store::Store,
-    vm_id: &str,
-    update: &DegradedUpdate,
-) -> Result<bool, http::StatusCode> {
-    let plugins = store.plugins();
-    let previous = match plugins
-        .get_slot_state(vm2_monitors::openai_degraded::PLUGIN_ID, vm_id)
-        .await
-    {
-        Ok(Some(record)) => record,
-        Ok(None) => return Ok(false),
-        Err(e) if matches!(e.sqlstate(), Some("42P01" | "42703")) => return Ok(false),
-        Err(_) => return Err(http::StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let legacy_unknown_manual = previous.status == "unknown"
-        && previous.detection_source.as_deref() == Some("manual_recover");
-    if !previous.restricted
-        && previous.consecutive_degraded == 0
-        && previous.status != "degraded"
-        && !legacy_unknown_manual
-    {
-        return Ok(false);
-    }
-    // The VM route already holds the slot lifecycle lock. Use the plugin's conditional
-    // write so a newer observation wins without taking the monitor lock in reverse order.
-    let mut record = previous.clone();
-    vm2_monitors::openai_degraded::apply_manual_recovery(&mut record, store.now_iso());
-    let committed = plugins
-        .save_probe_state(&record, Some(&previous))
-        .await
-        .map_err(|e| match e.code() {
-            Some("stale_plugin_probe") => http::StatusCode::CONFLICT,
-            _ => http::StatusCode::INTERNAL_SERVER_ERROR,
-        })?;
-    update(format!("codex_vm:{vm_id}").into(), false);
-    committed.publish(store.cache().as_ref());
-    Ok(true)
-}
-
 #[async_trait]
 impl SlotSchedRuntime for P6Runtime {
     fn owns_codex(&self, vm: &Value) -> bool {
@@ -3075,6 +3034,14 @@ impl SlotSchedRuntime for P6Runtime {
         let vm_id = s(vm, "id");
         let (mut rc, mut uf, mut hr) = (0u32, 0u32, 0u32);
         let codex = vm2_schedcfg::codex::is_codex_vm(vm);
+        // The caller holds the scheduling lock. Never wait here on a probe
+        // which might itself be waiting for that lock during a proxy change.
+        let mut decision = if codex {
+            Some(self.degraded_decisions.slot(&vm_id).try_lock_owned()
+                .map_err(|_| http::StatusCode::SERVICE_UNAVAILABLE)?)
+        } else {
+            None
+        };
         if codex {
             let grant = vm2_schedcfg::codex::quota_grant(vm);
             if self
@@ -3118,8 +3085,10 @@ impl SlotSchedRuntime for P6Runtime {
                 }
             }
         }
-        if codex && recover_degraded_slot(&self.store, &vm_id, &self.update_degraded).await? {
-            rc += 1;
+        if let Some(revision) = decision.as_mut() {
+            // Clearing a quota/transport fault invalidates in-flight checks, but only
+            // an explicit operator action or a verified recovery can release a quality hold.
+            **revision = revision.wrapping_add(1);
         }
         self.engine_delete_sticky(&vm_id);
         if !codex {
@@ -3350,7 +3319,7 @@ impl SlotFleetRuntime for P6Runtime {
     fn afo_config(&self) -> Value {
         self.p6.afo_config()
     }
-    fn occupied_ids(&self) -> Vec<String> {
+    async fn occupied_ids(&self, native: bool) -> Result<Vec<String>, String> {
         let mut out: Vec<String> = self
             .accounts
             .list()
@@ -3364,9 +3333,13 @@ impl SlotFleetRuntime for P6Runtime {
         out.extend(vm2_slot::lifecycle::VmPgMirror::pending_deletes(
             self.slots.mirror.as_ref(),
         ));
+        if native {
+            out.extend(self.store.codex_slot_runtime().slot_history_ids().await
+                .map_err(|_| "读取槽位授权历史失败".to_owned())?);
+        }
         out.sort();
         out.dedup();
-        out
+        Ok(out)
     }
     fn telemetry_default_enabled(&self) -> bool {
         self.routing_now()
@@ -3617,16 +3590,8 @@ impl SlotCreateRuntime for P6Runtime {
             },
         })
     }
-    fn historic_ids(&self) -> Vec<String> {
-        self.accounts
-            .list()
-            .iter()
-            .filter_map(|a| {
-                a.get("account_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect()
+    async fn historic_ids(&self, native: bool) -> Result<Vec<String>, String> {
+        SlotFleetRuntime::occupied_ids(self, native).await
     }
     fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
         self.vm_create_quota(id)
@@ -4593,7 +4558,7 @@ impl SlotCredRuntime for P6Runtime {
     }
 
     fn host_supports_official_cc(&self, vm: &Value) -> bool {
-        self.host.installer.official_cc().0.supported(&obj(vm))
+        self.host.exec.official_cc().supported(&obj(vm))
     }
 
     async fn lock_codex_clear(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {

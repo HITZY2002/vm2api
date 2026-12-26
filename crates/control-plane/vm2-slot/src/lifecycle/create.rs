@@ -113,6 +113,12 @@ pub struct CreateSpec {
 
 /// Host checks, identity and registry the record assembly needs (vm2d glue).
 pub trait CreateEnv: Send + Sync {
+    fn native_only(&self) -> bool {
+        false
+    }
+    fn codex_requires_vm(&self) -> bool {
+        false
+    }
     /// `probeLocalKvm({ routing })` → `Err(message)` when KVM is unusable.
     fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>>;
     /// Native Linux CRAG support on the control-plane host.
@@ -392,28 +398,29 @@ impl BodyFactory<'_> {
         let start_now = body.get("start") != Some(&JsValue::Bool(false))
             && body.get("auto_start") != Some(&JsValue::Bool(false))
             && body.get("status").and_then(JsValue::as_str) != Some("stopped");
-        let codex_create = normalize_vm_kind(&JsValue::Object(body.clone())) == VmKind::Codex;
+            let request_vm = JsValue::Object(body.clone());
+            if self.env.native_only() {
+                crate::kind::native_slot_check(&request_vm, true)
+                    .map_err(|(code, msg)| bad(400, code, msg))?;
+            }
+            let codex_create = normalize_vm_kind(&request_vm) == VmKind::Codex;
         let vm_cfg = normalize_vm_config(self.routing.get("vm"));
         let default_runtime = self
             .defaults
             .runtime
             .clone()
             .unwrap_or_else(|| vm_cfg.default_runtime.clone());
+        // Honour the deployment contract without changing the upstream host default
+        // for installations that do not require isolated runtime containers.
+            let codex_default = if self.env.native_only() || self.env.codex_requires_vm() {
+            "docker"
+        } else {
+            "host"
+        };
+        let fallback = if codex_create { codex_default } else { &default_runtime };
         let runtime = match body.get("runtime_type") {
-            None | Some(JsValue::Null) => {
-                if codex_create {
-                    "host".to_string()
-                } else {
-                    default_runtime.clone()
-                }
-            }
-            Some(JsValue::String(s)) if s.is_empty() => {
-                if codex_create {
-                    "host".to_string()
-                } else {
-                    default_runtime.clone()
-                }
-            }
+            None | Some(JsValue::Null) => fallback.to_owned(),
+            Some(JsValue::String(s)) if s.is_empty() => fallback.to_owned(),
             Some(v) => {
                 let k = js_trim(&v.to_js_string()).to_lowercase();
                 let allowed = if codex_create {
@@ -457,6 +464,8 @@ impl BodyFactory<'_> {
             } else {
                 Some(kernel_for_index(idx).to_string())
             }
+            } else if runtime == "docker" && (self.env.native_only() || self.env.codex_requires_vm()) {
+            Some("debian-12".to_string())
         } else {
             Some(kernel_for_index(idx).to_string())
         };
@@ -1324,13 +1333,17 @@ fn deferred_crag(code: &str) -> bool {
 }
 
 /// Releases a reservation on drop.
-struct Reservation<'a> {
+#[must_use]
+pub struct Reservation<'a> {
     set: &'a std::sync::Mutex<BTreeSet<String>>,
     id: String,
     held: bool,
 }
 
 impl Reservation<'_> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     fn release(&mut self) {
         if self.held {
             self.held = false;
@@ -1354,13 +1367,22 @@ pub fn sanitize_requested_id(raw: &str) -> String {
 }
 
 impl SlotLifecycle {
-    /// Pick the id: `body.id` or `vm-<pad(nextNumericIndex)>`; reserve it.
+    /// Package imports and ordinary creates must reserve in the same critical section.
+    pub fn reserve_package_id(&self, historic_ids: Vec<String>) -> Result<Reservation<'_>, StepError> {
+        let (id, _) = self.allocate_id(&CreateSpec { historic_ids, ..Default::default() })?;
+        Ok(Reservation { set: &self.reserved, id, held: true })
+    }
+
+    /// Pick a free local ID and hold it until the caller publishes the record.
     pub fn allocate_id(&self, spec: &CreateSpec) -> Result<(String, u64), StepError> {
         let pending = self.deps.mirror.pending_deletes();
         let mut reserved = self.reserved.lock().expect("reserved lock");
         let mut seen: Vec<JsValue> = Vec::new();
         for f in crate::vm_file::list_vm_record_files(&self.deps.store.vms_dir()) {
             let stem = f.trim_end_matches(".json");
+            if self.deps.env.native_only() {
+                seen.push(JsValue::Object(JsObject::new().with("id", stem)));
+            }
             if let Some(vm) = self.read(stem) {
                 // A file whose content id differs still occupies its own name (S6-11).
                 if vm.get("id").map(JsValue::to_js_string).as_deref() != Some(stem) {
@@ -1383,13 +1405,42 @@ impl SlotLifecycle {
             o.set("id", h.as_str());
             seen.push(JsValue::Object(o));
         }
-        let idx = next_numeric_index(seen.iter());
-        let raw = spec
-            .requested_id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("vm-{}", pad_vm(idx as f64)));
-        let id = sanitize_requested_id(&raw);
+        // Keep allocation inside the reservation lock. Include pending, archived
+        // and reserved IDs, since slot display names can be changed independently.
+        let (id, idx) = if self.deps.env.native_only() {
+            let mut indices: BTreeSet<u32> = seen.iter().filter_map(|v| {
+                crate::kind::native_slot_index(v.get("id")?.as_str()?)
+            }).collect();
+            // Never attach a new account to a previous account's orphaned data directory.
+            match std::fs::read_dir(self.deps.store.vms_dir()) {
+                Ok(entries) => for item in entries {
+                    let item = item.map_err(|_| StepError::new(503, "slot_storage_unavailable", "读取账号目录失败"))?;
+                    let name = item.file_name();
+                    if let Some(n) = name.to_str().and_then(crate::kind::native_slot_index) {
+                        indices.insert(n);
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(StepError::new(503, "slot_storage_unavailable", "读取账号目录失败")),
+            }
+            let n = match spec.requested_id.as_deref().filter(|s| !s.is_empty()) {
+                Some(raw) => crate::kind::native_slot_index(raw)
+                    .ok_or_else(|| StepError::new(400, "invalid_id", "账号编号格式应为 gpt-slot-NN"))?,
+                None => indices.last().copied().unwrap_or(1) + 1,
+            };
+            if n > 999_999 {
+                return Err(StepError::new(409, "slot_id_exhausted", "账号编号已用尽"));
+            }
+            if n == 1 || indices.contains(&n) {
+                return Err(StepError::new(409, "vm_id_exists", "vm id exists"));
+            }
+            (format!("gpt-slot-{n:02}"), u64::from(n))
+        } else {
+            let idx = next_numeric_index(seen.iter());
+            let raw = spec.requested_id.clone().filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("vm-{}", pad_vm(idx as f64)));
+            (sanitize_requested_id(&raw), idx)
+        };
         if !is_valid_vm_id(&id) {
             return Err(StepError::new(400, "invalid_id", "invalid id"));
         }
@@ -1876,6 +1927,8 @@ pub(crate) mod codex_lifecycle_tests {
     use std::sync::{Arc, Mutex};
 
     struct TestCreateEnv {
+        requires_vm: bool,
+        native_only: bool,
         providers: Mutex<Vec<String>>,
         probes: Mutex<Vec<JsObject>>,
         specs_root: Option<std::path::PathBuf>,
@@ -1883,6 +1936,8 @@ pub(crate) mod codex_lifecycle_tests {
     impl TestCreateEnv {
         fn new() -> Self {
             Self {
+                requires_vm: false,
+                native_only: false,
                 providers: Mutex::new(Vec::new()),
                 probes: Mutex::new(Vec::new()),
                 specs_root: None,
@@ -1890,6 +1945,12 @@ pub(crate) mod codex_lifecycle_tests {
         }
     }
     impl CreateEnv for TestCreateEnv {
+        fn native_only(&self) -> bool {
+            self.native_only
+        }
+        fn codex_requires_vm(&self) -> bool {
+            self.requires_vm
+        }
         fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
@@ -2259,6 +2320,13 @@ pub(crate) mod codex_lifecycle_tests {
         Arc<StubRuntime>,
         Arc<RecordingScheduler>,
     ) {
+        make_lifecycle_with_env(root, SlotEnv::empty())
+    }
+
+    fn make_lifecycle_with_env(
+        root: &std::path::Path,
+        env: SlotEnv,
+    ) -> (Arc<SlotLifecycle>, Arc<StubRuntime>, Arc<RecordingScheduler>) {
         let clock = Arc::new(SystemClock);
         let root_str = root.to_string_lossy().to_string();
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
@@ -2282,13 +2350,85 @@ pub(crate) mod codex_lifecycle_tests {
             panel: Arc::new(NoopPanel),
             identity: Arc::new(StubIdentity),
             clock,
-            env: SlotEnv::empty(),
+            env,
             recover_settle_ms: 0,
             cluster: None,
         });
         (lc, runtime, sched)
     }
 
+    #[test]
+    fn native_id_allocation_accounts_for_history_and_pending_reservations() {
+        let root = std::env::temp_dir().join(format!("native-{}", super::super::power::uuid_v4()));
+        let (lc, _, _) = make_lifecycle_with_env(&root, SlotEnv::empty().with("VM2_NATIVE_ONLY", "1"));
+        let mut spec = CreateSpec {
+            historic_ids: vec!["gpt-slot-23".into(), "unrelated-90".into()],
+            ..Default::default()
+        };
+        assert_eq!(lc.allocate_id(&spec).unwrap(), ("gpt-slot-24".into(), 24));
+        assert_eq!(lc.allocate_id(&spec).unwrap(), ("gpt-slot-25".into(), 25));
+        let guard = lc.reserve_package_id(spec.historic_ids.clone()).unwrap();
+        assert_eq!(guard.id(), "gpt-slot-26");
+        assert_eq!(lc.allocate_id(&spec).unwrap().0, "gpt-slot-27");
+        spec.requested_id = Some("gpt-slot-26".into());
+        assert!(lc.allocate_id(&spec).is_err());
+        drop(guard);
+        assert_eq!(lc.allocate_id(&spec).unwrap().0, "gpt-slot-26");
+        for id in ["gpt-slot-23", "gpt-slot-24", "gpt-slot-026", "gpt-slot-26/", "vm-26", "gpt-slot-00", "gpt-slot-01"] {
+            spec.requested_id = Some(id.into());
+            assert!(lc.allocate_id(&spec).is_err(), "{id}");
+        }
+        std::fs::create_dir_all(root.join("vms/gpt-slot-32")).unwrap();
+        spec.requested_id = None;
+        assert_eq!(lc.allocate_id(&spec).unwrap().0, "gpt-slot-33");
+        if root.exists() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn native_create_and_reactivation_reject_incompatible_slots() {
+        let mut env = TestCreateEnv::new();
+        env.native_only = true;
+        let factory = |body| BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller { role: "admin".into(), ..Default::default() },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let base = JsObject::new().with("platform", "openai").with("start", false);
+        for (key, value, expected) in [
+            ("runtime_type", "host", "native_docker_required"),
+            ("runtime_type", "host-kernel", "native_docker_required"),
+            ("runtime_type", "kvm", "native_docker_required"),
+            ("runtime_type", "unknown", "native_docker_required"),
+            ("node_id", "other", "native_local_required"),
+            ("dataplane", "crag", "dataplane_retired"),
+            ("dataplane", "wrap", "dataplane_retired"),
+            ("kernel", "crag-debian13", "dataplane_retired"),
+            ("platform", "anthropic", "dataplane_retired"),
+        ] {
+            let f = factory(base.clone().with(key, value));
+            let err = f.build("gpt-slot-24", 24, &[]).await.err().expect("runtime refused");
+            assert_eq!(err.code, expected);
+        }
+        let built = factory(base).build("gpt-slot-24", 24, &[]).await.unwrap();
+        let vm = JsValue::Object(built.record.clone());
+        assert_eq!(vm.get("kernel").and_then(JsValue::as_str), Some("debian-12"));
+        assert!(crate::kind::native_slot_check(&vm, false).is_ok());
+        for bad in [
+            built.record.clone().with("runtime_type", "host"),
+            built.record.clone().with("runtime", JsObject::new().with("type", "kvm")),
+            built.record.clone().with("runtime", JsObject::new().with("type", "docker").with("container", "kin-gpt-slot-02")),
+            built.record.clone().with("runtime", JsObject::new()),
+            built.record.clone().with("node_id", "other"),
+            built.record.clone().with("id", "vm-24"),
+        ] {
+            assert!(crate::kind::native_slot_check(&JsValue::Object(bad), false).is_err());
+        }
+    }
     /// `computer_os`: Claude slots record the chosen system and the concrete computer the
     /// probe builds; `auto` resolves through the slot's 3-OS draw; bad values are a 400;
     /// Codex slots ignore it.
@@ -2848,7 +2988,9 @@ pub(crate) mod codex_lifecycle_tests {
         let lc_no_cluster = make_lc(require_vm_env.clone(), None);
         let mut docker_body = JsObject::new();
         docker_body.set("platform", "openai");
-        docker_body.set("runtime_type", "docker");
+        // Production defaults to Docker even without an explicit runtime_type.
+        let mut env = TestCreateEnv::new();
+        env.requires_vm = true;
         docker_body.set("node_id", "node-1");
         docker_body.set("proxy_id", crate::naming::LOCAL_EGRESS_ID);
         let f = BodyFactory {

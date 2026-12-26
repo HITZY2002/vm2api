@@ -1,4 +1,6 @@
+import { lazy, Suspense, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import { ChevronDown, Fingerprint } from 'lucide-react'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -13,12 +15,11 @@ import {
 } from '@/components/ui/select'
 import { TabsContent } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import {
-  kernelRouteHint,
-  kernelRouteLabel,
-} from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
+import { localCodexDocker } from './dataplane-contract'
+
+const FingerprintPanel = lazy(() => import('./fingerprint/panel'))
 
 type VmTestTabProps = {
   vm: Vm
@@ -29,8 +30,6 @@ type VmTestTabProps = {
   reasoningEffort: string
   credType: CredType
   isCodex?: boolean
-  dataplane?: string | null
-  cragKernelVersion?: 'legacy' | 'v2' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
@@ -73,8 +72,6 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     reasoningEffort,
     credType,
     isCodex = false,
-    dataplane,
-    cragKernelVersion,
     result,
     running,
     modelsRefreshing,
@@ -88,8 +85,60 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     schedule,
   } = props
 
+  const [showFingerprint, setShowFingerprint] = useState(false)
+  const selected = model || models[0]?.id || ''
+  if (!vm.gemini && !localCodexDocker(vm)) {
+    return (
+      <p role='status'>
+        该历史配置不支持发送测试请求。请在本机 Codex Docker 账号上进行测试。
+      </p>
+    )
+  }
   return (
     <>
+      {localCodexDocker(vm) && (
+        <Card className={props.className}>
+          <CardHeader className='py-3'>
+            <button
+              type='button'
+              aria-expanded={showFingerprint}
+              className='flex w-full items-center gap-2 rounded-md text-left text-sm font-medium'
+              onClick={() => setShowFingerprint((s) => !s)}
+            >
+              <Fingerprint className='size-4 text-primary' />
+              模型指纹 · Dubias
+              <ChevronDown
+                className={
+                  showFingerprint
+                    ? 'ml-auto size-4 rotate-180'
+                    : 'ml-auto size-4'
+                }
+              />
+            </button>
+          </CardHeader>
+          {showFingerprint && (
+            <CardContent className='pt-0'>
+              <Suspense fallback={<p role='status'>正在加载指纹检测…</p>}>
+                <FingerprintPanel
+                  key={JSON.stringify([
+                    vm.id,
+                    vm.account_uuid,
+                    vm.email,
+                    vm.has_token,
+                    selected,
+                    reasoningEffort,
+                  ])}
+                  vm={vm}
+                  model={selected}
+                  effort={reasoningEffort || 'medium'}
+                  busy={running}
+                  allowed={canRefreshModels}
+                />
+              </Suspense>
+            </CardContent>
+          )}
+        </Card>
+      )}
       <Card className={props.className}>
         <CardHeader className='pb-2'>
           <CardTitle className='text-sm'>发一条测试对话</CardTitle>
@@ -160,25 +209,12 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <Label>凭证</Label>
             <p className='text-xs text-muted-foreground'>
               {isCodex
-                ? 'GPT OAuth · Codex kernel / OpenAI Responses'
+                ? 'Codex OAuth · Docker · 官方 App Server'
                 : credType === 'none'
-                  ? '无凭证 · 测试会被拒绝，请先导入凭证'
-                  : `${credTypeLabel(credType)}${
-                      credType === 'setup-token' || credType === 'apikey'
-                        ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
-                        : ' · 按官方 Claude Code 请求形态测试'
-                    }`}
+                  ? '请先完成账号授权'
+                  : credTypeLabel(credType)}
             </p>
           </div>
-          {isCodex ? null : (
-            <div className='space-y-1'>
-              <Label>内核</Label>
-              <p className='text-xs text-muted-foreground'>
-                {kernelRouteLabel(dataplane, cragKernelVersion)}。
-                {kernelRouteHint(dataplane, cragKernelVersion)}
-              </p>
-            </div>
-          )}
           <div className='flex gap-2'>
             <Button onClick={onTest} disabled={running} loading={running}>
               开始测试

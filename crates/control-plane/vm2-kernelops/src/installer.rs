@@ -21,7 +21,7 @@ use crate::release::{PullEnv, ReleaseSource};
 use crate::wrap::{CC_NODE_BIN, WRAP_CLI_BIN, WrapFiles};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vm2_panel::handlers::kernels::DataplaneTargets;
+use vm2_panel::p8::wiring::DataplaneTargets;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;

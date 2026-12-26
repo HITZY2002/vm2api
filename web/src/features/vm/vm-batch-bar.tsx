@@ -9,8 +9,10 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { hasQualityRestriction } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
+import { qualityHint } from '@/features/vm/clear-restriction'
 import {
   partitionBatchTargets,
   quickSelectIds,
@@ -157,6 +159,9 @@ export function VmBatchBar({
         ) : null}
       </div>
 
+      {perms.recover && selectedVms.some(hasQualityRestriction) ? (
+        <p className='basis-full text-xs text-muted-foreground'>{qualityHint}</p>
+      ) : null}
       <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto'>
         {perms.recover ? (
           <Button

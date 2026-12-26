@@ -641,6 +641,42 @@ fn interrupt_finishes_once_and_preserves_only_done_items() {
 }
 
 #[test]
+fn ws_native_eof_closes_only_selected_unfinished_codex_stream() {
+    use super::ws_session::native_ws_missing_terminal;
+    use gateway_upstream::{CodexResponseOwner, ResponseMetadata};
+    let metadata = ResponseMetadata {
+        codex_owner: Some(CodexResponseOwner {
+            node_key: "codex_vm:a".into(),
+            account_id: Some("workspace-one".into()),
+            kernel_account: None,
+        }),
+        ..Default::default()
+    };
+    let node = Some("codex_vm:a");
+    let mut obs = WsTurnObserver::default();
+    assert!(native_ws_missing_terminal(true, &metadata, node, false, &obs));
+    obs.observe_frame_str(r#"{"type":"response.created","response":{"id":"resp_a"}}"#);
+    obs.observe_frame_str(r#"{"type":"response.output_item.done","item":{"id":"done"}}"#);
+    assert!(native_ws_missing_terminal(true, &metadata, node, false, &obs));
+    assert!(!obs.should_remember());
+    for (native, owner, chosen, cancelled) in [
+        (false, &metadata, node, false),
+        (true, &metadata, node, true),
+        (true, &metadata, None, false),
+        (true, &metadata, Some("codex_vm:b"), false),
+        (true, &ResponseMetadata::default(), node, false),
+    ] {
+        assert!(!native_ws_missing_terminal(native, owner, chosen, cancelled, &obs));
+    }
+    for kind in ["response.completed", "response.failed", "response.incomplete", "error"] {
+        let mut current = WsTurnObserver::default();
+        current.observe_frame_str(&json!({"type":kind}).to_string());
+        assert!(current.terminal.is_some());
+        assert!(!native_ws_missing_terminal(true, &metadata, node, false, &current));
+    }
+}
+
+#[test]
 fn ws_control_frame_peek_also_detects_response_interrupt() {
     assert_eq!(
         peek_ws_control_frame_kind(
@@ -744,6 +780,99 @@ fn ws_protocol_warmup_checks_generate_false_and_store_not_true() {
     )
     .unwrap();
     assert!(!is_ws_protocol_warmup(&normal));
+}
+
+fn ws_summary_message(text: &str) -> serde_json::Value {
+    json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+}
+
+#[test]
+fn ws_codex_local_summary_replaces_both_replay_sources() {
+    use super::ws_codec::CODEX_LOCAL_SUMMARY_PREFIX;
+    let mut replay = WsConnectionReplay::new(4, 65536);
+    replay.remember(
+        "old",
+        json!([ws_summary_message("original")]),
+        vec![json!({"type":"custom_tool_call","call_id":"finished"})],
+        None,
+        None,
+        Some("old-chain".to_owned()),
+        false,
+        Default::default(),
+    );
+    let summary = ws_summary_message(&format!("{CODEX_LOCAL_SUMMARY_PREFIX}details"));
+    let mut turn = json!({"input":[
+        {"type":"message","role":"developer","content":"rules"},
+        ws_summary_message("original"),summary,ws_summary_message("next")
+    ]});
+    let expected = turn.clone();
+    assert_eq!(
+        replay
+            .apply_to_turn(turn.as_object_mut().unwrap(), false, |_| panic!("replayed"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(turn, expected);
+    replay.remember_global("old".to_owned(), Default::default());
+    assert!(replay.implicit_global(turn.as_object().unwrap(), false).is_none());
+}
+
+#[test]
+fn ws_codex_local_summary_preserves_explicit_auth_and_delta_semantics() {
+    use super::ws_codec::CODEX_LOCAL_SUMMARY_PREFIX;
+    let mut replay = WsConnectionReplay::new(4, 65536);
+    replay.remember(
+        "prior",
+        json!("original"),
+        vec![json!({"type":"function_call","call_id":"pending"})],
+        None,
+        None,
+        None,
+        false,
+        Default::default(),
+    );
+    let text = format!("{CODEX_LOCAL_SUMMARY_PREFIX}details");
+    let summary = ws_summary_message(&text);
+    let mut turn = json!({"input":[summary],"previous_response_id":"prior"});
+    let expected = turn.clone();
+    let denied = json!({"status":403});
+    let err = replay
+        .apply_to_turn(turn.as_object_mut().unwrap(), false, |_| Err(denied.clone()))
+        .unwrap_err();
+    assert_eq!(err, denied);
+    assert_eq!(turn, expected);
+    turn["previous_response_id"] = json!("unknown");
+    let err = replay
+        .apply_to_turn(turn.as_object_mut().unwrap(), false, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err["error"]["code"], "previous_response_not_found");
+
+    let mut multipart = summary.clone();
+    multipart["content"].as_array_mut().unwrap().push(json!({"type":"input_image"}));
+    for delta in [
+        json!([ws_summary_message("next")]),
+        json!([ws_summary_message("Another language model started to solve this problem")]),
+        json!([ws_summary_message(&format!("quoted: {text}"))]),
+        json!([ws_summary_message(&format!("{CODEX_LOCAL_SUMMARY_PREFIX}  "))]),
+        json!([multipart]),
+        json!([summary,{"type":"function_call_output","call_id":"pending","output":"ok"}]),
+    ] {
+        let mut body = json!({"input":delta});
+        replay
+            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
+            .unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[1]["call_id"], "pending");
+        assert_eq!(&input[2..], delta.as_array().unwrap().as_slice());
+    }
+}
+
+#[test]
+fn ws_codex_large_history_borrows_until_replay() {
+    let input = json!([{"type":"function_call_output","output":"x".repeat(256 * 1024)}]);
+    let normalized = super::ws_codec::normalize_ws_responses_input(Some(&input));
+    assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)));
+    assert!(std::ptr::eq(&normalized[0], &input[0]));
 }
 
 #[test]
@@ -1306,6 +1435,49 @@ async fn body_read_error_distinguishes_length_limit_413_from_stream_reset_400() 
     ));
     let resp_400 = body_read_error_response(WireProtocol::OpenAiResponses, io_err, 16);
     assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn ws_retry_after_only_carries_one_bounded_numeric_hint() {
+    use super::ws_codec::{ws_rendered_error_frame, ws_retry_after};
+    use http::{HeaderValue, StatusCode, header::RETRY_AFTER};
+    let mut response = gateway_proto::wire::RenderedClientResponse::json(
+        StatusCode::TOO_MANY_REQUESTS,
+        Bytes::from_static(br#"{"error":{"code":"pool_rate_limited","message":"wait"}}"#),
+    );
+    response
+        .headers
+        .insert("x-vm2-private", HeaderValue::from_static("internal"));
+    assert!(ws_rendered_error_frame(&response).get("headers").is_none());
+    for raw in ["", "+3", "0", "-1", "1.5", "60, 70", "605101", "9999999", "soon"] {
+        response
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static(raw));
+        assert!(ws_rendered_error_frame(&response).get("headers").is_none());
+    }
+    response
+        .headers
+        .insert(RETRY_AFTER, HeaderValue::from_static("60"));
+    let frame = ws_rendered_error_frame(&response);
+    assert_eq!(frame["headers"], json!({"retry-after":"60"}));
+    assert_eq!(frame["error"]["code"], "pool_rate_limited");
+    response.status = StatusCode::FORBIDDEN;
+    assert!(ws_rendered_error_frame(&response).get("headers").is_none());
+    response.status = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(
+        ws_rendered_error_frame(&response)["headers"]["retry-after"],
+        "60"
+    );
+    response
+        .headers
+        .append(RETRY_AFTER, HeaderValue::from_static("5"));
+    assert!(ws_rendered_error_frame(&response).get("headers").is_none());
+    let mut queue = json!({"status":429,"headers":{"x-request-id":"public"}});
+    ws_retry_after(&mut queue, Some(1));
+    assert_eq!(
+        queue["headers"],
+        json!({"x-request-id":"public","retry-after":"1"})
+    );
 }
 
 #[test]

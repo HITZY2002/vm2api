@@ -16,7 +16,6 @@ import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
-  geminiCragSubscriptionQueryOptions,
   officialCcBootstrapQueryOptions,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
@@ -468,7 +467,9 @@ describe('VM today sort wording and query convergence', () => {
             ? 'alice'
             : k === 'kin.vm.detail-mode' && saved?.mode === 'detail'
               ? '1'
-              : null,
+              : k === 'kin.vm.quota-mode'
+                ? '0'
+                : null,
       })
       detailHarness.inputs.length = 0
       const client = new QueryClient({
@@ -497,7 +498,7 @@ describe('VM today sort wording and query convergence', () => {
     it('starts from a blank view when nothing was saved', async () => {
       const view = await renderSaved(null)
       expect(view.search).toBe('')
-      // 默认是简明巡检，需关注置顶；正常组里编号升序，Claude 在前。
+      // 已选简明巡检，需关注置顶；正常组里编号升序，Claude 在前。
       expect(view.html).toContain('data-vm-mode="brief"')
       expect(view.rows.slice(0, 4)).toEqual(['vm-03', ...ids(26, 28)])
     })
@@ -661,24 +662,6 @@ describe('VM today sort wording and query convergence', () => {
     ])
   })
 
-  it('keeps default geminiCragSubscriptionQueryOptions queryKey stable and distinguishes sync=true', () => {
-    expect(geminiCragSubscriptionQueryOptions().queryKey).toEqual([
-      'panel',
-      'gemini-environments',
-      'crag-subscription',
-    ])
-    expect(geminiCragSubscriptionQueryOptions(false).queryKey).toEqual([
-      'panel',
-      'gemini-environments',
-      'crag-subscription',
-    ])
-    expect(geminiCragSubscriptionQueryOptions(true).queryKey).toEqual([
-      'panel',
-      'gemini-environments',
-      'crag-subscription',
-      'sync',
-    ])
-  })
 
   // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
   // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
@@ -1808,7 +1791,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
     })
     h.client.setQueryData(['panel', 'vms', 'create-options'], {
-      vm: { default_runtime: 'docker' },
+      vm: { default_runtime: 'host', default_platform: 'anthropic', default_kernel: 'crag-debian13' },
       kvm: { available: false },
     })
     h.apiMock.mockResolvedValue({ id: 'vm-new' })
@@ -1825,6 +1808,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       expect(latestDraft.exit.visible).toBe(false)
       expect(latestDraft.exit.proxyId).toBeNull()
 
+      latestDraft.setName('work-22')
       latestDraft.exit.setValue('px-1')
       h.render(DraftProbe, {})
       expect(latestDraft.exit.visible).toBe(false)
@@ -1840,6 +1824,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         String((createCall?.[1] as { body?: string })?.body || '{}')
       )
       expect(body.proxy_id).toBeUndefined()
+      expect(body).toMatchObject({ name: 'work-22', family: 'codex', platform: 'openai', runtime_type: 'docker', kernel: 'debian-12' })
+      expect(body.machine.memory).toBeDefined()
+      for (const k of ['dataplane', 'id', 'node_id', 'desktop']) expect(body[k]).toBeUndefined()
     } finally {
       h.unmount()
     }
@@ -2005,7 +1992,7 @@ function stubBrowser(options: { mobile?: boolean } = {}) {
   }
 }
 
-describe('列表页的两种模式、平台和抽屉', () => {
+describe('列表页的三种模式、平台和抽屉', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.resetModules()
@@ -2033,8 +2020,14 @@ describe('列表页的两种模式、平台和抽屉', () => {
     role?: string
     platform?: 'claude' | 'gpt' | 'gemini'
     mobile?: boolean
+    preference?: 'brief' | 'legacy' | 'fresh'
   }) {
     const browser = stubBrowser(options)
+    if (!options.preference || options.preference === 'brief') {
+      browser.local.set('kin.vm.quota-mode', '0')
+    } else if (options.preference === 'legacy') {
+      browser.local.set('kin.vm.usage-view.v1', 'quota')
+    }
     const h = await setupStatefulQueryHarness()
     h.apiMock.mockResolvedValue({})
     h.client.setQueryData(['panel', 'me'], { role: options.role ?? 'admin' })
@@ -2110,6 +2103,21 @@ describe('列表页的两种模式、平台和抽屉', () => {
   const call = (fn: unknown, ...args: unknown[]) =>
     (fn as (...args: unknown[]) => void)(...args)
 
+  it.each([
+    ['admin', 'fresh', 'quota'],
+    ['admin', 'legacy', 'quota'],
+    ['admin', 'brief', 'brief'],
+    ['user', 'legacy', 'brief'],
+    ['guest', 'fresh', 'brief'],
+  ] as const)('keeps %s %s preference in %s mode', async (role, preference, mode) => {
+    const page = await mountList({ role, preference })
+    try {
+      expect(page.mode()).toBe(mode)
+    } finally {
+      page.unmount()
+    }
+  })
+
   it('按 V 换模式：搜索、状态、供应商和已勾选的都还在，从顶部看起', async () => {
     const page = await mountList({ platform: 'gpt' })
     try {
@@ -2148,6 +2156,10 @@ describe('列表页的两种模式、平台和抽屉', () => {
       // 模式是个人偏好，刷新后沿用。
       expect(page.browser.local.get('kin.vm.detail-mode')).toBe('1')
 
+      page.act(() => page.browser.press('V'))
+      expect(page.mode()).toBe('quota')
+      expect(page.browser.local.get('kin.vm.quota-mode')).toBe('1')
+      expect(page.search().value).toBe('alpha')
       page.act(() => page.browser.press('V'))
       expect(page.mode()).toBe('brief')
       expect([...(page.list().selection as Selection).selectedIds]).toEqual([

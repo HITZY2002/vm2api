@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn native_validation_requires_private_pre_dispatch_evidence() {
+    let mut h = HeaderMap::new();
+    h.insert("x-codex-transport", "app-server".parse().unwrap());
+    h.insert("x-kin-upstream-sent", "0".parse().unwrap());
+    let bad = StatusCode::BAD_REQUEST;
+    assert!(native_pre_dispatch_validation(bad, &h, true).is_none());
+    h.insert("x-vm2-native-validation", "invalid_tools".parse().unwrap());
+    assert!(matches!(native_pre_dispatch_validation(bad, &h, true),
+        Some(GatewayError::Blocked { http_status: 400, code, .. }) if code == "invalid_tools"));
+    assert!(native_pre_dispatch_validation(bad, &h, false).is_none());
+    for status in [401, 403, 409, 422, 429, 502] {
+        assert!(native_pre_dispatch_validation(StatusCode::from_u16(status).unwrap(), &h, true).is_none());
+    }
+    for (name, value) in [
+        ("x-kin-upstream-sent", "1"),
+        ("x-codex-transport", "http-sse"),
+        ("x-vm2-native-validation", "unexpected text"),
+    ] {
+        let mut other = h.clone();
+        other.insert(name, value.parse().unwrap());
+        assert!(native_pre_dispatch_validation(bad, &other, true).is_none());
+        other.remove(name);
+        assert!(native_pre_dispatch_validation(bad, &other, true).is_none());
+    }
+}
+
+#[test]
+fn native_conflict_exposes_only_private_unsent_callback_codes() {
+    let mut h = HeaderMap::new();
+    h.insert("x-codex-transport", "app-server".parse().unwrap());
+    h.insert("x-kin-upstream-sent", "0".parse().unwrap());
+    let status = StatusCode::CONFLICT;
+    let make = |code: &str, message: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "error":{"type":"invalid_request_error", "code":code, "message":message}
+        })).unwrap()
+    };
+    for name in ["native_continuation_expired_or_wrong_slot", "missing_or_unknown_tool_call_id",
+                 "native_tools_changed_start_new_thread", "native_tool_output_type_mismatch"] {
+        let body = make(name, name);
+        assert!(matches!(native_pre_dispatch_conflict(status, &h, true, &body),
+            Some(GatewayError::Blocked { http_status: 409, code, message })
+                if code == name && message == name));
+        assert!(native_pre_dispatch_conflict(status, &h, false, &body).is_none());
+        assert!(native_pre_dispatch_conflict(StatusCode::UNAUTHORIZED, &h, true, &body).is_none());
+        assert!(native_pre_dispatch_conflict(status, &h, true, &make(name, "detail")).is_none());
+        for (key, value) in [("x-kin-upstream-sent", "1"), ("x-codex-transport", "http-sse")] {
+            let mut altered = h.clone();
+            altered.insert(key, value.parse().unwrap());
+            assert!(native_pre_dispatch_conflict(status, &altered, true, &body).is_none());
+            altered.remove(key);
+            assert!(native_pre_dispatch_conflict(status, &altered, true, &body).is_none());
+        }
+    }
+    for other in ["account_generation_mismatch", "native_turn_cancelled", "unknown", ""] {
+        assert!(native_pre_dispatch_conflict(status, &h, true, &make(other, other)).is_none());
+    }
+    assert!(native_pre_dispatch_conflict(status, &h, true, b"{").is_none());
+}
+
+#[test]
+fn native_route_rejects_mock_shared_and_other_slots() {
+    let root = Path::new("/qa");
+    let vm = "gpt-slot-22";
+    let mut target = ResolvedCodexTarget {
+        socket_path: root.join("vms/gpt-slot-22/run/codex-kernel.sock"),
+        token: None,
+        is_shared: false,
+    };
+    assert!(require_local_app_server_target(root, vm, &target, false, true).is_ok());
+    assert!(require_local_app_server_target(root, vm, &target, true, true).is_err());
+    assert!(require_local_app_server_target(root, vm, &target, false, false).is_err());
+    assert!(require_local_app_server_target(root, "gpt-slot-02", &target, false, true).is_err());
+    target.is_shared = true;
+    assert!(require_local_app_server_target(root, vm, &target, false, true).is_err());
+}
+
+#[test]
 fn inject_identity_pins_registered_installation_id_over_synthesized() {
     use gateway_platform::codex_oauth::CodexKernelOptions;
     let registered = "9c2aff04-451e-4a76-b550-4da28744764a";
@@ -2217,6 +2295,32 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn slot_socket_can_appear_during_connect_before_any_request_is_sent() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("codex-kernel.sock");
+    let delayed = async {
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let server = tokio::net::UnixListener::bind(&path).unwrap();
+        server.accept().await.unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (connected, _) = tokio::join!(connect_ready_slot(&path), delayed);
+        connected.unwrap();
+    })
+    .await
+    .unwrap();
+    let other = dir.join("codex-shared-kernel.sock");
+    let err = tokio::time::timeout(Duration::from_millis(300), connect_ready_slot(&other))
+        .await
+        .expect("shared socket must not wait")
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 /// Two logins can share a workspace, and a dedicated or remote kernel reports nothing else. A
