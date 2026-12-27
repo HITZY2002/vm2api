@@ -282,6 +282,21 @@ fn fingerprint_round_rejects_changed_authorization_slot_and_parameters() {
     assert!(FingerprintInput::parse(&args).is_none());
 }
 
+/// Only an object selects a Dubias sample. The panel handler always sends the
+/// key, using `null` for a normal test chat (upstream v2.0.276 `ops.rs`).
+fn is_fingerprint_request(args: &Value) -> bool {
+    args["fingerprint"].is_object()
+}
+
+#[cfg(test)]
+#[test]
+fn panel_test_chat_null_fingerprint_is_a_normal_test_chat() {
+    assert!(!is_fingerprint_request(&json!({"model":"gpt-6.3-astra","prompt":"hi","fingerprint":null})));
+    assert!(!is_fingerprint_request(&json!({"model":"gpt-6.3-astra","prompt":"hi"})));
+    assert!(!is_fingerprint_request(&json!({"fingerprint":false})));
+    assert!(is_fingerprint_request(&json!({"fingerprint":{"method":"dubias-v1","round":"r"}})));
+}
+
 impl Shared {
     /// Common readiness and grant checks for both kinds of single-slot diagnostics.
     pub(super) async fn quality_snapshot(&self,id:&str,model:&str) -> Option<vm2_monitors::openai_degraded::quality::Snapshot> {
@@ -341,7 +356,7 @@ impl Shared {
     /// Panel `POST /api/panel/vms/:id/test-chat`: executes `runVmTestChat` over the in-process
     /// gateway dataplane router with `node_cooldown` rewrite and 401 revoked-token probe recording.
     pub async fn panel_test_chat(&self, vm_id: &str, args: &Value) -> Value {
-        if args.get("fingerprint").is_some() {
+        if is_fingerprint_request(args) {
             return self.fingerprint_sample(vm_id,args).await;
         }
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
