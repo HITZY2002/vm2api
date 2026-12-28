@@ -475,7 +475,7 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         packet = envelope(items, **options)
         return await asyncio.wait_for(self.pool.dispatch(self.req, str(self.number), packet), 2.0)
 
-    async def test_spent_result_cannot_be_replayed_as_full_history(self):
+    async def test_spent_result_rejects_delta_replay_but_recovers_self_contained_history(self):
         first=await self.run_request([call(),event('rawResponse/completed',responseId='r1')],tools=[TOOL])
         item,=first.terminal()['output']
         key=item['call_id']
@@ -484,33 +484,43 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
                                     previous_response_id=first.terminal()['id'])
         self.assertEqual(good.terminal()['status'],'completed')
         self.assertEqual(len(self.app.responses),1)
-        for replay in (history,history+[DEV],[USER,item,dict(output(key),output='changed')]):
-            dup=await self.pool.dispatch(self.req,'retry',envelope(replay,tools=[TOOL]))
+        for bad_replay in ([output(key)], [USER, dict(item, type='custom_tool_call'), output(key)]):
+            dup=await self.pool.dispatch(self.req,'bad-retry',envelope(bad_replay,tools=[TOOL]))
             self.assertEqual(dup.status,409)
             self.assertIn(b'native_continuation_expired_or_wrong_slot',dup.body)
         self.assertEqual(self.app.thread,1)
-        self.assertEqual(len(self.app.responses),1)
         self.assertFalse(self.pool.counters['history_recovered'])
-        self.assertEqual(self.pool.counters['duplicate_history_results'],3)
+        self.assertEqual(self.pool.counters['duplicate_history_results'],2)
+        for idx, replay in enumerate((history,history+[DEV],[USER,item,dict(output(key),output='changed')]), 1):
+            rec=await self.run_request([message(),finished()],replay,tools=[TOOL])
+            self.assertEqual(rec.terminal()['status'],'completed')
+            self.assertEqual(self.pool.counters['history_recovered'],idx)
+        self.assertEqual(self.app.thread,4)
+        self.assertEqual(len(self.app.responses),1)
+        self.assertEqual(self.pool.counters['duplicate_history_results'],5)
         self.assertFalse(self.pool.inflight_results)
         self.assertTrue(all(isinstance(k,bytes) and len(k)==32 for k in self.pool.completed_results))
         new=await self.run_request([message(),finished()],history+[USER])
         self.assertEqual(new.terminal()['status'],'completed')
 
-    async def test_completed_history_and_compaction_are_not_cold_replayed_twice(self):
+    async def test_completed_history_and_compaction_rehydrate_without_driving_retired_callback(self):
         cid=proto.uid('call_')
         history=[USER,fn_call(cid),output(cid)]
         good=await self.run_request([message(),finished()],history,tools=[TOOL])
         self.assertEqual(good.terminal()['status'],'completed')
-        dup=await self.pool.dispatch(self.req,'again',envelope(history))
-        self.assertEqual(dup.status,409)
-        self.assertEqual(self.pool.counters['history_recovered'],1)
+        rec=await self.run_request([message(),finished()],history,tools=[TOOL])
+        self.assertEqual(rec.terminal()['status'],'completed')
+        self.assertEqual(self.pool.counters['history_recovered'],2)
+        delta_dup=await self.pool.dispatch(self.req,'delta-again',envelope([output(cid)]))
+        self.assertEqual(delta_dup.status,409)
         first=await self.run_request([call(),event('rawResponse/completed',responseId='r2')],tools=[TOOL])
         item,=first.terminal()['output']
         history=[USER,item,output(item['call_id'])]
         await self.run_request([message(),finished()],history+[USER])
-        dup=await self.pool.dispatch(self.req,'replay',envelope(history))
-        self.assertEqual(dup.status,409)
+        delta_after_compact=await self.pool.dispatch(self.req,'delta-replay',envelope([output(item['call_id'])]))
+        self.assertEqual(delta_after_compact.status,409)
+        rec_after_compact=await self.run_request([message(),finished()],history,tools=[TOOL])
+        self.assertEqual(rec_after_compact.terminal()['status'],'completed')
         self.assertFalse(self.app.responses)
         self.assertFalse(self.pool.calls)
         self.assertEqual(self.pool.counters['tool_results_in_history'],1)

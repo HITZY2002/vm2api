@@ -807,7 +807,8 @@ class SlotPool:
                         raise Problem("session_busy",409)
                     if any(k in self.completed_results for k in keys):
                         self.counters['duplicate_history_results']+=1
-                        raise Problem("native_continuation_expired_or_wrong_slot",409)
+                        if any(k in self.calls for k in plan.outputs) or not plan.can_rehydrate_tool_outputs():
+                            raise Problem("native_continuation_expired_or_wrong_slot",409)
                 ctx=self.validate(plan,epoch)
                 reserved=keys
                 self.inflight_results.update(reserved)
