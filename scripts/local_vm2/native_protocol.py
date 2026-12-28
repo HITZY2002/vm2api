@@ -281,21 +281,41 @@ def tool_result(val):
     if isinstance(val,str):
         items=[{"type":"inputText","text":val}]
     elif isinstance(val,list):
-        items=[]
-        for item in user_input(val):
-            if item["type"]=="text":
-                items.append({"type":"inputText","text":item["text"]})
-            elif item["type"]=="image" and "url" in item and item["url"].startswith(("data:image/","https://")):
-                items.append({"type":"inputImage","imageUrl":item["url"]})
-            elif item["type"]=="audio" and "url" in item and item["url"].startswith(("data:audio/","https://")):
-                items.append({"type":"inputAudio","audioUrl":item["url"]})
-            else:
-                fid = item.get("fileId")
-                kind = item.get("type", "unknown")
-                if isinstance(fid, str) and fid and fid.isprintable() and len(fid) <= 256:
-                    items.append({"type": "inputText", "text": f"[{kind} attachment omitted: file_id={fid}]"})
-                else:
-                    items.append({"type": "inputText", "text": f"[{kind} attachment omitted]"})
+        if not val:
+            items=[{"type":"inputText","text":""}]
+        else:
+            items=[]
+            for raw_part in val:
+                if not isinstance(raw_part,dict):
+                    raise Problem("invalid_content_part")
+                rkind=raw_part.get("type")
+                if rkind=="output_text" and isinstance(raw_part.get("text"),str):
+                    items.append({"type":"inputText","text":raw_part["text"]})
+                    continue
+                if rkind=="input_file":
+                    fid=raw_part.get("file_id")
+                    fname=raw_part.get("filename")
+                    if isinstance(fname,str) and fname and fname.isprintable() and len(fname)<=256:
+                        items.append({"type":"inputText","text":f"[file attachment omitted: filename={fname}]"})
+                    elif isinstance(fid,str) and fid and fid.isprintable() and len(fid)<=256:
+                        items.append({"type":"inputText","text":f"[file attachment omitted: file_id={fid}]"})
+                    else:
+                        items.append({"type":"inputText","text":"[file attachment omitted]"})
+                    continue
+                for item in user_input([raw_part]):
+                    if item["type"]=="text":
+                        items.append({"type":"inputText","text":item["text"]})
+                    elif item["type"]=="image" and "url" in item and item["url"].startswith(("data:image/","https://")):
+                        items.append({"type":"inputImage","imageUrl":item["url"]})
+                    elif item["type"]=="audio" and "url" in item and item["url"].startswith(("data:audio/","https://")):
+                        items.append({"type":"inputAudio","audioUrl":item["url"]})
+                    else:
+                        fid = item.get("fileId")
+                        kind = item.get("type", "unknown")
+                        if isinstance(fid, str) and fid and fid.isprintable() and len(fid) <= 256:
+                            items.append({"type": "inputText", "text": f"[{kind} attachment omitted: file_id={fid}]"})
+                        else:
+                            items.append({"type": "inputText", "text": f"[{kind} attachment omitted]"})
     else:
         raise Problem("invalid_tool_output")
     return {"success":True,"contentItems":items}

@@ -396,6 +396,26 @@ class Inputs(unittest.TestCase):
             proto.tool_result([{"type": "input_audio", "audio_url": "http://example.invalid/clip.wav"}])
         self.assertEqual((ctx.exception.code, ctx.exception.status), ("unsupported_audio_source", 400))
 
+
+    def test_tool_result_empty_output_text_and_input_file_placeholders(self):
+        self.assertEqual(proto.tool_result([]), {"success": True, "contentItems": [{"type": "inputText", "text": ""}]})
+        self.assertEqual(
+            proto.tool_result([{"type": "output_text", "text": "ok"}]),
+            {"success": True, "contentItems": [{"type": "inputText", "text": "ok"}]},
+        )
+        self.assertEqual(
+            proto.tool_result([{"type": "input_file", "filename": "sheet.xlsx"}]),
+            {"success": True, "contentItems": [{"type": "inputText", "text": "[file attachment omitted: filename=sheet.xlsx]"}]},
+        )
+        self.assertEqual(
+            proto.tool_result([{"type": "input_file", "file_id": "file_abc"}]),
+            {"success": True, "contentItems": [{"type": "inputText", "text": "[file attachment omitted: file_id=file_abc]"}]},
+        )
+        self.assertEqual(
+            proto.tool_result([{"type": "input_file"}]),
+            {"success": True, "contentItems": [{"type": "inputText", "text": "[file attachment omitted]"}]},
+        )
+
     def test_lark_literal_and_nonempty_rules_are_enforced(self):
         for rule, allowed, wrong in [('start: "a"', "a", "b"), (r"start: /[\s\S]+/", "a\nb", "")]:
             p = make_plan(tools=[dict(CUSTOM, format={"type":"grammar", "syntax":"lark", "definition":rule})])
@@ -621,6 +641,24 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.pool.calls),0,'the answered callback still consumes a pending slot')
         self.assertEqual(self.pool.counters['tool_results_in_history'],1)
         self.assertEqual(self.pool.counters['tool_results'],0)
+
+
+    async def test_inline_multi_output_custom_tool_retires_waiting_callback(self):
+        first = await self.run_request([call("note", {"input": "x"}, 100), event("rawResponse/completed", responseId="mc1")], tools=[CUSTOM])
+        item, = first.terminal()["output"]
+        cid = item["call_id"]
+        self.assertIn(cid, self.pool.calls)
+        history = [
+            USER,
+            item,
+            {"type": "custom_tool_call_output", "call_id": cid, "output": [{"type": "input_text", "text": "p1"}]},
+            {"type": "custom_tool_call_output", "call_id": cid, "name": "note", "output": "p2"},
+            USER,
+        ]
+        summary = await self.run_request([message(), finished()], history, tools=[])
+        self.assertEqual(summary.terminal()["status"], "completed")
+        self.assertEqual(len(self.pool.calls), 0)
+        self.assertEqual(self.pool.counters["tool_results_in_history"], 1)
 
     async def test_inline_history_cleanup_is_bound_typed_and_requires_success(self):
         first=await self.run_request([call(),event('rawResponse/completed',responseId='a')],tools=[TOOL])

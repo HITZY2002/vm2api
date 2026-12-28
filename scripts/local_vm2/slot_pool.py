@@ -417,7 +417,7 @@ class SlotPool:
             if stage is None and kind in ('function_call','custom_tool_call'):
                 actual=(kind,item.get('name'),item.get('namespace') or 'functions')
                 matched[key]=1 if actual==prior.pending_names.get(key) else -1
-            elif stage==1 and kind==prior.expected_types.get(key) and item.get('output') is not None:
+            elif stage in (1,2) and kind==prior.expected_types.get(key) and item.get('output') is not None and (stage==1 or kind=='custom_tool_call_output'):
                 matched[key]=2
             else:
                 matched[key]=-1
