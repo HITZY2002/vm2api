@@ -2408,6 +2408,116 @@ mod tests {
             unrelated["anthropic"]["brand_sanitizer"].is_object(),
             "unrelated PUT receipt must project normalized brand_sanitizer when omitted on disk"
         );
+        assert_eq!(
+            unrelated["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            unrelated["anthropic"]["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+        assert_eq!(
+            unrelated["anthropic"]["max_context_tokens"],
+            json!(1_000_000)
+        );
+
+        // Standalone third_party_system_prompt_scrub & max_context_tokens validation + round-trip.
+        let scrub_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "third_party_system_prompt_scrub": true,
+                    "max_context_tokens": 0
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(
+            scrub_rec["anthropic"]["third_party_system_prompt_scrub"],
+            json!(true)
+        );
+        assert_eq!(scrub_rec["anthropic"]["max_context_tokens"], json!(0));
+
+        for bad_patch in [
+            json!({ "anthropic": { "third_party_system_prompt_scrub": "yes" } }),
+            json!({
+                "anthropic": {
+                    "brand_sanitizer": { "scrub_third_party_agent_headers": 1 }
+                }
+            }),
+            json!({ "anthropic": { "max_context_tokens": -1 } }),
+            json!({ "anthropic": { "max_context_tokens": 1.5 } }),
+            json!({ "anthropic": { "max_context_tokens": 100_000_001 } }),
+        ] {
+            let err = rt_partial.put(bad_patch).await.unwrap_err();
+            assert_eq!(err.status, 400);
+        }
+
+        // `mode: "compat"` and `zero_inject_only: true` validation, partial PUT preservation,
+        // and reset back to default `"always"` / `false`.
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "mode": "bogus" } }
+                }))
+                .await
+                .is_err()
+        );
+        assert!(
+            rt_partial
+                .put(json!({
+                    "anthropic": { "thinking_signature_pool": { "zero_inject_only": "yes" } }
+                }))
+                .await
+                .is_err()
+        );
+        let compat_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "compat",
+                        "zero_inject_only": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            compat_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "mode": "compat",
+                "zero_inject_only": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
+        );
+        let reset_rec = rt_partial
+            .put(json!({
+                "anthropic": {
+                    "thinking_signature_pool": {
+                        "mode": "always",
+                        "zero_inject_only": false
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reset_rec["anthropic"]["thinking_signature_pool"],
+            json!({
+                "enabled": true,
+                "signatures": ["sig_disk_only"],
+                "account_ids": []
+            })
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }

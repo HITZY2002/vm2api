@@ -789,6 +789,12 @@ impl ControlPlaneRuntime {
             slot_plane.proxies.ctl.lock().await.pool.pool.eligibility = Some(policy);
         }
         let usage_plane = p6_runtime.usage_plane();
+        if !crs_mock {
+            let usage_for_429 = Arc::clone(&usage_plane);
+            wired.attach_codex_runtime_unknown_429_prober(Arc::new(move |vm_id: &str| {
+                usage_for_429.probe_now(vm_id, "unknown_429");
+            }));
+        }
         p6_runtime.attach_official_cc_hooks();
 
         // 7b. #4016: passive Anthropic quota windows from the Rust dataplane → account book
@@ -931,6 +937,7 @@ impl ControlPlaneRuntime {
             supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
+        CodexCooldownRevalidator::attach(&cp_routes_state);
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
         {
@@ -977,6 +984,20 @@ impl ControlPlaneRuntime {
             .or_else(|| env_map.get("VM2API_DATABASE_URL").map(str::to_owned))
             .unwrap_or_default();
         let pg_notify_active = !database_url.is_empty();
+
+        let remediation_rt = crate::cp_wire::remediation::RemediationRuntime::new(
+            vm2_store.clone(),
+            Arc::clone(&engine),
+            Arc::clone(&gemini_plane),
+            Arc::clone(&notify_svc),
+            Arc::clone(&notify_backend),
+            Arc::clone(&on_resync),
+            public_base_url.clone(),
+            {
+                let runtime = Arc::clone(&wired.store.runtime_view);
+                Arc::new(move || runtime.routing().raw.clone())
+            },
+        );
 
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
@@ -1029,6 +1050,8 @@ impl ControlPlaneRuntime {
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
             pg_notify_active,
+            remediation_recovery: Some(Arc::clone(&remediation_rt)
+                as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>),
         });
 
         // 9b. Build monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`,
@@ -1085,6 +1108,106 @@ impl ControlPlaneRuntime {
             },
         ));
         let _ = p6_runtime.monitors.set(Arc::clone(&late_monitors));
+        // Wire Claude auth_dead / ban observations into same-/24 subnet cascade alerting & pausing.
+        {
+            let proxies_weak = Arc::downgrade(&slot_plane.proxies);
+            let engine_weak = Arc::downgrade(&engine);
+            let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
+            let _ = wired.dataplane.failover.claude_auth_dead_hook.set(Arc::new(
+                move |node_key, reason| {
+                    let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
+                        return;
+                    };
+                    let (Some(proxies), Some(eng)) =
+                        (proxies_weak.upgrade(), engine_weak.upgrade())
+                    else {
+                        return;
+                    };
+                    let copy = proxies.cached_copy();
+                    let snap = eng.config_snapshot();
+                    let mut dead_proxy_id: Option<String> = None;
+                    let mut dead_subnet: Option<String> = None;
+                    let mut live_peers: Vec<(String, String)> = Vec::new();
+                    for row in &copy.rows {
+                        let pid = row
+                            .get("id")
+                            .map(vm2_slot::jscompat_local::json::JsValue::to_js_string);
+                        let rv =
+                            serde_json::Value::Object(vm2_slot::json_bridge::obj_to_serde(row));
+                        let Some(subnet) = vm2_slot::proxy_risk::proxy_slash24(&rv) else {
+                            continue;
+                        };
+                        for vm_id in vm2_slot::exit::bound_vm_ids_of(row) {
+                            if vm_id == dead_vm_id {
+                                dead_proxy_id = pid.clone();
+                                dead_subnet = Some(subnet.clone());
+                            } else if snap.get_node(&format!("claude_vm:{vm_id}")).is_some() {
+                                // Only track Claude slots as cascade peers; never pollute with Codex/Gemini slots.
+                                live_peers.push((vm_id, subnet.clone()));
+                            }
+                        }
+                    }
+                    let Some(subnet) = dead_subnet else {
+                        return;
+                    };
+                    let now_ms = eng.now_ms();
+                    let breaker_tripped = eng.is_claude_fleet_breaker_tripped();
+                    let alert = vm2_slot::proxy_risk::build_subnet_cascade_alert(
+                        dead_vm_id,
+                        dead_proxy_id.as_deref(),
+                        &subnet,
+                        &live_peers,
+                        !cascade_cfg.dry_run && !breaker_tripped,
+                    );
+                    let peer_node_keys: Vec<String> = alert
+                        .as_ref()
+                        .map(|a| {
+                            a.affected_vm_ids
+                                .iter()
+                                .map(|id| format!("claude_vm:{id}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    // Always record the ban first even when there are currently 0 live peers so
+                    // 24h subnet ban counts are never lost.
+                    let outcome = eng.handle_claude_subnet_cascade(
+                        node_key.as_str(),
+                        &subnet,
+                        &peer_node_keys,
+                        now_ms,
+                        &cascade_cfg,
+                    );
+                    if let Some(alert) = alert {
+                        tracing::warn!(
+                            target: "subnet_cascade",
+                            event_type = alert.event_type,
+                            severity = alert.severity,
+                            reason,
+                            dead_vm_id = %alert.dead_vm_id,
+                            dead_proxy_id = ?alert.dead_proxy_id,
+                            subnet = %alert.subnet,
+                            affected_vm_ids = ?alert.affected_vm_ids,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            dry_run = outcome.dry_run,
+                            paused_node_keys = ?outcome.paused_node_keys,
+                            "evaluated Claude same-/24 subnet cascade"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "subnet_cascade",
+                            reason,
+                            dead_vm_id,
+                            dead_proxy_id = ?dead_proxy_id,
+                            subnet = %subnet,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            "recorded Claude /24 ban with no surviving Claude peers"
+                        );
+                    }
+                },
+            ));
+        }
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),
             routing: Arc::clone(&live_routing),
@@ -1243,6 +1366,10 @@ impl ControlPlaneRuntime {
         // Built-in panel plugins (`plugin-openai-degraded`).
         crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
 
+        // Account remediation reconciler (30s), AFO sync outbox dispatcher (5s),
+        // and safe resource reaper (hourly) — all Leader-only.
+        crate::cp_wire::remediation::register_jobs(&jobs, Arc::clone(&remediation_rt));
+
         let all_job_names = jobs.names();
         jobs.start();
 
@@ -1268,6 +1395,11 @@ impl ControlPlaneRuntime {
             public_base_url.clone(),
         );
         extensions.attach_integration(&mut integration);
+        integration.extension = Some(Arc::new(
+            crate::cp_wire::remediation::RemediationIntegrationExt {
+                inner: integration.extension.take(),
+            },
+        ));
         let clear_lists = integration.read_cache_invalidator();
         gemini_plane
             .panel
@@ -1377,7 +1509,8 @@ impl ControlPlaneRuntime {
                         return;
                     }
                     if let Some(local) = slot_runtime.local.get() {
-                        let result = local.egress.ensure_for_vm(slot).await;
+                        let pool_config = local.egress.pool_config().await;
+                        let result = local.egress.ensure_for_vm(slot, pool_config.as_ref()).await;
                         if result.get("ok").and_then(Value::as_bool) != Some(true) {
                             egress_unconfirmed += 1;
                         }
@@ -1680,6 +1813,18 @@ impl ControlPlaneRuntime {
         outcome.to_handover_value()
     }
 
+    /// Writes what the flushers still hold. Costs next to nothing when that is nothing.
+    async fn save_state(&self) {
+        let _ = self.quota_flusher.flush().await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
+        self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
+    }
+
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
@@ -1691,22 +1836,20 @@ impl ControlPlaneRuntime {
         if let Some(handle) = self.event_bridge.lock().take() {
             handle.abort();
         }
-        let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        match self.handover.role() {
-            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
-            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
-                self.codex_supervisor.shutdown_after_handover().await;
+        // The caller may end this at any time. Jobs and kernels can take all of it, so the state
+        // is saved meanwhile, and a blocked write does not hold them up either.
+        tokio::join!(self.save_state(), async {
+            let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+            match self.handover.role() {
+                GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+                GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                    self.codex_supervisor.shutdown_after_handover().await;
+                }
+                _ => self.codex_supervisor.stop_all_codex_kernels().await,
             }
-            _ => self.codex_supervisor.stop_all_codex_kernels().await,
-        }
-        let _ = self.quota_flusher.flush().await;
-        let _ = crate::cp_wire::slots::flush_lifecycles(
-            &self.slots.tracker,
-            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
-        )
-        .await;
-        self.host.flush_stores().await;
-        self.gemini_plane.flush_stores().await;
+        });
+        // The last jobs, and requests which outlived the drain, can still have changed it.
+        self.save_state().await;
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }
@@ -1953,6 +2096,97 @@ mod tests {
             before + 1,
             "no echo back into gateway"
         );
+    }
+
+    /// A Codex kernel that is slow to stop must not use up the time to save the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_saves_state_while_a_kernel_is_still_stopping() {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let _spawn_guard = crate::codex_supervisor::TEST_FORK_LISTENER_GATE
+            .read()
+            .await;
+        let schema = format!("t_cp_stop_{}", uuid::Uuid::new_v4().simple());
+        let admin = build_pg_pool(&base, 2).unwrap();
+        let sql = admin.get().await.unwrap();
+        sql.batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .unwrap();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let tmp = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        std::fs::write(tmp.join("routing.json"), "{}").unwrap();
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            routing_file: tmp.join("routing.json"),
+            database_url: Some(format!("{base}{sep}options=-csearch_path%3D{schema}")),
+            pg_pool_max: 4,
+            ..GatewayConfig::default()
+        };
+        vm2_store::migrations::apply_migrations(
+            &cfg.to_store_config(),
+            &vm2_store::migrations::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
+        // Started as a standby: no leader job writes the rows before the stop does.
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Standby, None));
+        let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+        let cp = ControlPlaneRuntime::start(
+            &cfg,
+            engine,
+            &wired,
+            Arc::clone(&handover),
+            Arc::new(RouteOwnership::embedded_default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        handover.set_role(GatewayRole::Leader);
+        cp.codex_supervisor.own_stubborn_per_slot_kernel("vm-slow");
+        let queue = |id: &str| {
+            let row = json!({ "account_id": id });
+            cp.quota_flusher.account(row.as_object().unwrap().clone());
+        };
+        let saved = async || -> Vec<String> {
+            let rows = sql
+                .query(
+                    &format!("SELECT id FROM \"{schema}\".accounts ORDER BY id"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            rows.iter().map(|r| r.get(0)).collect()
+        };
+
+        queue("a-before");
+        let mut stop = std::pin::pin!(cp.shutdown());
+        let stopped = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+        assert!(stopped.is_err(), "the kernel takes 4s to stop");
+        let during = saved().await;
+        queue("b-meanwhile");
+        stop.await;
+        assert_eq!(
+            (during, saved().await),
+            (
+                vec!["a-before".to_owned()],
+                vec!["a-before".to_owned(), "b-meanwhile".to_owned()]
+            ),
+            "saved during and after the kernel stop"
+        );
+
+        wired
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// End to end on PG18 (+ Redis 8 when `TEST_REDIS_URL` is set): an active key served from

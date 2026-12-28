@@ -865,6 +865,13 @@ class SlotPool:
                 if self.consecutive_turn_failures>=CONSECUTIVE_TURN_FAIL_THRESHOLD:
                     problem.retry=max(problem.retry,CONSECUTIVE_TURN_FAIL_COOLDOWN_SEC)
                     self.consecutive_turn_failures=0
+            if problem.status==429 and problem.code=="native_rate_limited" and self.rpc.ready:
+                if problem.retry<=60 and hasattr(self.rpc,"read_rate_limits"):
+                    await self.rpc.read_rate_limits(timeout=4.0)
+                if hasattr(self.rpc,"exhausted_reset_delay"):
+                    reset_delay=self.rpc.exhausted_reset_delay()
+                    if reset_delay>problem.retry:
+                        problem.retry=reset_delay
             if problem.retry and time.monotonic()+problem.retry>self.blocked_until:
                 self.blocked_until=time.monotonic()+problem.retry
                 self.block_reason=problem.code

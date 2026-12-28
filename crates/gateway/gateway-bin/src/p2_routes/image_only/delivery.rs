@@ -520,8 +520,8 @@ pub(super) async fn read_sse(
     Ok((reader.events.output, reader.events.boundaries))
 }
 
-/// At most one unacknowledged batch. An upstream failure invalidates even previously
-/// written products, while a downstream cancellation retains the confirmed subset.
+/// At most one unacknowledged batch. An upstream failure, a timeout and a downstream
+/// cancellation all retain, and charge, the images confirmed as written.
 pub(super) async fn stream_fixed(
     mut reader: EventReader,
     mut bill: Settlement,
@@ -531,23 +531,30 @@ pub(super) async fn stream_fixed(
 ) -> Result<Response, Response> {
     let mut eof = false;
     while !eof && reader.events.output.is_empty() {
-        eof = reader.advance(&mut bill).await?;
+        bill.outcome = "cancelled";
+        let read = reader.advance(&mut bill).await;
+        bill.outcome = "failed";
+        eof = read?;
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
     tokio::spawn(async move {
         let mut count = 0;
+        let mut unconfirmed = None;
         let result = tokio::time::timeout_at(deadline, async {
             loop {
                 if !reader.events.output.is_empty() {
                     let data = std::mem::take(&mut reader.events.output);
                     let size = data.len();
                     let boundaries = std::mem::take(&mut reader.events.boundaries);
+                    let start = data.as_ptr() as usize;
                     let (bytes, receipt) = connection.track(data, deadline);
+                    let (boundaries, _, receipt) = unconfirmed.insert((boundaries, start, receipt));
                     if tx.send(Ok(bytes)).await.is_err() {
                         return "cancelled";
                     }
                     let written = receipt.await.unwrap_or(0);
                     count += boundaries.partition_point(|end| *end <= written) as u32;
+                    unconfirmed = None;
                     if written < size {
                         return "cancelled";
                     }
@@ -583,6 +590,15 @@ pub(super) async fn stream_fixed(
             let _ = tx.try_send(Ok(bytes::Bytes::from_static(
                 b"event: error\ndata: {\"type\":\"error\",\"code\":\"image_stream_failed\"}\n\n",
             )));
+        }
+        // The time ran out during a write, which may have delivered some images.
+        // The data is either still tracked or gone with a receipt.
+        if let Some((boundaries, start, mut receipt)) = unconfirmed {
+            let written = connection
+                .written(start)
+                .or_else(|| receipt.try_recv().ok())
+                .unwrap_or(0);
+            count += boundaries.partition_point(|end| *end <= written) as u32;
         }
         bill.finish(count);
     });

@@ -424,7 +424,12 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         }
     }
 
-    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+    async fn rebind_exit(
+        &self,
+        vm_id: &str,
+        proxy_id: Option<&str>,
+        degraded_switch: bool,
+    ) -> Result<(), String> {
         let Some(vm) = self.slots.vm_store.read(vm_id).ok().flatten() else {
             return Err("vm_not_found".to_owned());
         };
@@ -447,6 +452,9 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             Some(pid) => {
                 let (bound_id, bound_row, pool_config) = {
                     let mut ctl = self.proxies.write_pool().await;
+                    if degraded_switch && !ctl.pool.allows_degraded_switch(pid) {
+                        return Err("degraded_pool_changed".to_owned());
+                    }
                     let out = ctl
                         .explicit_bind(pid, vm_id, "slot_patch")
                         .map_err(|e| e.to_string())?;
@@ -764,6 +772,7 @@ pub fn migrations(
             vm_store: plane.vm_store.clone(),
         });
     };
+    let proxies = plane.proxies.clone();
     let boot = Arc::new(vm2_cluster::node_runtime::LifecycleBootPort {
         lifecycle: plane.lifecycle.clone(),
         runtime: node,
@@ -796,7 +805,9 @@ pub fn migrations(
                 .sum()
         }),
         allow_tcg: plane.allow_tcg,
-        ipv6_enabled: false,
+        ipv6_enabled: Arc::new(move || {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&proxies))
+        }),
         node_arches: vm2_cluster::preflight::AMD64,
     });
     let ops = Arc::new(vm2_cluster::node_migration::NodeMigrationOps {
@@ -846,7 +857,7 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             Ok((rows, cfg)) => {
                 let now = vm2_jscompat::time::now_millis() as i64;
                 let mut ctl = self.plane.proxies.ctl.lock().await;
-                ctl.pool = vm2_slot::proxy_pool::Pool::load(&rows, cfg.as_ref(), now);
+                ctl.reload_rows(&rows, cfg.as_ref(), now);
             }
             Err(e) => tracing::warn!(error = %e, "[backup-restore] proxy pool reload failed"),
         }

@@ -75,6 +75,7 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { NativeObservationCell } from './native-observation'
 import { isClaudeTranslation } from '@/types/panel-plugins'
 import { ClaudeTranslationPanel } from './claude-translation'
+import { DegradedProxyPool } from './degraded-proxy-pool'
 import { DubiasFingerprintPanel } from './dubias-panel'
 import { PelicanBicyclePanel } from './pelican-panel'
 import {
@@ -1114,6 +1115,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   }
                 />
               </div>
+              <DegradedProxyPool />
 
               <div className='flex flex-wrap items-center gap-2 pt-2'>
                 <Button

@@ -83,8 +83,21 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
         .flatten()
 }
 
+/// Usage logs still join on (real account UUID, VM id). Only the window source is scoped.
+pub(crate) fn scoped_billing_uuid(vm: &Value) -> Option<&Value> {
+    let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+    vm2_sched_helpers::claude::scoped_identity(&key)?;
+    vm.pointer("/claude/account_uuid")
+        .or_else(|| vm.get("account_uuid"))
+}
+
 /// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
+    // An explicitly unbound/empty slot has no active credential and must not
+    // inherit a previous or deleted tenant's billing or 24h health statistics.
+    if v.get("has_token") == Some(&Value::Bool(false)) {
+        return None;
+    }
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
     let codex_org = codex_org_uuid(v).map(|u| format!("id:{}", string(Some(u))));
     let accounts: Vec<String> = [
@@ -183,6 +196,10 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
             json!({})
         };
         let vm = by_vm.get(&string(vm_id)).copied().unwrap_or(&fallback);
+        if scoped_billing_uuid(vm).is_some() {
+            // Select one row per slot below, even when both pre- and post-upgrade rows exist.
+            continue;
+        }
         let q = quota_from_account(Some(acc), None, now);
         seen.insert(format!("{}\0{}", s(acc.get("account_id")), s(vm_id)));
         out.push(billing_window_of(acc.get("account_id"), vm_id, vm, &q));
@@ -197,8 +214,9 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         }
         let acc = index.find(accounts, vm);
         let q = quota_from_account(acc, None, now);
-        let id = or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]).cloned();
-        out.push(billing_window_of(id.as_ref(), vm.get("id"), vm, &q));
+        let id = scoped_billing_uuid(vm)
+            .or_else(|| or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]));
+        out.push(billing_window_of(id, vm.get("id"), vm, &q));
     }
     out
 }
@@ -869,6 +887,49 @@ mod tests {
                 assert_eq!(dashboard[0]["lifetime_usage"], expected);
             }
         }
+    }
+
+    #[test]
+    fn empty_slot_without_token_does_not_inherit_previous_billing_or_health() {
+        let billing = json!({"accounts": [{
+            "account_id": "previous-account",
+            "vm_id": "vm-20",
+            "today_cost": 50.0,
+            "today_requests": 338,
+            "total_cost": 384.17,
+            "health_24h": [{"hour": "00:00", "ok": 505, "err": 1}]
+        }]});
+        let empty_vm = json!({"id": "vm-20", "platform": "openai", "has_token": false});
+        assert!(lookup_billing(&index_billing_accounts(&billing), &empty_vm).is_none());
+        assert!(
+            crate::p10::dashboard::lookup_billing(
+                &crate::p10::dashboard::index_billing(Some(&billing)),
+                &empty_vm
+            )
+            .is_none()
+        );
+        let mut list = [empty_vm.clone()];
+        let mut dashboard = [empty_vm];
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        for item in [&list[0], &dashboard[0]] {
+            assert_eq!(item["today_cost"], 0);
+            assert_eq!(item["today_requests"], 0);
+            assert_eq!(item["total_cost"], 0);
+            assert_eq!(item["health_24h"], Value::Null);
+        }
+
+        let bound_vm = json!({
+            "id": "vm-20",
+            "platform": "openai",
+            "has_token": true,
+            "org_uuid": "previous-account"
+        });
+        let billing_index = index_billing_accounts(&billing);
+        let matched = lookup_billing(&billing_index, &bound_vm)
+            .expect("bound slot must still match its own billing row");
+        assert_eq!(matched["today_cost"], 50.0);
+        assert_eq!(matched["today_requests"], 338);
     }
 
     #[test]

@@ -104,6 +104,10 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+pub fn default_session_busy_wait_ms() -> u64 {
+    5_000 // 5s safe wait before spilling across accounts
+}
+
 fn default_unbound_idle_first_window_seconds() -> u64 {
     300 // 5 minutes
 }
@@ -647,6 +651,9 @@ pub struct ConfigSnapshot {
     pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
+    /// Local-only discriminator for different members of one ChatGPT workspace.
+    #[serde(skip)]
+    pub codex_member_hashes: BTreeMap<NodeKey, [u8; 32]>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,10 +741,10 @@ pub struct PoolConfig {
     pub session_sticky_enabled: bool,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
-    /// Locked D2 default: 0ms (spill immediately, no waiting).
-    #[serde(default)]
+    /// Safe default: 5000ms wait before spilling to another account.
+    #[serde(default = "default_session_busy_wait_ms")]
     pub session_busy_wait_ms: u64,
-    /// Locked D2 default: SpillImmediately.
+    /// Safe default: WaitThenSpill (avoids instant cross-pool session diffusion).
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
     /// Claude VM history admission. An absent override inherits routing.pool.
@@ -770,6 +777,8 @@ pub struct PoolConfig {
     pub image_model_rules_invalid: bool,
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
+    #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
@@ -822,8 +831,8 @@ impl Default for PoolConfig {
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,
             session_ttl_seconds: default_session_ttl_seconds(),
-            session_busy_wait_ms: 0,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            session_busy_wait_ms: default_session_busy_wait_ms(),
+            session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
             reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
@@ -835,6 +844,7 @@ impl Default for PoolConfig {
             allowed_models: Vec::new(),
             image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             members: Vec::new(),
         }
     }

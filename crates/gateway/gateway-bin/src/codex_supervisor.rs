@@ -40,8 +40,7 @@ pub use self::config::{
     normalize_credential_expires_at_ms, resolve_slot_proxy,
 };
 use self::config::{
-    build_shared_kernel_config_doc, codex_upstream_transport, max_request_bytes_for_routing,
-    resolve_codex_identity,
+    codex_upstream_transport, max_request_bytes_for_routing, resolve_codex_identity,
 };
 #[cfg(test)]
 use self::config::{local_egress_proxy_url_from, looks_like_uuid};
@@ -635,6 +634,44 @@ impl CodexKernelSupervisor {
         self.mode = CodexKernelMode::PerSlot;
     }
 
+    /// Own a per-slot kernel that ignores SIGTERM, so its stop takes `PER_SLOT_STOP_TERM_MS`.
+    #[cfg(test)]
+    pub(crate) fn own_stubborn_per_slot_kernel(&self, vm_id: &str) {
+        use std::io::Read as _;
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Before that line the signal would still end it.
+        let mut ready = [0; 6];
+        let out = child.stdout.as_mut().unwrap();
+        out.read_exact(&mut ready).unwrap();
+        self.per_slot.lock().insert(
+            vm_id.to_owned(),
+            ManagedChild {
+                pid: child.id(),
+                child: Some(child),
+                bin_digest: None,
+                started_at_ms: now_ms(),
+                adopted: false,
+                socket_key: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_shared_refresh_fixture(&mut self, run_dir: PathBuf) {
+        let bin = self.project_root.join("mock-codex-kernel");
+        cli_contract_tests::write_strict_mock_kernel(
+            &bin,
+            &self.project_root.join("kernel-argv.log"),
+        );
+        self.mode = CodexKernelMode::Shared;
+        self.shared_run_dir = Some(run_dir);
+        self.bin_override = Some(bin);
+    }
+
     pub(crate) fn for_gateway(cfg: &crate::config::GatewayConfig) -> Self {
         let mut supervisor = Self::new(cfg.project_root.clone());
         supervisor.shared_run_dir = cfg.codex_run_dir();
@@ -1159,7 +1196,7 @@ impl CodexKernelSupervisor {
             ));
         }
         let handle = self
-            .ensure_shared_codex_kernel()
+            .ensure_shared_codex_kernel(routing)
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
         let mut env_generation = self.registered_generation(vm, routing).await?;
@@ -1264,7 +1301,7 @@ impl CodexKernelSupervisor {
             None
         };
         let handle = self
-            .ensure_shared_codex_kernel()
+            .ensure_shared_codex_kernel(routing)
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
         let mut env_generation = match node_generation {
@@ -1503,7 +1540,13 @@ impl CodexKernelSupervisor {
     // ------------------------------------------------------------------------
 
     /// Ensure the shared ABI 2 `kin-codex-kernel --shared` daemon is up and healthy.
-    pub async fn ensure_shared_codex_kernel(&self) -> Result<CodexKernelHandle, String> {
+    ///
+    /// The kernel reads `codex.ws_limits` / `codex.ingress_limits` from `routing` only at spawn.
+    /// An already-running daemon is adopted with the limits it started with.
+    pub async fn ensure_shared_codex_kernel(
+        &self,
+        routing: &Value,
+    ) -> Result<CodexKernelHandle, String> {
         if self.shutting_down.load(Ordering::Relaxed) {
             return Err("codex supervisor is shutting down".to_owned());
         }
@@ -1649,8 +1692,12 @@ impl CodexKernelSupervisor {
         // 4. Write shared daemon config JSON and spawn detached process.
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create shared run dir failed: {e}"))?;
-        let cfg_doc =
-            build_shared_kernel_config_doc(&paths.sock_path, &token, self.test_oauth_token_url());
+        let cfg_doc = build_shared_kernel_config_doc_with_routing(
+            &paths.sock_path,
+            &token,
+            self.test_oauth_token_url(),
+            Some(routing),
+        );
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
             .map_err(|e| format!("serialize shared codex config failed: {e}"))?;
         atomic_write_file(&paths.cfg_path, &cfg_bytes, 0o600)
@@ -2015,7 +2062,7 @@ impl CodexKernelSupervisor {
         }
         let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
-        let handle = self.ensure_shared_codex_kernel().await?;
+        let handle = self.ensure_shared_codex_kernel(routing).await?;
         let floor = self.generation_floors.lock().get(&vm_id).copied();
         if let Some(obj) = spec.as_object_mut() {
             let base = obj
@@ -2224,7 +2271,7 @@ impl CodexKernelSupervisor {
         }
 
         let total_attempted = expected_refs.len() + blocked_refs.len();
-        let handle = match self.ensure_shared_codex_kernel().await {
+        let handle = match self.ensure_shared_codex_kernel(routing).await {
             Ok(h) => h,
             Err(e) => {
                 self.stats
@@ -2797,10 +2844,14 @@ impl CodexKernelSupervisor {
 
     async fn stop_owned_per_slot_kernels(&self) {
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
-        for id in vm_ids {
-            // Shutdown guard: never stop detached per-slot processes we do not own.
-            let _ = self.stop_per_slot_codex_kernel_inner(&id, false).await;
-        }
+        // Together: one that ignores SIGTERM takes seconds, and the whole stop has only a few.
+        // Shutdown guard: never stop detached per-slot processes we do not own.
+        futures_util::future::join_all(
+            vm_ids
+                .iter()
+                .map(|id| self.stop_per_slot_codex_kernel_inner(id, false)),
+        )
+        .await;
     }
 
     /// Only a private color socket is safe to stop after our own requests drain.
@@ -2853,7 +2904,7 @@ impl CodexKernelSupervisor {
         let sock_path = tmp_dir.join("probe.sock");
         let cfg_path = tmp_dir.join("probe.json");
         let token = format!("probe-{}", Uuid::new_v4().simple());
-        let cfg_doc = build_shared_kernel_config_doc(&sock_path, &token, None);
+        let cfg_doc = build_shared_kernel_config_doc_with_routing(&sock_path, &token, None, None);
         let _ = atomic_write_file(
             &cfg_path,
             serde_json::to_string_pretty(&cfg_doc)
@@ -4499,7 +4550,7 @@ mod diagnose_kernel_tests {
         let mut new_color_sup = CodexKernelSupervisor::new(root.clone());
         new_color_sup.mode = CodexKernelMode::Shared;
         let err = new_color_sup
-            .ensure_shared_codex_kernel()
+            .ensure_shared_codex_kernel(&json!({}))
             .await
             .unwrap_err();
         assert!(
@@ -4612,7 +4663,10 @@ mod diagnose_kernel_tests {
 
         // 3. P1-8: Unresponsive/ambiguous non-ECONNREFUSED socket error (directory blocking or
         // live listener that accepts without answering health) must fail closed and NOT unlink!
-        let err = sup.ensure_shared_codex_kernel().await.unwrap_err();
+        let err = sup
+            .ensure_shared_codex_kernel(&json!({}))
+            .await
+            .unwrap_err();
         assert!(
             err.contains("active peer") || err.contains("refusing unlink"),
             "expected fail-closed peer error, got: {err}"

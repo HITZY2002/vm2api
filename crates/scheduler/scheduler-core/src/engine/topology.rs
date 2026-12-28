@@ -643,6 +643,7 @@ impl SchedulerEngine {
             self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
 
+        let canary_armed = self.arm_cold_node_canaries(now, 0, 0);
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -653,7 +654,7 @@ impl SchedulerEngine {
             None,
             None,
             Some(format!(
-                "config_version={config_version},orphans_reaped={orphans_reaped}"
+                "config_version={config_version},orphans_reaped={orphans_reaped},canary_armed={canary_armed}"
             )),
         );
 
@@ -718,17 +719,23 @@ impl SchedulerEngine {
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
+        let mut reimports = Vec::new();
+        let current = self.config.load();
         for node in &indexed.raw.nodes {
             if node.node_type == NodeType::GeminiEnv {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
                 let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
-                let verdict = self
-                    .health_tracker
-                    .bind_gemini(&node.node_key, binding, now);
+                let (verdict, generation_changed) =
+                    self.health_tracker
+                        .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
-                if st.gemini_health.is_some() != verdict.is_some() {
+                if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
                     st.gemini_recheck = None;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    st.c_class_backoff_step = 0;
+                    st.first_byte_timeout_streak = 0;
                     if st.dataplane_locked_unschedulable {
                         st.dataplane_locked_unschedulable = false;
                         st.unschedulable_reason = None;
@@ -746,12 +753,28 @@ impl SchedulerEngine {
                     .resolve(&node.node_key, &grant)
                     .unwrap_or(grant);
                 self.health_tracker.bind_codex(&node.node_key, &grant);
-                self.get_or_ensure_node_state(&node.node_key)
-                    .bind_codex_grant(grant);
+                let member_changed = current
+                    .raw
+                    .codex_member_hashes
+                    .get(&node.node_key)
+                    .zip(indexed.raw.codex_member_hashes.get(&node.node_key))
+                    .is_some_and(|(old, new)| old != new);
+                if self
+                    .get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(&grant, now, member_changed)
+                {
+                    reimports.push((node.node_id.clone(), grant));
+                }
             }
         }
-        indexed.inherit_node_generations(&self.config.load());
+        indexed.inherit_node_generations(&current);
         let previous = self.config.swap(Arc::new(indexed));
+        // A probe must see the published grant or its answer will be rejected as stale.
+        if let Some(refresh) = self.codex_reimport_refresh.get() {
+            for (id, grant) in reimports {
+                refresh(id, grant);
+            }
+        }
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }
 
@@ -981,7 +1004,13 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, bypass_crag_license_nodes, cred_health_policy) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+            hot_added_claude_nodes,
+        ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -996,6 +1025,22 @@ impl SchedulerEngine {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
+            let had_existing_nodes = !cur.raw.nodes.is_empty();
+            let hot_added_claude_nodes: Vec<NodeKey> = if had_existing_nodes {
+                merged
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_type == NodeType::ClaudeVm
+                            && n.enabled
+                            && cur.get_node(&n.node_key).is_none()
+                    })
+                    .map(|n| n.node_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
@@ -1022,7 +1067,13 @@ impl SchedulerEngine {
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, bypass_set, cred_health_policy)
+            (
+                node_meta,
+                evict_nodes,
+                bypass_set,
+                cred_health_policy,
+                hot_added_claude_nodes,
+            )
         };
 
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
@@ -1042,6 +1093,7 @@ impl SchedulerEngine {
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
+        let _ = self.arm_new_claude_node_canaries(&hot_added_claude_nodes, now, 0);
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
@@ -1103,7 +1155,7 @@ impl SchedulerEngine {
         }
         self.health_tracker.bind_codex(key, owner);
         self.get_or_ensure_node_state(key)
-            .bind_codex_grant(owner.clone());
+            .bind_codex_grant(owner, self.now_ms(), false);
     }
 
     #[inline]

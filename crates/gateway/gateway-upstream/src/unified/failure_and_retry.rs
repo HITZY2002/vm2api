@@ -94,8 +94,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     match code {
         // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
-        "gemini_admission_unavailable" if pinned => Some((ErrorClass::KernelBusy, true)),
-        "gemini_environment_conflict"
+        "gemini_admission_unavailable"
+        | "gemini_environment_conflict"
         | crate::craggemini_client::GEMINI_ENV_COLD
         | "gemini_operation_busy"
         | "gemini_turn_state_unavailable" => Some((ErrorClass::KernelBusy, true)),
@@ -534,6 +534,17 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Report a zero-output idle timeout. With `cooldown_sec` 0 this only sinks the slot within its
+    /// tier: one long silent step must not ban a healthy account.
+    pub(super) fn with_codex_zero_output_stall(mut self, cooldown_sec: u64) -> Self {
+        self.error_class = ErrorClass::Transport;
+        self.retry_after_sec = Some(cooldown_sec);
+        self.scheduler_signature = Some(CompactString::const_new(
+            super::stream_tasks::CODEX_ZERO_OUTPUT_STALL_SIGNATURE,
+        ));
+        self
+    }
+
     /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
     /// another node, and stamp the scheduler signature that cools this model on this node.
     /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
@@ -624,11 +635,28 @@ impl PendingAttemptFailure {
     }
 }
 
+#[cfg(test)]
 pub(super) fn push_pre_commit_auth_dead_telemetry(
     engine: &SchedulerEngine,
     node_key: &NodeKey,
     pending: &PendingAttemptFailure,
     attempt_started_at_ms: Option<u64>,
+) {
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        engine,
+        node_key,
+        pending,
+        attempt_started_at_ms,
+        None,
+    );
+}
+
+pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
+    engine: &SchedulerEngine,
+    node_key: &NodeKey,
+    pending: &PendingAttemptFailure,
+    attempt_started_at_ms: Option<u64>,
+    claude_auth_dead_hook: Option<&crate::failover::ClaudeAuthDeadHook>,
 ) {
     if !pending.auth_dead || engine.uses_gemini_model_test(node_key) {
         return;
@@ -637,6 +665,15 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
         .auth_dead_reason
         .clone()
         .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    let timing = engine.classify_node_auth_dead(node_key.as_str(), engine.now_ms());
+    tracing::warn!(
+        target: "auth_dead_guard",
+        node_key = %node_key,
+        reason = %reason,
+        idle_since_last_200_sec = ?timing.idle_since_last_200_sec,
+        ban_discovery_kind = timing.discovery_kind.as_str(),
+        "auth_dead observed"
+    );
     engine.update_telemetry_from(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
@@ -644,12 +681,49 @@ pub(super) fn push_pre_commit_auth_dead_telemetry(
             nodes: vec![NodeTelemetryUpdate {
                 node_key: node_key.clone(),
                 schedulable: Some(false),
-                unschedulable_reason: Some(Some(reason)),
+                unschedulable_reason: Some(Some(reason.clone())),
                 attempt_started_at_ms,
                 ..Default::default()
             }],
         },
     );
+    if node_key.as_str().starts_with("claude_vm:")
+        && let Some(hook) = claude_auth_dead_hook
+    {
+        const HOOK_DEDUPE_TTL_MS: u64 = 15_000;
+        const HOOK_DEDUPE_MAX_ENTRIES: usize = 2_048;
+        static RECENT_HOOK_FIRES: std::sync::OnceLock<dashmap::DashMap<CompactString, u64>> =
+            std::sync::OnceLock::new();
+        let dedupe = RECENT_HOOK_FIRES.get_or_init(dashmap::DashMap::new);
+        let now_ms = engine.now_ms();
+        let should_fire = {
+            if dedupe.len() >= HOOK_DEDUPE_MAX_ENTRIES {
+                dedupe.retain(|_, ts| now_ms.saturating_sub(*ts) < HOOK_DEDUPE_TTL_MS);
+            }
+            let mut fire = true;
+            if let Some(prev) = dedupe.get(node_key.as_str()) {
+                if now_ms.saturating_sub(*prev) < HOOK_DEDUPE_TTL_MS {
+                    fire = false;
+                }
+            }
+            if fire {
+                dedupe.insert(CompactString::from(node_key.as_str()), now_ms);
+            }
+            fire
+        };
+        if should_fire {
+            let hook = std::sync::Arc::clone(hook);
+            let nk = node_key.clone();
+            let reason_owned = reason.to_string();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    hook(&nk, &reason_owned);
+                });
+            } else {
+                hook(&nk, &reason_owned);
+            }
+        }
+    }
 }
 
 pub(super) fn release_active_lease_with_failure(
@@ -757,6 +831,8 @@ pub(super) struct AttemptDiagnostics {
     pub(super) request_id: Option<String>,
     pub(super) fallback_id: Option<String>,
     pub(super) upstream_type: Option<String>,
+    /// Why reading the upstream body failed, when it did.
+    pub(super) stream_transport_error: Option<crate::error::UpstreamTransportKind>,
     pub(super) error_details: serde_json::Map<String, Value>,
 }
 
@@ -995,6 +1071,7 @@ pub(super) struct RawAttemptTelemetry {
     pub(super) observed_extra_billing: ExtraBillingUsage,
     pub(super) observed_service_tier: Option<String>,
     pub(super) observed_stop_reason: Option<String>,
+    pub(super) observed_tool_use_ids: Vec<String>,
 }
 
 impl RawAttemptTelemetry {
@@ -1039,6 +1116,20 @@ impl RawAttemptTelemetry {
         };
         if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
+        }
+        if self.observed_tool_use_ids.len() < 64
+            && (name.as_deref() == Some("content_block_start") || data.contains("\"tool_use\""))
+            && let Ok(val) = serde_json::from_str::<Value>(&data)
+            && let Some(cb) = val.get("content_block")
+            && cb.get("type").and_then(Value::as_str) == Some("tool_use")
+            && let Some(id) = cb
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !self.observed_tool_use_ids.iter().any(|seen| seen == id)
+        {
+            self.observed_tool_use_ids.push(id.to_owned());
         }
         observe_sse_billing_frame(
             name.as_deref(),
@@ -1665,12 +1756,18 @@ pub(super) fn render_pending_terminal_response(
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
     // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool.
-    if pool_busy && !rendered.headers.contains_key(http::header::RETRY_AFTER) {
-        let retry_sec = pending
-            .retry_after_sec
-            .unwrap_or(5)
-            .clamp(1, BUSY_RETRY_AFTER_MAX_SEC);
+    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
+    if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
+            pending.retry_after_sec.unwrap_or(1).max(1)
+        } else {
+            pending
+                .retry_after_sec
+                .unwrap_or(5)
+                .clamp(1, BUSY_RETRY_AFTER_MAX_SEC)
+        };
         if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
             rendered.headers.insert(http::header::RETRY_AFTER, val);
         }
@@ -1957,6 +2054,8 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
 
     if can_switch_next
         && !(is_codex_overload && !has_backup_candidate && *home_same_account_retries > 0)
+        && !(pending.canonical.code.as_str() == "gemini_admission_unavailable"
+            && !has_backup_candidate)
     {
         return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
@@ -2747,5 +2846,27 @@ mod overload_retry_tests {
             );
             assert_eq!(retries, 0);
         }
+    }
+
+    #[test]
+    fn gemini_admission_unavailable_allows_failover_even_when_unpinned() {
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                false,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_admission_unavailable",
+                true,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
     }
 }

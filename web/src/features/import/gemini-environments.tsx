@@ -1894,7 +1894,8 @@ export function GeminiEnvironments({
           proxyId,
           openExits,
           accountImport.accounts.length,
-          seats
+          seats,
+          proxies.data?.config?.degraded_pool_ids
         ).filter((id) => !id).length
       : 0
 
@@ -2050,7 +2051,8 @@ export function GeminiEnvironments({
             chosenProxy.id,
             openExits,
             parsedResult.accounts.length,
-            seats
+            seats,
+            proxies.data?.config?.degraded_pool_ids
           )
           for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
             const item = parsedResult.accounts[idx]

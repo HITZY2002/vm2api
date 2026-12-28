@@ -2175,6 +2175,73 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(norm["usage"], usage)
 
 
+    async def test_native_429_reads_rate_limits_and_escalates_retry_after(self):
+        rpc, packet = self.bound_rpc()
+        now = 1_800_000_000
+        reset_at = now + 5400
+        calls = []
+
+        async def fake_request(method, params, timeout=18):
+            if method == 'thread/start':
+                return {'thread': {'id': 't-1', 'ephemeral': True}, 'isolatedDynamicTools': True}
+            if method == 'thread/unsubscribe':
+                return {}
+            if method == 'turn/start':
+                return {'turn': {'id': 'turn-1'}}
+            if method == 'account/rateLimits/read':
+                calls.append((method, params))
+                return {
+                    'rateLimitsByLimitId': {
+                        'codex': {
+                            'primary': {'windowDurationMins': 300, 'usedPercent': 100, 'resetsAt': reset_at},
+                            'secondary': {'windowDurationMins': 10080, 'usedPercent': 42, 'resetsAt': now + 86400},
+                        }
+                    }
+                }
+            raise AssertionError(f'unexpected method {method}')
+
+        async def fake_run(ctx, reply, started):
+            reply.watch_quota(rpc, ctx.epoch)
+            raise proto.Problem('native_rate_limited', 429, 60)
+
+        self.pool.rpc = rpc
+        self.pool.discard = lambda ctx: asyncio.sleep(0)
+        self.pool.run_turn = fake_run
+
+        with patch.object(slots.time, 'time', return_value=now), patch.object(rpc, 'request', side_effect=fake_request):
+            reply = await asyncio.wait_for(self.pool.dispatch(self.req, 'rl-1', packet), 2.0)
+
+        self.assertEqual(reply.status, 429)
+        self.assertEqual(calls, [('account/rateLimits/read', {})])
+        self.assertEqual(reply.headers.get('Retry-After'), '5400')
+        self.assertEqual(reply.headers.get('x-codex-primary-used-percent'), '100')
+        self.assertEqual(reply.headers.get('x-codex-primary-window-minutes'), '300')
+        self.assertEqual(reply.headers.get('x-codex-primary-reset-at'), str(reset_at))
+        self.assertEqual(self.pool.block_reason, 'native_rate_limited')
+        self.assertGreaterEqual(self.pool.cooldown(), 5390)
+
+    async def test_read_rate_limits_debounces_and_degrades_gracefully(self):
+        pool = slots.SlotPool('test')
+        rpc = pool.rpc
+        now = 1_800_000_000
+        calls = []
+
+        async def failing_request(method, params, timeout=18):
+            calls.append(method)
+            raise proto.Problem('app_server_timeout', 504)
+
+        with patch.object(slots.time, 'time', return_value=now):
+            rpc.ready = True
+            rpc.authenticated = True
+            rpc.account = 'quota-owner'
+            rpc.request = failing_request
+            ok1 = await rpc.read_rate_limits(timeout=1.0)
+            ok2 = await rpc.read_rate_limits(timeout=1.0)
+            self.assertFalse(ok1)
+            self.assertFalse(ok2)
+            self.assertEqual(len(calls), 1)
+
+
 class Results(unittest.TestResult):
     def __init__(self):
         super().__init__()

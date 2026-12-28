@@ -12,30 +12,411 @@ use super::{
     InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey, NodeType,
     OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
-    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
-    UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
-    build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
-    classify_model_family_for_request, claude_code_only_from_routing,
-    continuation_binding_matches_inbound, decide_health_probe_intercept,
-    derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
-    derive_scoped_gemini_conversation_id, detect_warmup_intercept,
-    effective_pre_commit_deadline_ms, effective_target_model_family, estimate_anthropic_large_cold,
-    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    extract_device_id_from_body, extract_inbound_parent_session_id,
-    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
-    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
-    is_panel_diagnostics_request, is_valid_previous_response_id, json,
-    keep_pin_on_model_gate_enabled, pool_chain_supports_model_family, quota_group_for_model,
-    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
-    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
+    RenderedClientResponse, ResolvedRequestLog, StatusCode, ToolContinuationBlockReason,
+    UnifiedExecutionOutcome, UnifiedRequestContext, UsageLogRow, Value, WireProtocol,
+    blocked_client_for, build_health_probe_target, build_redactor_from_routing,
+    classify_model_family_and_virtual_pool, classify_model_family_for_request,
+    claude_code_only_from_routing, continuation_binding_matches_inbound,
+    decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
+    derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
+    detect_warmup_intercept, effective_pre_commit_deadline_ms, effective_target_model_family,
+    estimate_anthropic_large_cold, estimate_calibrated_flat_input_tokens,
+    evaluate_inbound_gates_from_parts, extract_device_id_from_body,
+    extract_inbound_parent_session_id, extract_trailing_tool_result_call_ids,
+    flatten_headers_lowercase, format_warmup_sse, has_compact_header, is_count_tokens_enabled,
+    is_gemini_scope_model, is_google_ai_plan_model, is_panel_diagnostics_request,
+    is_valid_previous_response_id, json, keep_pin_on_model_gate_enabled,
+    pool_chain_supports_model_family, quota_group_for_model, quota_reads,
+    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
+    render_responses_input_tokens, render_wire_error_response,
     request_prep::AnthropicPromptRisk,
     request_prep::{api_endpoint_matches_request, pool_chain_gemini_backends},
     resolve_codex_inbound_model_mapping, resolve_gemini_model_group,
     resolve_gemini_transport_override, resolve_google_ai_plan_model,
     resolve_legacy_allowed_node_keys_for_request, resolve_pinned_node_key, resolve_request_log,
-    resolve_unified_scheduler_identity, session_affinity_first_enabled, warmup_mock_message,
-    with_no_retry_header, write_error_as,
+    resolve_unified_scheduler_identity, session_affinity_first_enabled,
+    tool_continuation_session_scope, warmup_mock_message, with_no_retry_header, write_error_as,
 };
+
+/// Default pre-dispatch hard token ceiling for Anthropic/Claude requests (1,000,000 tokens).
+/// Configurable via `routing.anthropic.max_context_tokens` (`0` disables the local guard).
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+
+const CONTEXT_ESTIMATOR_MAX_JSON_NODES: usize = 250_000;
+const CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS: u64 = 1_600;
+
+/// Resolves the pre-dispatch Anthropic context-length guard threshold from `routing.json`.
+/// Defaults to [`DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS`] (`1_000_000`); explicit `0` disables.
+pub(crate) fn resolve_anthropic_max_context_tokens(routing_raw: &Value) -> u64 {
+    routing_raw
+        .pointer("/anthropic/max_context_tokens")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+        })
+        .unwrap_or(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+}
+
+#[inline]
+fn is_cjk_or_wide_token_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+#[inline]
+fn estimate_conservative_text_tokens(s: &str) -> u64 {
+    if s.is_empty() {
+        return 0;
+    }
+    if s.is_ascii() {
+        return (s.len() as u64) / 4;
+    }
+    let mut cjk_chars = 0u64;
+    let mut cjk_bytes = 0usize;
+    for ch in s.chars() {
+        if is_cjk_or_wide_token_char(ch) {
+            cjk_chars += 1;
+            cjk_bytes += ch.len_utf8();
+        }
+    }
+    let non_cjk_bytes = s.len().saturating_sub(cjk_bytes) as u64;
+    cjk_chars.saturating_add(non_cjk_bytes / 4)
+}
+
+#[inline]
+fn is_data_uri_base64(s: &str) -> bool {
+    s.starts_with("data:") && s.contains(";base64,")
+}
+
+#[inline]
+fn looks_like_base64_blob(s: &str) -> bool {
+    if is_data_uri_base64(s) {
+        return true;
+    }
+    if s.len() < 512 {
+        return false;
+    }
+    let mut non_ws = 0usize;
+    for &b in s.as_bytes().iter().take(256) {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
+            non_ws += 1;
+        } else {
+            return false;
+        }
+    }
+    non_ws >= 64
+}
+
+#[inline]
+fn is_binary_media_payload_key(key: &str) -> bool {
+    matches!(
+        key,
+        "data" | "b64_json" | "file_data" | "inline_data" | "image_bytes"
+    )
+}
+
+#[inline]
+fn should_skip_context_key(key: &str) -> bool {
+    matches!(
+        key,
+        "signature"
+            | "encrypted_content"
+            | "thought_signature"
+            | "thoughtSignature"
+            | "cache_control"
+    )
+}
+
+/// Conservative, DoS-bounded pre-dispatch token estimator for inbound Anthropic/Claude requests
+/// (covering Anthropic Messages, OpenAI Chat, and OpenAI Responses payloads targeting Claude).
+///
+/// Design invariants:
+/// - Lower-bound conservative density (`cjk_chars + non_cjk_bytes / 4`) so valid 200k–900k
+///   requests are NEVER false-rejected.
+/// - Images and binary/base64 documents count as a fixed `1_600` tokens (never raw base64 bytes).
+/// - Plain-text documents (`source.type == "text"`) are counted as text.
+/// - Prior-turn `thinking` / `redacted_thinking` / `reasoning` / `signature` / `encrypted_content`
+///   blobs are excluded (matching Anthropic's context accounting).
+/// - Iterative stack capped at 250,000 JSON nodes with immediate early-exit once
+///   `tokens > early_stop_limit`.
+pub(crate) fn estimate_anthropic_context_tokens_conservative(
+    body: &Value,
+    early_stop_limit: u64,
+) -> u64 {
+    enum WorkItem<'a> {
+        Generic(&'a Value),
+        ContentBlock(&'a Value),
+        Message(&'a Value),
+        ToolDef(&'a Value),
+    }
+
+    let Some(root) = body.as_object() else {
+        return 0;
+    };
+    let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(64);
+    if let Some(sys) = root.get("system") {
+        match sys {
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(WorkItem::ContentBlock(item));
+                }
+            }
+            other => stack.push(WorkItem::Generic(other)),
+        }
+    }
+    if let Some(instr) = root.get("instructions") {
+        stack.push(WorkItem::Generic(instr));
+    }
+    if let Some(tools) = root.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            stack.push(WorkItem::ToolDef(tool));
+        }
+    }
+    for msg_key in ["messages", "input", "contents"] {
+        if let Some(val) = root.get(msg_key) {
+            match val {
+                Value::Array(arr) => {
+                    for msg in arr {
+                        stack.push(WorkItem::Message(msg));
+                    }
+                }
+                Value::String(_) => stack.push(WorkItem::Generic(val)),
+                _ => {}
+            }
+        }
+    }
+
+    let mut tokens = 0u64;
+    let mut visited = 0usize;
+
+    while let Some(item) = stack.pop() {
+        if tokens > early_stop_limit || visited >= CONTEXT_ESTIMATOR_MAX_JSON_NODES {
+            break;
+        }
+        visited += 1;
+
+        match item {
+            WorkItem::ToolDef(val) => {
+                tokens = tokens.saturating_add(16);
+                stack.push(WorkItem::Generic(val));
+            }
+            WorkItem::Message(val) => match val {
+                Value::String(s) => {
+                    tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
+                }
+                Value::Object(obj) => {
+                    tokens = tokens.saturating_add(4);
+                    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+                        match ty {
+                            "thinking" | "redacted_thinking" | "reasoning" => continue,
+                            "function_call" | "custom_tool_call" => {
+                                tokens = tokens.saturating_add(16);
+                                if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                                    tokens = tokens
+                                        .saturating_add(estimate_conservative_text_tokens(name));
+                                }
+                                if let Some(args) =
+                                    obj.get("arguments").or_else(|| obj.get("input"))
+                                {
+                                    stack.push(WorkItem::Generic(args));
+                                }
+                                continue;
+                            }
+                            "function_call_output" | "custom_tool_call_output" => {
+                                tokens = tokens.saturating_add(12);
+                                if let Some(output) = obj.get("output") {
+                                    match output {
+                                        Value::Array(parts) => {
+                                            for part in parts {
+                                                stack.push(WorkItem::ContentBlock(part));
+                                            }
+                                        }
+                                        other => stack.push(WorkItem::Generic(other)),
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(content) = obj.get("content") {
+                        match content {
+                            Value::String(s) => {
+                                tokens =
+                                    tokens.saturating_add(estimate_conservative_text_tokens(s));
+                            }
+                            Value::Array(blocks) => {
+                                for blk in blocks {
+                                    stack.push(WorkItem::ContentBlock(blk));
+                                }
+                            }
+                            other => stack.push(WorkItem::Generic(other)),
+                        }
+                    }
+                    if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+                        for part in parts {
+                            stack.push(WorkItem::ContentBlock(part));
+                        }
+                    }
+                    if let Some(tool_calls) = obj.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tool_calls {
+                            tokens = tokens.saturating_add(16);
+                            stack.push(WorkItem::Generic(tc));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            WorkItem::ContentBlock(val) => match val {
+                Value::String(s) => {
+                    tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
+                }
+                Value::Object(obj) => {
+                    let blk_ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    match blk_ty {
+                        "thinking" | "redacted_thinking" | "reasoning" => continue,
+                        "image" | "image_url" | "input_image" => {
+                            tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
+                            continue;
+                        }
+                        "document" | "file" | "input_file" => {
+                            let is_text_doc = obj
+                                .get("source")
+                                .and_then(|s| s.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("text");
+                            if is_text_doc {
+                                if let Some(text_data) = obj
+                                    .get("source")
+                                    .and_then(|s| s.get("data"))
+                                    .and_then(Value::as_str)
+                                {
+                                    tokens = tokens.saturating_add(
+                                        estimate_conservative_text_tokens(text_data),
+                                    );
+                                }
+                                for meta_k in ["title", "context"] {
+                                    if let Some(ms) = obj.get(meta_k).and_then(Value::as_str) {
+                                        tokens = tokens
+                                            .saturating_add(estimate_conservative_text_tokens(ms));
+                                    }
+                                }
+                            } else {
+                                tokens =
+                                    tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
+                            }
+                            continue;
+                        }
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                                tokens =
+                                    tokens.saturating_add(estimate_conservative_text_tokens(t));
+                            }
+                            continue;
+                        }
+                        "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                            tokens = tokens.saturating_add(16);
+                            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                                tokens =
+                                    tokens.saturating_add(estimate_conservative_text_tokens(name));
+                            }
+                            if let Some(input) = obj.get("input") {
+                                stack.push(WorkItem::Generic(input));
+                            }
+                            continue;
+                        }
+                        "tool_result" => {
+                            tokens = tokens.saturating_add(12);
+                            if let Some(content) = obj.get("content") {
+                                match content {
+                                    Value::String(s) => {
+                                        tokens = tokens
+                                            .saturating_add(estimate_conservative_text_tokens(s));
+                                    }
+                                    Value::Array(inner) => {
+                                        for part in inner {
+                                            stack.push(WorkItem::ContentBlock(part));
+                                        }
+                                    }
+                                    other => stack.push(WorkItem::Generic(other)),
+                                }
+                            }
+                            continue;
+                        }
+                        ty if ty.ends_with("_tool_result") || ty == "advisor_redacted_result" => {
+                            tokens = tokens.saturating_add(12);
+                            if let Some(content) = obj.get("content") {
+                                stack.push(WorkItem::Generic(content));
+                            }
+                            continue;
+                        }
+                        _ => {
+                            // Gemini inlineData / fileData blocks
+                            if obj.contains_key("inlineData")
+                                || obj.contains_key("inline_data")
+                                || obj.contains_key("fileData")
+                                || obj.contains_key("file_data")
+                            {
+                                tokens =
+                                    tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
+                                continue;
+                            }
+                            stack.push(WorkItem::Generic(val));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            WorkItem::Generic(val) => match val {
+                Value::String(s) => {
+                    if is_data_uri_base64(s) {
+                        tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
+                    } else {
+                        tokens = tokens.saturating_add(estimate_conservative_text_tokens(s));
+                    }
+                }
+                Value::Array(arr) => {
+                    for el in arr {
+                        stack.push(WorkItem::Generic(el));
+                    }
+                }
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if should_skip_context_key(k) {
+                            continue;
+                        }
+                        if is_binary_media_payload_key(k)
+                            && v.as_str().is_some_and(looks_like_base64_blob)
+                        {
+                            tokens = tokens.saturating_add(CONTEXT_ESTIMATOR_BINARY_MEDIA_TOKENS);
+                            continue;
+                        }
+                        tokens = tokens
+                            .saturating_add(estimate_conservative_text_tokens(k).saturating_add(1));
+                        stack.push(WorkItem::Generic(v));
+                    }
+                }
+                Value::Number(_) | Value::Bool(_) => {
+                    tokens = tokens.saturating_add(1);
+                }
+                Value::Null => {}
+            },
+        }
+    }
+
+    tokens
+}
 
 pub(super) struct PreDispatchIngressState {
     pub(super) parsed_inbound: Arc<ParsedInbound>,
@@ -65,6 +446,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
     pub(super) continuation_call_ids: Vec<String>,
+    pub(super) claude_trailing_tool_ids: Vec<String>,
     pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
     pub(super) direct_continuation_binding: Option<GeminiToolContinuationEntry>,
@@ -73,6 +455,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gemini_owner_scope_str: Option<String>,
     pub(super) gemini_ban_model: String,
     pub(super) gemini_ban_session_id: Option<CompactString>,
+    pub(super) gemini_system_prefix_key: Option<(CompactString, CompactString)>,
 }
 
 pub(super) enum PreDispatchIngressOutcome {
@@ -680,16 +1063,20 @@ impl FailoverRunner {
                 &routing_snap.raw,
                 "openai.completions",
             );
-        // Step 1c1d: When the target vendor enables cached probes, short-circuit them
-        // BEFORE client/protocol routing gates (`codex`, `gemini`, `client_blocked`, `claude_code_only`)
-        // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
-        if !panel_diagnostics
-            && !conversion_disabled
+        // Step 1c1d: Probe hard-block guard (`health_probe.block`) + cached health-probe
+        // short-circuit (`health_probe.cache_default`), executed BEFORE routing gates and
+        // scheduler lease acquisition so probes never touch upstream accounts, while
+        // requiring model authorization (`allows_model`) upfront so disallowed models still
+        // receive the canonical model authorization error instead of a probe-block 403.
+        let model_allowed_for_probe = ctx.api_key.allows_model(&facts.requested_model);
+        let need_probe_eval = !panel_diagnostics
             && previous_metadata.is_none()
-            && hp_cfg.cache_default.enabled
-            && hp_cfg.intercept_unofficial
-            && ctx.api_key.allows_model(&facts.requested_model)
-        {
+            && model_allowed_for_probe
+            && (hp_cfg.block.enabled
+                || (!conversion_disabled
+                    && hp_cfg.cache_default.enabled
+                    && hp_cfg.intercept_unofficial));
+        if need_probe_eval {
             let mut official_for_probe =
                 matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
                     .then_some(true);
@@ -720,17 +1107,37 @@ impl FailoverRunner {
                     }
                 }
             }
-            if let Some(outcome) = self.try_short_circuit_health_probe(
-                ctx,
-                &parsed_inbound,
-                &facts,
-                log_cfg,
-                device_for_probe.as_deref(),
-                &routing_snap.raw,
-                official_for_probe,
-                started_at,
-            ) {
-                return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+            if hp_cfg.block.enabled {
+                if let Some(outcome) = self.try_block_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &hp_cfg,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
+            }
+            if !conversion_disabled
+                && hp_cfg.cache_default.enabled
+                && hp_cfg.intercept_unofficial
+                && ctx.api_key.allows_model(&facts.requested_model)
+            {
+                if let Some(outcome) = self.try_short_circuit_health_probe(
+                    ctx,
+                    &parsed_inbound,
+                    &facts,
+                    log_cfg,
+                    device_for_probe.as_deref(),
+                    &routing_snap.raw,
+                    official_for_probe,
+                    started_at,
+                ) {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+                }
             }
         }
 
@@ -1327,7 +1734,7 @@ impl FailoverRunner {
             is_anthropic_count_tokens,
         );
         let mut effective_pre_session_id = sched_identity.effective_pre_session_id;
-        let effective_legacy_session_id = sched_identity.legacy_session_id;
+        let mut effective_legacy_session_id = sched_identity.legacy_session_id;
         let effective_client_session_id: Option<String> = sched_identity
             .audit_session_id
             .as_ref()
@@ -1372,17 +1779,143 @@ impl FailoverRunner {
         let is_pre_gemini_compact = ctx.endpoint_kind
             == InboundEndpointKind::OpenAiResponsesCompact
             || has_compact_header(&ctx.headers);
-        let (continuation_call_ids, trailing_tool_result_count) =
+        let (continuation_call_ids, claude_trailing_tool_ids, trailing_tool_result_count) =
             if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
-                extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json)
-            } else if model_family == ModelFamily::Claude {
-                let (_, count) =
+                let (ids, count) =
                     extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json);
-                (Vec::new(), count)
+                (ids, Vec::new(), count)
+            } else if model_family == ModelFamily::Claude {
+                let (ids, count) =
+                    extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json);
+                (Vec::new(), ids, count)
             } else {
-                (Vec::new(), 0)
+                (Vec::new(), Vec::new(), 0)
             };
         let has_trailing_tool_results = trailing_tool_result_count > 0;
+
+        // Local pre-dispatch >1,000,000 token context length guard for Claude/Anthropic requests
+        // (runs BEFORE scheduling/upstream dispatch so >1M requests never burn account quota or
+        // trigger upstream 400s on Claude OAuth accounts).
+        if model_family == ModelFamily::Claude
+            && !panel_diagnostics
+            && !ctx.endpoint_kind.is_count_tokens()
+        {
+            let max_ctx_tokens = resolve_anthropic_max_context_tokens(&routing_snap.raw);
+            let fast_skip_bytes = max_ctx_tokens.saturating_mul(3) / 2;
+            if max_ctx_tokens > 0 && (ctx.raw_body.len() as u64) >= fast_skip_bytes {
+                let estimated = estimate_anthropic_context_tokens_conservative(
+                    inbound_body_json,
+                    max_ctx_tokens,
+                );
+                if estimated > max_ctx_tokens {
+                    let message = format!(
+                        "prompt is too long: estimated {estimated} tokens > {max_ctx_tokens} maximum"
+                    );
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("context_length_exceeded"),
+                        message: message.clone(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: true,
+                    };
+                    let rendered = with_no_retry_header(write_error_as(inbound_proto, &err));
+                    self.record_inbound_gate_log(
+                        ctx,
+                        &facts,
+                        log_cfg,
+                        effective_device_id.as_deref(),
+                        started_at,
+                        inbound_body_json,
+                        &rendered,
+                        UsageLogRow {
+                            final_state: Some("context_length_exceeded".to_owned()),
+                            error_code: Some("context_length_exceeded".to_owned()),
+                            error_message: Some(message),
+                            error_details: Some(
+                                json!({
+                                    "estimated_tokens": estimated,
+                                    "max_context_tokens": max_ctx_tokens,
+                                    "raw_body_bytes": ctx.raw_body.len(),
+                                })
+                                .to_string(),
+                            ),
+                            ..UsageLogRow::default()
+                        },
+                    );
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(rendered),
+                    ));
+                }
+            }
+        }
+
+        // Local circuit-breaker for non-authorized Claude tool continuations (stops client retry
+        // storms after a refusal / non-tool stop or `"provider stop did not authorize tool continuation"`
+        // 400 before spamming CRAG / Anthropic; normal non-tool-result user turns remain unaffected).
+        if model_family == ModelFamily::Claude
+            && !panel_diagnostics
+            && !ctx.endpoint_kind.is_count_tokens()
+            && has_trailing_tool_results
+        {
+            let cont_scope = tool_continuation_session_scope(
+                ctx.api_key.id.as_str(),
+                effective_pre_session_id.as_deref(),
+                facts.session_key.as_deref(),
+            );
+            if let Some(block_reason) = self.non_resumable_tool_continuations().check_blocked(
+                ctx.api_key.id.as_str(),
+                cont_scope.as_deref(),
+                &claude_trailing_tool_ids,
+            ) {
+                let (message, details) = match &block_reason {
+                    ToolContinuationBlockReason::NonResumableToolId { tool_use_id } => (
+                        format!(
+                            "tool continuation blocked: previous provider stop did not authorize tool continuation for `{tool_use_id}`; start a new user turn instead of retrying tool_result"
+                        ),
+                        json!({
+                            "reason": "non_resumable_tool_use_id",
+                            "tool_use_id": tool_use_id,
+                        }),
+                    ),
+                    ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec } => (
+                        format!(
+                            "tool continuation blocked: repeated unauthorized tool continuation attempts in this session; start a new user turn or retry after {retry_after_sec}s"
+                        ),
+                        json!({
+                            "reason": "session_tool_continuation_circuit_open",
+                            "retry_after_sec": retry_after_sec,
+                        }),
+                    ),
+                };
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("tool_continuation_not_authorized"),
+                    message: message.clone(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                let rendered = with_no_retry_header(write_error_as(inbound_proto, &err));
+                self.record_inbound_gate_log(
+                    ctx,
+                    &facts,
+                    log_cfg,
+                    effective_device_id.as_deref(),
+                    started_at,
+                    inbound_body_json,
+                    &rendered,
+                    UsageLogRow {
+                        final_state: Some("tool_continuation_blocked".to_owned()),
+                        error_code: Some("tool_continuation_not_authorized".to_owned()),
+                        error_message: Some(message),
+                        error_details: Some(details.to_string()),
+                        ..UsageLogRow::default()
+                    },
+                );
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(rendered),
+                ));
+            }
+        }
         let raw_direct_continuation = if !continuation_call_ids.is_empty() {
             self.gemini_tool_continuations()
                 .resolve_by_call_ids(&continuation_call_ids)
@@ -1411,6 +1944,43 @@ impl FailoverRunner {
                 }
             }
             is_ephemeral_probe = false;
+        }
+
+        // Secondary warm-account affinity for Gemini rolling-window / varied-first-user calls that
+        // omit an explicit session ID but share a long static systemInstruction (>= 2048 chars).
+        // Keeping each call's own derived `session_id` avoids SessionGate FIFO contention while
+        // feeding the most recently committed session ID for the same `(api_key, model, sys_fp)`
+        // into `legacy_session_id` so the scheduler prefers the warm account when available.
+        let gemini_system_prefix_key: Option<(CompactString, CompactString)> = if model_family
+            == ModelFamily::Gemini
+            && !is_ephemeral_probe
+            && !is_pre_gemini_compact
+            && direct_continuation_binding.is_none()
+            && matches!(
+                effective_session_id_source.as_deref(),
+                Some("derived_first_turn" | "derived_multi_turn")
+            ) {
+            gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
+                |sys_fp| {
+                    let canon_model = gateway_proto::session_identity::canonical_model_for_session(
+                        facts.requested_model.as_str(),
+                    );
+                    (canon_model, sys_fp)
+                },
+            )
+        } else {
+            None
+        };
+        if let Some((ref canon_model, ref sys_fp)) = gemini_system_prefix_key {
+            if let Some(hot_sid) = self.gemini_system_prefix_affinity().lookup(
+                ctx.api_key.id.as_str(),
+                canon_model.as_str(),
+                sys_fp.as_str(),
+            ) {
+                if effective_pre_session_id.as_ref() != Some(&hot_sid) {
+                    effective_legacy_session_id = Some(hot_sid);
+                }
+            }
         }
 
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
@@ -1492,6 +2062,7 @@ impl FailoverRunner {
                 is_ephemeral_probe,
                 has_stable_scheduler_session,
                 continuation_call_ids,
+                claude_trailing_tool_ids,
                 trailing_tool_result_count,
                 has_trailing_tool_results,
                 direct_continuation_binding,
@@ -1500,6 +2071,7 @@ impl FailoverRunner {
                 gemini_owner_scope_str,
                 gemini_ban_model,
                 gemini_ban_session_id,
+                gemini_system_prefix_key,
             },
         )))
     }
@@ -1724,11 +2296,16 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
-            super::lifecycle::keepalive_deadline(
+        // WebSocket responses run on an already-upgraded socket kept alive with WS Ping frames
+        // rather than silent HTTP headers, so they must not hit the 55s silent HTTP proxy cap.
+        let has_live_keepalive =
+            pre_commit_keepalive || ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs;
+        let keepalive_stream = has_live_keepalive && facts.stream && !panel_diagnostics;
+        let eff_deadline_ms = if keepalive_stream {
+            super::lifecycle::keepalive_deadline_for_family(
                 &eff_cfg,
                 &routing_snap.raw,
-                model_family == ModelFamily::Gemini,
+                model_family,
                 || {
                     if !crate::gemini_timeout_scope::needs_token_estimate(ctx.raw_body.len()) {
                         return 0;
@@ -1751,7 +2328,8 @@ impl FailoverRunner {
             message,
         }) = self.pre_dispatch().evaluate_admission(&pre_input)
         {
-            let rendered = render_risk_block(inbound_proto, http_status, &code, &message);
+            // Admission only rejects models and clients, never a stored refusal.
+            let rendered = render_risk_block(inbound_proto, http_status, &code, &message, None);
             let admission_details = serde_json::json!({
                 "blocked_by": "admission",
                 "ban_scope": "request",
@@ -1786,6 +2364,7 @@ impl FailoverRunner {
             eff_cfg,
             account_cap,
             max_switches,
+            keepalive_stream,
             eff_deadline_ms,
             local_deadline,
             deadline,
@@ -1883,14 +2462,46 @@ impl FailoverRunner {
                 http_status,
                 code,
                 message,
-            } => SelectedAccountVerdict::Block {
-                rendered: render_risk_block(inbound_proto, http_status, &code, &message),
-                code,
-                message,
-                intercept: outcome.intercept,
-                labels: outcome.block_labels,
-                block_details: outcome.block_details,
-            },
+            } => {
+                if code.as_str() == "refusal_guard" {
+                    let kind = outcome.refusal_kind.unwrap_or("unknown");
+                    let loop_key = pre_input
+                        .session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!pre_input.api_key.id.is_empty())
+                                .then_some(pre_input.api_key.id.as_str())
+                        });
+                    if let Some(key) = loop_key {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(hits) = record_refusal_loop_hit(key, now_ms) {
+                            tracing::warn!(
+                                target: "vm2api::risk",
+                                loop_key = %key,
+                                api_key_id = %pre_input.api_key.id,
+                                refusal_kind = kind,
+                                hits_in_10m = hits,
+                                "client retry loop amplifying refusal_guard 400; treat x-should-retry=false / x-vm2-retryable=false as non-retryable"
+                            );
+                        }
+                    }
+                }
+                SelectedAccountVerdict::Block {
+                    rendered: render_risk_block(
+                        inbound_proto,
+                        http_status,
+                        &code,
+                        &message,
+                        outcome.refusal_kind,
+                    ),
+                    code,
+                    message,
+                    intercept: outcome.intercept,
+                    labels: outcome.block_labels,
+                    block_details: outcome.block_details,
+                }
+            }
         })
     }
 
@@ -2260,6 +2871,7 @@ fn render_risk_block(
     http_status: u16,
     code: &CompactString,
     message: &str,
+    refusal_kind: Option<&'static str>,
 ) -> RenderedClientResponse {
     let effective_message = if message.trim().is_empty() {
         if code.as_str() == "refusal_guard" {
@@ -2282,9 +2894,25 @@ fn render_risk_block(
     );
     if matches!(
         code.as_str(),
-        "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+        "refusal_guard"
+            | "client_protocol_400_guard"
+            | "gemini_429_stop_loss"
+            | "duplicate_request_blocked"
+            | "upstream_400_replay"
     ) {
         rendered = with_no_retry_header(rendered);
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-retryable"),
+            http::HeaderValue::from_static("false"),
+        );
+    }
+    if code.as_str() == "refusal_guard"
+        && let Some(kind) = refusal_kind
+    {
+        rendered.headers.insert(
+            http::header::HeaderName::from_static("x-vm2-refusal-kind"),
+            http::HeaderValue::from_static(kind),
+        );
     }
     if http_status == 429 {
         let retry_after = extract_429_retry_after_secs(code, message);
@@ -2303,6 +2931,8 @@ pub(super) struct PreDispatchGateReady<'a> {
     pub(super) eff_cfg: FailoverConfig,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
+    /// The client gets heartbeats before the first byte, so the long pre-commit deadline applies.
+    pub(super) keepalive_stream: bool,
     pub(super) eff_deadline_ms: u64,
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,
@@ -2379,6 +3009,44 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) turn_session: Option<String>,
 }
 
+const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;
+const REFUSAL_LOOP_WARN_THRESHOLD: u32 = 10;
+const REFUSAL_LOOP_WARN_EVERY: u32 = 50;
+const REFUSAL_LOOP_MAX_ENTRIES: usize = 4096;
+
+static REFUSAL_LOOP_TRACKER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+> = std::sync::OnceLock::new();
+
+/// Records a `refusal_guard` 400 hit for `key` in a 10-minute window.
+/// Returns `Some(hits)` when an operator loop-amplification warning should be emitted
+/// (at 10 hits, and every 50 hits thereafter).
+pub(super) fn record_refusal_loop_hit(key: &str, now_ms: i64) -> Option<u32> {
+    let mutex = REFUSAL_LOOP_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = mutex.lock().ok()?;
+    if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+        map.retain(|_, (start_ms, _)| now_ms.saturating_sub(*start_ms) < REFUSAL_LOOP_WINDOW_MS);
+        if map.len() >= REFUSAL_LOOP_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    let entry = map.entry(key.to_owned()).or_insert((now_ms, 0));
+    if now_ms.saturating_sub(entry.0) >= REFUSAL_LOOP_WINDOW_MS {
+        entry.0 = now_ms;
+        entry.1 = 1;
+        return None;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entry.1 == REFUSAL_LOOP_WARN_THRESHOLD
+        || (entry.1 > REFUSAL_LOOP_WARN_THRESHOLD && entry.1 % REFUSAL_LOOP_WARN_EVERY == 0)
+    {
+        Some(entry.1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2421,5 +3089,202 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false")
         );
+    }
+
+    #[test]
+    fn anthropic_context_length_estimator_rejects_over_1m_and_preserves_valid_large_requests() {
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(&json!({})),
+            DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS
+        );
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(
+                &json!({ "anthropic": { "max_context_tokens": 0 } })
+            ),
+            0
+        );
+        assert_eq!(
+            resolve_anthropic_max_context_tokens(
+                &json!({ "anthropic": { "max_context_tokens": 500_000 } })
+            ),
+            500_000
+        );
+
+        let limit = DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS;
+
+        // 1. Valid 200k and 900k ASCII prompts must NOT be false-rejected.
+        let ok_200k = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "a".repeat(800_000) }]
+        });
+        assert!(estimate_anthropic_context_tokens_conservative(&ok_200k, limit) <= limit);
+
+        let ok_900k = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "b".repeat(3_600_000) }]
+        });
+        let est_900k = estimate_anthropic_context_tokens_conservative(&ok_900k, limit);
+        assert!(
+            (850_000..=limit).contains(&est_900k),
+            "900k ASCII prompt should estimate ~900k without false rejection, got {est_900k}"
+        );
+
+        // 2. >1M ASCII prompt is rejected locally.
+        let over_1m_ascii = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "x".repeat(4_200_000) }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&over_1m_ascii, limit) > limit,
+            ">1M ASCII prompt must exceed 1,000,000 token threshold"
+        );
+
+        // 3. >1M CJK prompt is rejected locally (each CJK char ~1 token, NOT bytes/4).
+        let over_1m_cjk = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{ "role": "user", "content": "中".repeat(1_050_000) }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&over_1m_cjk, limit) > limit,
+            ">1M CJK prompt must exceed 1,000,000 token threshold"
+        );
+
+        // 4. Huge base64 PNG/PDF + large thinking/signature blobs do NOT cause false rejection!
+        let huge_base64 = "QUFB".repeat(2_000_000); // 8 MB base64 image (~2M bytes/4 if wrongly counted as text)
+        let huge_sig = "S".repeat(5_000_000);
+        let media_and_thinking = json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Describe these files." },
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": huge_base64 } },
+                        { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": huge_base64 } }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": huge_sig, "signature": huge_sig },
+                        { "type": "redacted_thinking", "data": huge_sig },
+                        { "type": "text", "text": "Done." }
+                    ]
+                }
+            ]
+        });
+        let est_media = estimate_anthropic_context_tokens_conservative(&media_and_thinking, limit);
+        assert!(
+            est_media < 10_000,
+            "base64 media + prior thinking/signatures must not inflate context estimate: {est_media}"
+        );
+
+        // 5. Large tool definitions + tool_result text combined over 1M triggers rejection.
+        let large_tool_desc = "t".repeat(2_200_000);
+        let large_tool_result = "r".repeat(2_200_000);
+        let over_1m_tools = json!({
+            "model": "claude-sonnet-5-5",
+            "tools": [{
+                "name": "huge_tool",
+                "description": large_tool_desc,
+                "input_schema": { "type": "object", "properties": {} }
+            }],
+            "messages": [
+                { "role": "user", "content": "run" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "huge_tool", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": large_tool_result }] }
+            ]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&over_1m_tools, limit) > limit,
+            "combined tools + tool_result exceeding 1M must trigger guard"
+        );
+
+        // 6. Long whitespace-free strings in `instructions` / `tool_use.input` are NOT misclassified
+        //    as base64 blobs, while `data:*;base64,...` data URIs and `b64_json` fields ARE capped.
+        let minified_over_1m = json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "A".repeat(4_200_000),
+            "messages": [{ "role": "user", "content": "ok" }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&minified_over_1m, limit) > limit,
+            "whitespace-free instructions over 1M must not bypass guard as base64"
+        );
+        let mime_wrapped_b64 = format!("{}\r\n", "QUFB".repeat(19)).repeat(80_000);
+        let data_uri_media = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_img",
+                    "content": [{
+                        "type": "custom_blob",
+                        "url": format!("data:image/png;base64,{}", "QUFB".repeat(1_500_000)),
+                        "b64_json": "QUFB".repeat(1_500_000),
+                        "data": mime_wrapped_b64
+                    }]
+                }]
+            }]
+        });
+        assert!(
+            estimate_anthropic_context_tokens_conservative(&data_uri_media, limit) < 10_000,
+            "data URI, b64_json, and MIME-wrapped base64 must be capped as fixed media tokens"
+        );
+    }
+
+    /// Every wording of a stored-match kind, including the standalone ones: the header carries the
+    /// kind the gate matched and never one guessed from the text.
+    #[test]
+    fn refusal_kind_header_follows_the_match_not_the_wording() {
+        use serde_json::json;
+        use vm2_risk::copy::{RefusalMatch, refusal_guard_error};
+
+        let row =
+            |v: serde_json::Value| vm2_jscompat::json::parse(&v.to_string()).expect("row json");
+        let cases = [
+            ("exact", None, None),
+            ("similar", Some(0.97), None),
+            ("session", None, None),
+            ("session", None, Some(json!({ "reason": "jev:abuse" }))),
+            ("device", None, None),
+            (
+                "device",
+                None,
+                Some(json!({ "subject_kind": "session", "reason": "jev:abuse" })),
+            ),
+            ("cooldown", None, None),
+        ];
+        for (kind, score, fields) in cases {
+            let hit = RefusalMatch {
+                kind: kind.into(),
+                device_id: "dev-1".into(),
+                fingerprint: None,
+                score,
+                row: fields.map(row),
+            };
+            let error = refusal_guard_error(None, &hit);
+            let message = error.message();
+            let rendered = render_risk_block(
+                WireProtocol::Anthropic,
+                error.status,
+                &CompactString::const_new("refusal_guard"),
+                &message,
+                Some(kind),
+            );
+            assert_eq!(rendered.headers["x-vm2-refusal-kind"], kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn record_refusal_loop_hit_warns_at_threshold() {
+        let key = "test-loop-session-p2";
+        let base = 1_700_000_000_000i64;
+        for i in 1..10 {
+            assert_eq!(record_refusal_loop_hit(key, base + i * 1000), None);
+        }
+        assert_eq!(record_refusal_loop_hit(key, base + 10_000), Some(10));
+        assert_eq!(record_refusal_loop_hit(key, base + 11_000), None);
     }
 }

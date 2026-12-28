@@ -375,7 +375,9 @@ impl SchedulerEngine {
             else {
                 continue;
             };
-            if !rt.fast.has_room_fast(node.capacity.sticky_overflow) {
+            if !rt.fast.has_room_fast(node.capacity.sticky_overflow)
+                || rt.fast.is_fast_blocked_at(now)
+            {
                 continue;
             }
             let (cls, metrics) = admission::classify_node(
@@ -497,6 +499,9 @@ impl SchedulerEngine {
         queue: &crate::pool_queue::PoolAdmissionQueue,
     ) -> usize {
         let now = self.now_ms();
+        if rt.fast.is_fast_blocked_at(now) {
+            return 0;
+        }
         let mut skipped: Vec<AdmissionTicket> = Vec::new();
         let mut handed_off = 0usize;
 
@@ -508,7 +513,7 @@ impl SchedulerEngine {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
                     (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
-                        && t.accepts(pool, member, node)
+                        && t.accepts(snap, pool, member, node)
                 })
             };
 

@@ -29,6 +29,10 @@ struct ReasoningItemState {
 #[derive(Debug)]
 struct TextItemState {
     flat_index: u32,
+    item_id: Option<String>,
+    item_id_emitted: bool,
+    has_logprobs: bool,
+    logprobs_emitted: bool,
     streamed_text: String,
     phase: Option<CompactString>,
     phase_emitted: bool,
@@ -40,6 +44,7 @@ struct ToolCallItemState {
     slot_seq: usize,
     output_index: Option<u64>,
     flat_index: u32,
+    item_id: Option<String>,
     call_id: String,
     name: String,
     namespace: Option<CompactString>,
@@ -180,10 +185,15 @@ impl ResponsesUpstreamEventDecoder {
         slot_idx
     }
 
-    fn bind_text_slot(&mut self, keys: &[Option<String>]) -> usize {
+    fn bind_text_slot(&mut self, keys: &[Option<String>], item_id: Option<&str>) -> usize {
         for k in keys.iter().flatten() {
             if !k.is_empty() {
                 if let Some(&idx) = self.text_by_key.get(k) {
+                    if let Some(id) = item_id.filter(|s| !s.is_empty())
+                        && self.text_slots[idx].item_id.is_none()
+                    {
+                        self.text_slots[idx].item_id = Some(id.to_owned());
+                    }
                     for alias in keys.iter().flatten() {
                         if !alias.is_empty() {
                             self.text_by_key.insert(alias.clone(), idx);
@@ -197,6 +207,10 @@ impl ResponsesUpstreamEventDecoder {
         let slot_idx = self.text_slots.len();
         self.text_slots.push(TextItemState {
             flat_index,
+            item_id: item_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            item_id_emitted: false,
+            has_logprobs: false,
+            logprobs_emitted: false,
             streamed_text: String::new(),
             phase: None,
             phase_emitted: false,
@@ -210,10 +224,37 @@ impl ResponsesUpstreamEventDecoder {
         slot_idx
     }
 
+    fn emit_text_item_meta(&mut self, t_idx: usize, out: &mut Vec<FlatStreamEvent>) {
+        let slot = &mut self.text_slots[t_idx];
+        let emit_id = if !slot.item_id_emitted {
+            slot.item_id.clone()
+        } else {
+            None
+        };
+        let emit_logprobs = slot.has_logprobs && !slot.logprobs_emitted;
+        if emit_id.is_none() && !emit_logprobs {
+            return;
+        }
+        if emit_id.is_some() {
+            slot.item_id_emitted = true;
+        }
+        if emit_logprobs {
+            slot.logprobs_emitted = true;
+        }
+        out.push(FlatStreamEvent::ItemMeta {
+            index: slot.flat_index,
+            item_id: emit_id,
+            revised_prompt: None,
+            has_output_logprobs: emit_logprobs,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn bind_tool_slot(
         &mut self,
         keys: &[Option<String>],
         output_index: Option<u64>,
+        item_id: Option<&str>,
         call_id: Option<&str>,
         name: Option<&str>,
         namespace: Option<&str>,
@@ -234,6 +275,7 @@ impl ResponsesUpstreamEventDecoder {
                 slot_seq: idx,
                 output_index,
                 flat_index,
+                item_id: None,
                 call_id: String::new(),
                 name: String::new(),
                 namespace: None,
@@ -250,6 +292,12 @@ impl ResponsesUpstreamEventDecoder {
         let slot = &mut self.tool_slots[slot_idx];
         if slot.output_index.is_none() {
             slot.output_index = output_index;
+        }
+        if !slot.started_on_stream
+            && slot.item_id.is_none()
+            && let Some(id) = item_id.filter(|s| !s.trim().is_empty())
+        {
+            slot.item_id = Some(id.to_owned());
         }
         if !slot.started_on_stream
             && let Some(cid) = call_id.filter(|s| !s.trim().is_empty())
@@ -297,6 +345,14 @@ impl ResponsesUpstreamEventDecoder {
         slot.started_on_stream = true;
         if slot.call_id.is_empty() {
             slot.call_id = self.ids.synth("call_", slot.slot_seq);
+        }
+        if let Some(item_id) = slot.item_id.clone() {
+            out.push(FlatStreamEvent::ItemMeta {
+                index: slot.flat_index,
+                item_id: Some(item_id),
+                revised_prompt: None,
+                has_output_logprobs: false,
+            });
         }
         out.push(FlatStreamEvent::ToolCallStart {
             index: slot.flat_index,
@@ -631,6 +687,7 @@ impl ResponsesUpstreamEventDecoder {
                 let slot_idx = self.bind_tool_slot(
                     &[idx_key, id_key, cid_key],
                     output_index,
+                    item_id,
                     call_id,
                     (!qualified_name.is_empty()).then_some(qualified_name.as_str()),
                     ns,
@@ -647,7 +704,7 @@ impl ResponsesUpstreamEventDecoder {
                 }
             }
             "message" => {
-                let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                let t_idx = self.bind_text_slot(&[idx_key, id_key], item_id);
                 if let Some(p) = item
                     .get("phase")
                     .and_then(Value::as_str)
@@ -655,6 +712,9 @@ impl ResponsesUpstreamEventDecoder {
                     .filter(|s| !s.is_empty())
                 {
                     self.text_slots[t_idx].phase = Some(CompactString::from(p));
+                }
+                if message_has_output_text_logprobs(item) {
+                    self.text_slots[t_idx].has_logprobs = true;
                 }
                 if is_done {
                     let full_text = extract_message_output_text(item);
@@ -664,6 +724,7 @@ impl ResponsesUpstreamEventDecoder {
                         if let Some(rem) = full_text.strip_prefix(&already) {
                             if !rem.is_empty() {
                                 self.ensure_message_started(out);
+                                self.emit_text_item_meta(t_idx, out);
                                 let slot = &mut self.text_slots[t_idx];
                                 slot.streamed_text.push_str(rem);
                                 slot.phase_emitted |= slot.phase.is_some();
@@ -675,6 +736,9 @@ impl ResponsesUpstreamEventDecoder {
                                 emitted = true;
                             }
                         }
+                    }
+                    if !self.text_slots[t_idx].streamed_text.is_empty() {
+                        self.emit_text_item_meta(t_idx, out);
                     }
                     let slot = &mut self.text_slots[t_idx];
                     if !emitted && !slot.phase_emitted && slot.phase.is_some() {
@@ -869,8 +933,22 @@ impl ResponsesUpstreamEventDecoder {
                     _ => "image/png",
                 };
                 self.ensure_message_started(out);
+                let flat_index = self.alloc_index();
+                let revised_prompt = item
+                    .get("revised_prompt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if item_id.is_some() || revised_prompt.is_some() {
+                    out.push(FlatStreamEvent::ItemMeta {
+                        index: flat_index,
+                        item_id: item_id.map(str::to_owned),
+                        revised_prompt,
+                        has_output_logprobs: false,
+                    });
+                }
                 out.push(FlatStreamEvent::MediaOutput {
-                    index: self.alloc_index(),
+                    index: flat_index,
                     media: FlatMedia {
                         kind: MediaKind::Image,
                         media_type: CompactString::from(mime),
@@ -971,7 +1049,9 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                                 self.flush_waiting_tools(false, out);
                             }
                             self.ensure_message_started(out);
-                            let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                            let t_idx =
+                                self.bind_text_slot(&[idx_key, id_key], frame.item_id.as_deref());
+                            self.emit_text_item_meta(t_idx, out);
                             let slot = &mut self.text_slots[t_idx];
                             slot.streamed_text.push_str(&delta);
                             if slot.phase.is_some() {
@@ -1019,6 +1099,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                         let slot_idx = self.bind_tool_slot(
                             &[idx_key, id_key],
                             frame.output_index,
+                            frame.item_id.as_deref(),
                             None,
                             None,
                             None,
@@ -1135,7 +1216,14 @@ impl ResponsesUpstreamEventDecoder {
                 self.ensure_message_started(out);
                 return Ok(());
             }
-            "" | "ping" | "keepalive" | "response.keepalive" => return Ok(()),
+            // Quota and session metadata arrive before the output. The quota tap reads the raw frames.
+            ""
+            | "ping"
+            | "keepalive"
+            | "response.keepalive"
+            | "codex.rate_limits"
+            | "codex.response.metadata"
+            | "response.metadata" => return Ok(()),
             // Private UDS acknowledgement: the official App Server accepted turn/start.
             // Commit only. No fabricated content or non-standard frame reaches the caller.
             "response.progress" => {
@@ -1176,6 +1264,21 @@ impl ResponsesUpstreamEventDecoder {
                     self.handle_output_item(&synthetic, output_index, item_id, true, out);
                 }
             }
+            "response.content_part.added" | "response.content_part.done" => {
+                if let Some(part) = val.get("part")
+                    && matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("output_text" | "text")
+                    )
+                    && part.get("logprobs").is_some_and(Value::is_array)
+                {
+                    let t_idx = self.bind_text_slot(&[idx_key, id_key], item_id);
+                    self.text_slots[t_idx].has_logprobs = true;
+                    if !self.text_slots[t_idx].streamed_text.is_empty() {
+                        self.emit_text_item_meta(t_idx, out);
+                    }
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = val
                     .get("delta")
@@ -1187,7 +1290,8 @@ impl ResponsesUpstreamEventDecoder {
                         self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
-                    let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                    let t_idx = self.bind_text_slot(&[idx_key, id_key], item_id);
+                    self.emit_text_item_meta(t_idx, out);
                     let slot = &mut self.text_slots[t_idx];
                     slot.streamed_text.push_str(delta);
                     if slot.phase.is_some() {
@@ -1206,11 +1310,12 @@ impl ResponsesUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let t_idx = self.bind_text_slot(&[idx_key, id_key]);
+                    let t_idx = self.bind_text_slot(&[idx_key, id_key], item_id);
                     let already = self.text_slots[t_idx].streamed_text.clone();
                     if let Some(rem) = full_text.strip_prefix(&already) {
                         if !rem.is_empty() {
                             self.ensure_message_started(out);
+                            self.emit_text_item_meta(t_idx, out);
                             let slot = &mut self.text_slots[t_idx];
                             slot.streamed_text.push_str(rem);
                             if slot.phase.is_some() {
@@ -1287,6 +1392,7 @@ impl ResponsesUpstreamEventDecoder {
                 let slot_idx = self.bind_tool_slot(
                     &[idx_key, id_key],
                     output_index,
+                    item_id,
                     None,
                     None,
                     None,
@@ -1310,6 +1416,7 @@ impl ResponsesUpstreamEventDecoder {
                 let slot_idx = self.bind_tool_slot(
                     &[idx_key, id_key],
                     output_index,
+                    item_id,
                     None,
                     done_name,
                     done_ns,
@@ -1396,6 +1503,19 @@ impl ResponsesUpstreamEventDecoder {
         self.output_started = true;
         Ok(())
     }
+}
+
+fn message_has_output_text_logprobs(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|content| {
+            content.iter().any(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("output_text" | "text")
+                ) && part.get("logprobs").is_some_and(Value::is_array)
+            })
+        })
 }
 
 fn extract_message_output_text(item: &Value) -> String {

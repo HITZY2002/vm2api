@@ -140,7 +140,12 @@ pub const DEFAULT_DEGRADED_THRESHOLD: u32 = 3;
 pub const DEFAULT_MAX_BUSY_RETRIES: u32 = 2;
 pub const DEFAULT_AUTO_SWITCH_PROXY: bool = true;
 pub const DEFAULT_PASSIVE_DETECT_ENABLED: bool = true;
+pub const DEFAULT_SCHEDULED_PROBE_ENABLED: bool = true;
 pub const DEFAULT_RESTRICT_ON_DEGRADED: bool = true;
+fn default_scheduled_probe_enabled() -> bool {
+    DEFAULT_SCHEDULED_PROBE_ENABLED
+}
+
 pub const DEFAULT_TIMEOUT_MS: u64 = 90_000;
 pub const DEFAULT_CONCURRENCY: usize = 11;
 pub const PROBE_PROMPT: &str = "Reply OK";
@@ -206,6 +211,8 @@ pub struct OpenAiDegradedConfig {
     pub max_busy_retries: u32,
     pub auto_switch_proxy: bool,
     pub passive_detect_enabled: bool,
+    #[serde(default = "default_scheduled_probe_enabled")]
+    pub scheduled_probe_enabled: bool,
     pub restrict_on_degraded: bool,
     pub timeout_ms: u64,
     pub concurrency: usize,
@@ -220,6 +227,7 @@ impl Default for OpenAiDegradedConfig {
             max_busy_retries: DEFAULT_MAX_BUSY_RETRIES,
             auto_switch_proxy: DEFAULT_AUTO_SWITCH_PROXY,
             passive_detect_enabled: DEFAULT_PASSIVE_DETECT_ENABLED,
+            scheduled_probe_enabled: DEFAULT_SCHEDULED_PROBE_ENABLED,
             restrict_on_degraded: DEFAULT_RESTRICT_ON_DEGRADED,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             concurrency: DEFAULT_CONCURRENCY,
@@ -261,6 +269,9 @@ impl OpenAiDegradedConfig {
         }
         if let Some(v) = obj.get("passive_detect_enabled").and_then(Value::as_bool) {
             cfg.passive_detect_enabled = v;
+        }
+        if let Some(v) = obj.get("scheduled_probe_enabled").and_then(Value::as_bool) {
+            cfg.scheduled_probe_enabled = v;
         }
         if let Some(v) = obj.get("restrict_on_degraded").and_then(Value::as_bool) {
             cfg.restrict_on_degraded = v;
@@ -330,6 +341,11 @@ impl OpenAiDegradedConfig {
             next.passive_detect_enabled = v
                 .as_bool()
                 .ok_or_else(|| "passive_detect_enabled must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("scheduled_probe_enabled") {
+            next.scheduled_probe_enabled = v
+                .as_bool()
+                .ok_or_else(|| "scheduled_probe_enabled must be a boolean".to_owned())?;
         }
         if let Some(v) = obj.get("restrict_on_degraded") {
             next.restrict_on_degraded = v
@@ -411,7 +427,7 @@ pub fn next_scheduled_run_ms(
     last_run_at: Option<&str>,
     now_ms: i64,
 ) -> Option<i64> {
-    if !enabled {
+    if !enabled || !cfg.scheduled_probe_enabled {
         return None;
     }
     let last_ms = last_run_at
@@ -1180,7 +1196,8 @@ impl OpenAiDegradedMonitor {
         self.detail(50).await
     }
 
-    /// Scheduled leader tick: runs only if enabled and `interval_sec` elapsed since `last_run_at`.
+    /// Scheduled leader tick: runs only if enabled, `scheduled_probe_enabled` is true, and
+    /// `interval_sec` elapsed since `last_run_at`.
     pub async fn maybe_run_scheduled(&self) -> Option<OpenAiDegradedRunResult> {
         if self.reviews.is_some() {
             return match self.run_review(None).await {
@@ -1202,7 +1219,14 @@ impl OpenAiDegradedMonitor {
         }
         match self.run_internal("scheduled", None).await {
             Ok(res) => Some(res),
-            Err(e) if e.code == "plugin_busy" => None,
+            Err(e)
+                if matches!(
+                    e.code,
+                    "plugin_busy" | "plugin_disabled" | "scheduled_probe_disabled"
+                ) =>
+            {
+                None
+            }
             Err(e) => {
                 tracing::warn!(
                     code = e.code,
@@ -1596,10 +1620,7 @@ impl OpenAiDegradedMonitor {
             outcomes.insert(vid, outcome);
         }
 
-        // Load healthy non-local proxies once for sequential rotation decisions.
-        let mut proxies = self.world.list_healthy_proxies().await;
         let ts = self.now_iso();
-
         let mut normal_count: i32 = 0;
         let mut degraded_count: i32 = 0;
         let mut inconclusive_count: i32 = 0;
@@ -1828,6 +1849,7 @@ impl OpenAiDegradedMonitor {
             // proxy write starts a new streak. Do not re-run the side effect on
             // a secondary audit-write failure.
             if rotate {
+                let mut proxies = self.world.list_healthy_proxies().await;
                 let committed_state = st_rec.clone();
                 let mut action;
                 if let Some(nxt_id) = pick_next_proxy(
@@ -2085,20 +2107,32 @@ mod tests {
         assert_eq!(def.degraded_threshold, 3);
         assert_eq!(def.max_busy_retries, 2);
         assert!(def.auto_switch_proxy);
+        assert!(def.passive_detect_enabled);
+        assert!(def.scheduled_probe_enabled);
         // Auto-promotion is retired: the keys are no longer emitted.
         assert!(def.to_json().get("auto_promote_enabled").is_none());
         assert!(def.to_json().get("auto_promote_level").is_none());
 
         let patched = OpenAiDegradedConfig::apply_patch(
             &def,
-            &json!({ "interval_sec": 1800, "degraded_threshold": 4, "auto_switch_proxy": false }),
+            &json!({
+                "interval_sec": 1800,
+                "degraded_threshold": 4,
+                "auto_switch_proxy": false,
+                "scheduled_probe_enabled": false,
+            }),
         )
         .unwrap();
         assert_eq!(patched.interval_sec, 1800);
         assert_eq!(patched.degraded_threshold, 4);
         assert!(!patched.auto_switch_proxy);
+        assert!(!patched.scheduled_probe_enabled);
 
         assert!(OpenAiDegradedConfig::apply_patch(&def, &json!({ "interval_sec": 10 })).is_err());
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "scheduled_probe_enabled": "no" }))
+                .is_err()
+        );
         assert!(
             OpenAiDegradedConfig::apply_patch(&def, &json!({ "model": "claude-opus" })).is_err()
         );
@@ -2312,6 +2346,8 @@ mod tests {
         seen_sessions: Vec<(String, String)>,
         level_calls: Vec<(String, Option<u8>)>,
         switch_calls: Vec<(String, Option<String>, String)>,
+        /// Proxies that refuse every switch.
+        refusing_proxies: Vec<String>,
         quota_refresh_calls: Vec<String>,
         restrict_calls: Vec<(String, bool, Option<String>)>,
         changes: usize,
@@ -2421,8 +2457,15 @@ mod tests {
                 old_proxy_id.map(str::to_owned),
                 new_proxy_id.to_owned(),
             ));
+            if st.refusing_proxies.iter().any(|id| id == new_proxy_id) {
+                return Box::pin(async { Err("bind_limit".to_owned()) });
+            }
             if let Some(s) = st.slots.iter_mut().find(|s| s.id == vm_id) {
                 s.proxy_id = Some(new_proxy_id.to_owned());
+            }
+            if let Some(p) = st.proxies.iter_mut().find(|p| p.id == new_proxy_id) {
+                p.running_vms += 1;
+                p.bound_count += 1;
             }
             Box::pin(async { Ok(()) })
         }
@@ -3362,6 +3405,9 @@ mod tests {
         );
     }
 
+
+
+
     #[test]
     fn schedule_context_reports_next_run_and_image_key_availability() {
         let now = 1_700_000_000_000_i64;
@@ -3406,4 +3452,6 @@ mod tests {
             Some(now)
         );
     }
+
+
 }

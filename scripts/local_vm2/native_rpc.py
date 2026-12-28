@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import time
 
 from native_protocol import Problem, encode, classify_error
@@ -215,6 +216,7 @@ class NativeRPC:
         # Only the two standard durations are retained, never the raw event.
         self.rate_serial = 0
         self.rate_changes = {}
+        self._last_rate_limit_read = 0.0
         self.generation = None
         self.restart_count = 0
         self.started_at = 0
@@ -304,6 +306,48 @@ class NativeRPC:
                 delta[role] = dict(used_percent=w['used_percent'], window_minutes=minutes,
                                    reset_at=w['reset_at_ms']//1000)
         return delta
+
+
+    def exhausted_reset_delay(self):
+        now_ms = int(time.time() * 1000)
+        best = 0
+        for w in self.rate_windows.values():
+            used = w.get("used_percent")
+            reset_ms = w.get("reset_at_ms")
+            if type(used) in (int, float) and used >= 100 and type(reset_ms) is int and reset_ms > now_ms:
+                delay = math.ceil((reset_ms - now_ms) / 1000)
+                if 0 < delay <= 7 * 86400 + 300 and delay > best:
+                    best = delay
+        return best
+
+    async def read_rate_limits(self, timeout=4.0):
+        if not (self.ready and self.authenticated and self.account):
+            return False
+        now_mono = time.monotonic()
+        if self._last_rate_limit_read and now_mono - self._last_rate_limit_read < 10.0:
+            return False
+        self._last_rate_limit_read = now_mono
+        try:
+            res = await self.request("account/rateLimits/read", {}, timeout=timeout)
+        except (Problem, TimeoutError, OSError, RuntimeError, ValueError):
+            return False
+        if not isinstance(res, dict):
+            return False
+        limits = None
+        rl = res.get("rateLimits")
+        if isinstance(rl, dict) and rl.get("limitId") == "codex":
+            limits = rl
+        else:
+            by_id = res.get("rateLimitsByLimitId")
+            cand = by_id.get("codex") if isinstance(by_id, dict) else None
+            if isinstance(cand, dict):
+                limits = cand if cand.get("limitId") == "codex" else dict(cand, limitId="codex")
+            elif isinstance(rl, dict) and ("primary" in rl or "secondary" in rl) and not rl.get("limitId"):
+                limits = dict(rl, limitId="codex")
+        if not limits:
+            return False
+        self.observe_rate_limits(limits)
+        return True
 
     def quota_view(self):
         now = int(time.time()*1000)

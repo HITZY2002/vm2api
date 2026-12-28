@@ -325,6 +325,7 @@ impl ImageRequest {
                 "x-account-id",
                 HeaderValue::from_str(&target.account_id).map_err(|_| invalid())?,
             );
+            bill.outcome = "cancelled";
             dp.failover
                 .gemini_client()
                 .dispatch_images(
@@ -347,6 +348,7 @@ impl ImageRequest {
             let vm = vm
                 .as_deref()
                 .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
+            bill.outcome = "cancelled";
             let generation = resolve_codex_env_generation(dp, vm).await;
             let headers = build_sanitized_codex_op_headers(
                 &parts.headers,
@@ -373,6 +375,7 @@ impl ImageRequest {
                 .await
                 .map(|r| (r.status, r.headers, r.body))
         };
+        bill.outcome = "failed";
         let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
             // Dedicated image grants cannot reselect after releasing this lease.
@@ -394,6 +397,15 @@ impl ImageRequest {
                 action_failure_report(status.as_u16(), None, None, None, exit_id, None),
                 None,
             );
+            if status == axum::http::StatusCode::UNAUTHORIZED {
+                tracing::warn!(
+                    request_id = %id,
+                    vm_id = %target.vm_id,
+                    upstream_status = 401,
+                    "desensitizing upstream 401 to 503 pool_unavailable on image-only route"
+                );
+                return Err(error(503, "pool_unavailable"));
+            }
             return Err(error(
                 if status.is_redirection() {
                     502
@@ -416,7 +428,10 @@ impl ImageRequest {
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await.map_err(|rejection| {
+            bill.outcome = "cancelled";
+            let payload = self.read_json(body).await;
+            bill.outcome = "failed";
+            let mut payload = payload.map_err(|rejection| {
                 rejection.warn(&bill, "JSON", None);
                 broken()
             })?;

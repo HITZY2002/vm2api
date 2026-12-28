@@ -59,7 +59,7 @@ use vm2_schedcfg::gate::{
 use vm2_schedcfg::telemetry::{BatchLive, LiveCtx, ProxyView, SlotGate, SlotLive};
 use vm2_schedcfg::{BuildOutput, ManifestFsHandle, TopologyInput, drift};
 
-/// Lightweight O(1) operational observability payload served at `GET /internal/v1/gateway/stats`.
+/// Lightweight operational observability payload served at `GET /internal/v1/gateway/stats`.
 #[derive(Clone, Debug, Serialize)]
 pub struct GatewayStatsResponse {
     pub ok: bool,
@@ -87,10 +87,15 @@ pub struct GatewayStatsResponse {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    pub billing_staged_bills: usize,
     pub background_tasks: Vec<&'static str>,
 }
 
-/// Lock-free / O(1) stats collector served by the HTTP gateway.
+/// In-memory stats collector served by the HTTP gateway.
 #[derive(Clone)]
 pub struct GatewayStatsCollector {
     pub engine: Arc<SchedulerEngine>,
@@ -143,6 +148,8 @@ impl GatewayStatsCollector {
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
+            billing_uncharged_requests: store_stats.billing_uncharged_requests,
+            billing_staged_bills: store_stats.billing_staged_bills,
             background_tasks: (*self.background_tasks).clone(),
         }
     }
@@ -893,6 +900,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
+    deferred_post_mutation: u32,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1934,12 +1942,21 @@ impl RustTopologyController {
                 None => (cache.cached_view(), cache.pending_retry()),
             };
             if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Its wake will fetch a coherent pair.
-                return Err(PgGatherError {
-                    failed_query: "gemini_host_list",
-                    error: "waiting for post-mutation inventory".into(),
-                    now_u64,
-                });
+                // A newer mutation raced both reads. Defer once for a coherent pair, then
+                // publish the valid fetched view while keeping Requested set so the follow-up
+                // wake still reconciles — prevents continuous mutations from starving callers
+                // with 503 snapshot_unavailable.
+                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
+                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
+                    return Err(PgGatherError {
+                        failed_query: "gemini_host_list",
+                        error: "waiting for post-mutation inventory".into(),
+                        now_u64,
+                    });
+                }
+                cache.deferred_post_mutation = 0;
+            } else {
+                cache.deferred_post_mutation = 0;
             }
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
@@ -2537,6 +2554,25 @@ impl RustTopologyController {
             }
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
+        // Team members share chatgpt_account_id. As in batch import, conflicting
+        // known emails rule out a reimport without changing the quota or billing key.
+        for node in &snap.nodes {
+            if node.node_type == NodeType::CodexVm
+                && let Some(vm) = gathered.raw_by_id.get(node.node_id.as_str())
+                && let Some(email) = vm
+                    .pointer("/codex/email")
+                    .or_else(|| vm.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                snap.codex_member_hashes.insert(
+                    node.node_key.clone(),
+                    Sha256::digest(email.to_ascii_lowercase()).into(),
+                );
+            }
+        }
         if gathered.gemini_retry.is_some() {
             restrict_stale_gemini(&mut snap, &previous);
         }
@@ -3271,6 +3307,50 @@ pub(crate) fn should_trigger_codex_runtime_topology_resync(
     }
 }
 
+/// Returns true for a short 429 limit event that carried no fresh 5h/7d utilization.
+pub(crate) fn is_unconfirmed_short_429(ev: &CodexRuntimePersistEvent) -> bool {
+    let Some(until) = ev.limited_until_ms else {
+        return false;
+    };
+    if ev.used_5h_pct.is_some() || ev.used_7d_pct.is_some() {
+        return false;
+    }
+    if ["primary_used_percent", "secondary_used_percent", "used_5h_percent", "used_7d_percent"]
+        .iter()
+        .any(|k| ev.extra_patch.contains_key(*k))
+    {
+        return false;
+    }
+    let span = until.saturating_sub(ev.observed_at_ms);
+    span > 0 && span <= 120_000
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_429_prober_matches_only_short_unconfirmed_limit_events() {
+    let base = || CodexRuntimePersistEvent {
+        vm_id: "gpt-slot-12".into(),
+        grant: Default::default(),
+        observed_at_ms: 1_800_000_000_000,
+        limited_until_ms: Some(1_800_000_060_000),
+        critical: true,
+        ..Default::default()
+    };
+    assert!(is_unconfirmed_short_429(&base()));
+    let mut with_5h = base();
+    with_5h.used_5h_pct = Some(100.0);
+    assert!(!is_unconfirmed_short_429(&with_5h));
+    let mut with_extra = base();
+    with_extra.extra_patch.insert("primary_used_percent".into(), serde_json::json!(100));
+    assert!(!is_unconfirmed_short_429(&with_extra));
+    let mut long_reset = base();
+    long_reset.limited_until_ms = Some(1_800_003_600_000);
+    assert!(!is_unconfirmed_short_429(&long_reset));
+    let mut no_limit = base();
+    no_limit.limited_until_ms = None;
+    assert!(!is_unconfirmed_short_429(&no_limit));
+}
+
 pub(crate) fn build_codex_runtime_persist_hook(
     engine: Arc<SchedulerEngine>,
     tx: tokio::sync::mpsc::Sender<CodexRuntimePersistEvent>,
@@ -3429,6 +3509,8 @@ async fn flush_codex_runtime_batch(
     }
 }
 
+const CODEX_PER_SLOT_MAX_CACHED_SLOTS: usize = 2_048;
+
 pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
@@ -3437,6 +3519,7 @@ pub(crate) struct CodexPerSlotRefresher {
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
+    refresh_backoff: Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff>,
 }
 
 impl CodexPerSlotRefresher {
@@ -3453,7 +3536,16 @@ impl CodexPerSlotRefresher {
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
+            refresh_backoff: Arc::new(
+                crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff::default(),
+            ),
         }
+    }
+
+    pub(crate) fn refresh_backoff(
+        &self,
+    ) -> Arc<crate::cp_routes::codex_cred_runtime::CodexRefreshBackoff> {
+        Arc::clone(&self.refresh_backoff)
     }
 
     pub(crate) fn with_list_cache_invalidator(
@@ -3554,8 +3646,13 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = vm_id.trim();
+        if !self.locks.contains_key(key) && self.locks.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            // Only evict idle per-slot locks (no active holder or waiter outside the map).
+            self.locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         self.locks
-            .entry(vm_id.trim().to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3564,8 +3661,30 @@ impl CodexPerSlotRefresher {
         let vm_id = vm_id.trim();
         let access_token = access_token.trim();
         if !vm_id.is_empty() && !access_token.is_empty() {
+            self.refresh_backoff.clear(vm_id);
+            let now = Self::now_ms();
+            if !self.recent_rotations.contains_key(vm_id)
+                && self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS
+            {
+                self.prune_stale_rotations(now);
+            }
             self.recent_rotations
-                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+                .insert(vm_id.to_owned(), (access_token.to_owned(), now));
+        }
+    }
+
+    fn prune_stale_rotations(&self, now_ms: u64) {
+        self.recent_rotations
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= CODEX_PER_SLOT_ROTATION_COALESCE_MS);
+        if self.recent_rotations.len() >= CODEX_PER_SLOT_MAX_CACHED_SLOTS {
+            if let Some(oldest_key) = self
+                .recent_rotations
+                .iter()
+                .min_by_key(|e| e.value().1)
+                .map(|e| e.key().clone())
+            {
+                self.recent_rotations.remove(&oldest_key);
+            }
         }
     }
 
@@ -3644,6 +3763,16 @@ impl CodexPerSlotRefresher {
             };
         }
 
+        if self
+            .refresh_backoff
+            .remaining_ms(vm_id, now_ms as i64)
+            .is_some()
+        {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("refresh_backoff"),
+            };
+        }
+
         // The scheduler snapshot can be absent and does not carry the slot's node binding.
         let vm = vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
             record,
@@ -3718,6 +3847,12 @@ impl CodexPerSlotRefresher {
             Ok(r) => r,
             Err(e) => {
                 warn!(vm_id = %vm_id, error = %e, "codex per-slot refresh request failed");
+                self.refresh_backoff.record_transient_failure(
+                    vm_id,
+                    0,
+                    None,
+                    Self::now_ms() as i64,
+                );
                 return CodexAccessRefreshOutcome::Skipped {
                     reason: CompactString::const_new(if e.is_timeout() {
                         "refresh_timeout"
@@ -3729,6 +3864,12 @@ impl CodexPerSlotRefresher {
         };
 
         let status = resp.status().as_u16();
+        let retry_after_ms = crate::cp_routes::codex_cred_runtime::parse_retry_after_ms(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Self::now_ms() as i64,
+        );
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
@@ -3736,6 +3877,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            self.refresh_backoff.clear(vm_id);
             let observed_at_ms = Self::now_ms();
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
@@ -3757,6 +3899,12 @@ impl CodexPerSlotRefresher {
         }
 
         if status >= 400 {
+            self.refresh_backoff.record_transient_failure(
+                vm_id,
+                status,
+                retry_after_ms,
+                Self::now_ms() as i64,
+            );
             return CodexAccessRefreshOutcome::Skipped {
                 reason: CompactString::from(format!("refresh_http_{status}")),
             };
@@ -3850,6 +3998,7 @@ pub struct WiredGatewayRuntime {
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
     codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
+    codex_runtime_unknown_429_prober: Arc<OnceLock<Arc<dyn Fn(&str) + Send + Sync>>>,
     codex_degraded_monitor:
         Arc<OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -4009,6 +4158,8 @@ impl WiredGatewayRuntime {
         let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
             Arc::new(OnceLock::new());
         let codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>> =
+            Arc::new(OnceLock::new());
+        let codex_runtime_unknown_429_prober: Arc<OnceLock<Arc<dyn Fn(&str) + Send + Sync>>> =
             Arc::new(OnceLock::new());
         let codex_per_slot_refresher = Arc::new(
             CodexPerSlotRefresher::new(
@@ -4324,6 +4475,7 @@ impl WiredGatewayRuntime {
             let topo_wake_bg = topology_resync_wake.clone();
             let topo_trigger_bg = Arc::clone(&codex_runtime_topology_trigger);
             let list_cache_inv_bg = Arc::clone(&codex_runtime_list_cache_invalidator);
+            let unknown_429_prober_bg = Arc::clone(&codex_runtime_unknown_429_prober);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut pending: HashMap<String, CodexRuntimePersistEvent> = HashMap::new();
@@ -4366,9 +4518,19 @@ impl WiredGatewayRuntime {
                                 break;
                             };
                             let mut has_critical = ev.critical;
+                            if is_unconfirmed_short_429(&ev)
+                                && let Some(prober) = unknown_429_prober_bg.get()
+                            {
+                                prober(ev.vm_id.as_str());
+                            }
                             queue_codex_event(&quota_engine, &mut pending, ev);
                             while let Ok(more) = codex_runtime_rx.try_recv() {
                                 has_critical |= more.critical;
+                                if is_unconfirmed_short_429(&more)
+                                    && let Some(prober) = unknown_429_prober_bg.get()
+                                {
+                                    prober(more.vm_id.as_str());
+                                }
                                 queue_codex_event(&quota_engine, &mut pending, more);
                             }
                             if has_critical {
@@ -4605,6 +4767,7 @@ impl WiredGatewayRuntime {
             codex_runtime_topology_trigger,
             anthropic_quota_sink,
             codex_runtime_list_cache_invalidator,
+            codex_runtime_unknown_429_prober,
             codex_degraded_monitor,
             shutdown_tx,
             bg_tasks,
@@ -4737,6 +4900,15 @@ impl WiredGatewayRuntime {
         let _ = self.codex_runtime_list_cache_invalidator.set(invalidator);
     }
 
+    /// Attach an async probe trigger invoked when a Codex slot records a short
+    /// 429 cooldown without fresh window utilization readings.
+    pub fn attach_codex_runtime_unknown_429_prober(
+        &self,
+        prober: Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
+        let _ = self.codex_runtime_unknown_429_prober.set(prober);
+    }
+
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
     pub async fn flush_scheduler_and_observability(&self) -> usize {
         let _ = self.store.observability.flush().await;
@@ -4766,13 +4938,15 @@ impl WiredGatewayRuntime {
     /// awaiting clean task exit up to `timeout` before aborting any stragglers.
     pub async fn stop_background_jobs_graceful(&mut self, timeout: Duration) {
         let _ = self.shutdown_tx.send(true);
-        self.vm2_risk_engine.shutdown();
         self.store.close_background_watchers();
 
-        let tasks = std::mem::take(&mut self.bg_tasks);
-        if tasks.is_empty() {
-            return;
-        }
+        let mut tasks = std::mem::take(&mut self.bg_tasks);
+        // Runs next to the other tasks, so a slow write does not use up their time.
+        let risk = Arc::clone(&self.vm2_risk_engine);
+        tasks.push((
+            "jev_usage_writer",
+            tokio::spawn(async move { risk.shutdown_graceful(timeout).await }),
+        ));
         let deadline = tokio::time::Instant::now() + timeout;
         for (name, mut handle) in tasks {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
