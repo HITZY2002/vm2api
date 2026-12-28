@@ -553,10 +553,16 @@ class Plan:
             self.replay_tail.append(x)
         for item in self.raw_outputs:
             key=item.get("call_id")
-            if not isinstance(key,str) or not key or key in self.outputs:
+            if not isinstance(key,str) or not key:
                 raise Problem("invalid_tool_call_id")
-            self.outputs[key]=tool_result(item.get("output"))
-            self.output_types[key]=item["type"]
+            parsed=tool_result(item.get("output"))
+            if key in self.outputs:
+                if self.output_types[key]!=item["type"]:
+                    raise Problem("invalid_tool_call_id")
+                self.outputs[key]["contentItems"].extend(parsed["contentItems"])
+            else:
+                self.outputs[key]=parsed
+                self.output_types[key]=item["type"]
         for i,item in enumerate(items[:tail]):
             t=item.get("type","message")
             role=item.get("role")
@@ -676,6 +682,7 @@ class Plan:
         pairs={"function_call":"function_call_output","custom_tool_call":"custom_tool_call_output"}
         seen=set()
         outstanding={}
+        answered={}
         for it in self.history:
             kind=it.get("type")
             if kind not in pairs and kind not in pairs.values():
@@ -688,7 +695,10 @@ class Plan:
                     return False
                 seen.add(key)
                 outstanding[key]=pairs[kind]
-            elif outstanding.pop(key,None)!=kind:
+            elif outstanding.get(key)==kind:
+                outstanding.pop(key)
+                answered[key]=kind
+            elif answered.get(key)!=kind:
                 return False
         # Only an exact, typed set of still outstanding results can close this turn.
         return outstanding==self.output_types

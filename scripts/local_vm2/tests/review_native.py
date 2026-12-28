@@ -322,6 +322,40 @@ class Inputs(unittest.TestCase):
         p_hist = make_plan([{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}, ASSISTANT, USER])
         self.assertEqual(p_hist.history[0]["content"][0]["type"], "input_audio")
 
+
+    def test_multi_output_custom_tool_results_merge_and_rehydrate(self):
+        c1, c2 = "call_old_multi", "call_new_multi"
+        old_call = {"type": "custom_tool_call", "name": "exec", "input": "x", "call_id": c1}
+        new_call = {"type": "custom_tool_call", "name": "exec", "input": "y", "call_id": c2}
+        out_list = lambda cid: {"type": "custom_tool_call_output", "call_id": cid, "output": [{"type": "input_text", "text": "part1"}]}
+        out_str = lambda cid, s: {"type": "custom_tool_call_output", "call_id": cid, "name": "exec", "output": s}
+        history = [
+            USER,
+            old_call, out_list(c1), out_str(c1, "part2"), out_str(c1, "part3"),
+            ASSISTANT,
+            new_call, out_list(c2), out_str(c2, "chunkA"), out_str(c2, "chunkB"),
+        ]
+        p = make_plan(history)
+        self.assertEqual(set(p.outputs), {c2})
+        self.assertEqual(p.outputs[c2]["contentItems"], [
+            {"type": "inputText", "text": "part1"},
+            {"type": "inputText", "text": "chunkA"},
+            {"type": "inputText", "text": "chunkB"},
+        ])
+        self.assertEqual(len(p.replay_tail), 3)
+        self.assertTrue(p.can_rehydrate_tool_outputs())
+        p.rehydrate_as_history()
+        self.assertFalse(p.outputs)
+        self.assertEqual(sum(1 for x in p.history if x.get("call_id") == c2 and x.get("type") == "custom_tool_call_output"), 3)
+        for bad in (
+            [{"type": "custom_tool_call_output", "call_id": "", "output": "x"}],
+            [{"type": "custom_tool_call_output", "call_id": None, "output": "x"}],
+            [{"type": "function_call_output", "call_id": c2, "output": "a"}, out_str(c2, "b")],
+        ):
+            with self.assertRaises(proto.Problem) as ctx:
+                make_plan([USER] + bad)
+            self.assertEqual(ctx.exception.code, "invalid_tool_call_id")
+
     def test_tool_result_input_audio_mapping_and_validation(self):
         wav_uri = "data:audio/wav;base64,UklGRg=="
         https_uri = "https://example.invalid/clip.wav"
