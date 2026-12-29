@@ -740,14 +740,20 @@ class Plan:
         for item in self.history:
             if item.get("type") in ("function_call","custom_tool_call"):
                 kind="function" if item["type"]=="function_call" else "custom"
+                expected_prefix="fc_" if kind=="function" else "ctc_"
                 name=item.get("name")
                 namespace=item.get("namespace")
                 wire=names.get((kind,name,namespace))
                 if not wire and namespace=="functions":
                     wire=names.get((kind,name,None))
-                if wire and wire!=name:
-                    item=dict(item,name=wire)
-                    item.pop("namespace",None)
+                bad_id="id" in item and not (isinstance(item["id"],str) and item["id"].startswith(expected_prefix))
+                if (wire and wire!=name) or bad_id:
+                    item=dict(item)
+                    if wire and wire!=name:
+                        item["name"]=wire
+                        item.pop("namespace",None)
+                    if bad_id:
+                        item.pop("id",None)
             result.append(item)
         return result
 
@@ -766,7 +772,7 @@ class Plan:
             raise Problem("unadvertised_tool",502)
         kind,name,namespace=self.aliases[func]
         args=params.get("arguments")
-        obj={"id":uid("fc_"),"type":"function_call" if kind=="function" else "custom_tool_call","name":name,"call_id":uid("call_"),"status":"completed"}
+        obj={"id":uid("fc_" if kind=="function" else "ctc_"),"type":"function_call" if kind=="function" else "custom_tool_call","name":name,"call_id":uid("call_"),"status":"completed"}
         if namespace:
             obj["namespace"]=namespace
         if kind=="function":

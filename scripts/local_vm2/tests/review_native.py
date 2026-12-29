@@ -511,6 +511,45 @@ class Inputs(unittest.TestCase):
             make_plan([USER], tools=[TOOL, TOOL])
         self.assertEqual(ctx.exception.code, "duplicate_tool_name")
 
+    def test_plan_call_uses_expected_id_prefix_per_tool_kind(self):
+        p=make_plan(tools=[TOOL, dict(CUSTOM, name="exec")])
+        fn_item=p.call({"tool":TOOL["name"],"arguments":{}})
+        self.assertEqual(fn_item["type"],"function_call")
+        self.assertTrue(fn_item["id"].startswith("fc_"))
+        ct_item=p.call({"tool":"exec","arguments":{"input":"echo ok"}})
+        self.assertEqual(ct_item["type"],"custom_tool_call")
+        self.assertTrue(ct_item["id"].startswith("ctc_"))
+
+    def test_native_history_strips_mismatched_tool_call_ids_without_mutation(self):
+        bad_custom={"type":"custom_tool_call","id":"fc_legacy","name":"exec","call_id":"call_c1","input":"echo 1"}
+        good_custom={"type":"custom_tool_call","id":"ctc_ok","name":"exec","call_id":"call_c2","input":"echo 2"}
+        bad_fn={"type":"function_call","id":"ctc_legacy","name":"exec_command","call_id":"call_f1","arguments":"{}"}
+        none_fn={"type":"function_call","id":None,"name":TOOL["name"],"call_id":"call_f2","arguments":"{}"}
+        good_fn={"type":"function_call","id":"fc_ok","name":TOOL["name"],"call_id":"call_f3","arguments":"{}"}
+        items=[
+            USER,
+            bad_custom, {"type":"custom_tool_call_output","call_id":"call_c1","output":"1"},
+            good_custom, {"type":"custom_tool_call_output","call_id":"call_c2","output":"2"},
+            bad_fn, {"type":"function_call_output","call_id":"call_f1","output":"3"},
+            none_fn, {"type":"function_call_output","call_id":"call_f2","output":"4"},
+            good_fn, {"type":"function_call_output","call_id":"call_f3","output":"5"},
+            {"type":"message","role":"user","content":"continue"},
+        ]
+        p=make_plan(items, tools=[dict(CUSTOM, name="exec"), dict(TOOL, name="exec_command"), TOOL])
+        sent=p.native_history()
+        sent_by_call={x["call_id"]:x for x in sent if x.get("type") in ("custom_tool_call","function_call")}
+        self.assertNotIn("id", sent_by_call["call_c1"])
+        self.assertEqual(sent_by_call["call_c2"]["id"], "ctc_ok")
+        self.assertNotIn("id", sent_by_call["call_f1"])
+        self.assertEqual(sent_by_call["call_f1"]["name"], p.start()["dynamicTools"][1]["name"])
+        self.assertNotIn("id", sent_by_call["call_f2"])
+        self.assertEqual(sent_by_call["call_f3"]["id"], "fc_ok")
+        # Caller dicts must remain untouched.
+        self.assertEqual(bad_custom["id"], "fc_legacy")
+        self.assertEqual(bad_fn["id"], "ctc_legacy")
+        self.assertEqual(bad_fn["name"], "exec_command")
+        self.assertIsNone(none_fn["id"])
+
 
 class Streaming(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
