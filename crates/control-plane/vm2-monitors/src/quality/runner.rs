@@ -240,7 +240,7 @@ impl OpenAiDegradedMonitor {
             return Ok(Verdict::Stale);
         }
         let mut row = pick.initial();
-        let restricted = row.restricted;
+        let previous = (crate::openai_degraded::needs_recovery(&row), row.restricted);
         pick.history.clone().record(
             &mut row,
             review.clone(),
@@ -253,10 +253,8 @@ impl OpenAiDegradedMonitor {
         }
         *guard = guard.wrapping_add(1);
         self.world.on_state_changed();
-        if restricted != row.restricted {
-            self.world
-                .set_degraded_restricted(&pick.id, row.restricted, row.restricted_reason.as_deref())
-                .await?;
+        if previous != (crate::openai_degraded::needs_recovery(&row), row.restricted) {
+            self.world.publish_degradation(&row);
         }
         Ok(verdict)
     }

@@ -26,6 +26,7 @@ describe('status board today cost wording', () => {
               vm={{
                 ...vm,
                 platform,
+                billing_restarted: true,
                 lifetime_usage: { cost: 91.5, tokens: 890 },
               }}
               lifecycle={{

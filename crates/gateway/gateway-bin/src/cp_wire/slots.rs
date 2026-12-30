@@ -398,6 +398,9 @@ impl WatchdogPort for HoldsWatchdog {
     fn release(&self, vm_id: &str, tag: &str) {
         self.holds.release(vm_id, tag);
     }
+    fn is_held(&self, vm_id: &str) -> bool {
+        self.holds.is_held(vm_id)
+    }
     fn reset(&self, vm_id: &str) -> bool {
         if let Some(w) = self.watch.get() {
             if let Some(wd) = w.watchdog.upgrade() {
@@ -1105,6 +1108,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         log_trash_maintenance("startup", &trash.maintain());
         match mirror.reconcile_startup(&vm_store).await {
             Ok(r) => {
+                if let Err(e) = vm2_panel::handlers::slots::sched::recover_pending_drains(&vm_store)
+                {
+                    tracing::warn!(kind = ?e.kind(), "[slots] panel drain recovery failed");
+                }
                 tracing::info!(
                     upserted = r.upserted,
                     rebuilt = r.rebuilt,
@@ -1191,8 +1198,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let (rows, cfg) = PgProxyPersistence::load(store)
         .await
         .map_err(|e| format!("kin-gateway: proxy pool load failed: {e}"))?;
-    let mut pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
-    pool.pool.vm_platform_of = slot_platform_of(vm_store.clone());
+    let pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
     let persistence = Arc::new(PgProxyPersistence::new(
         store.clone(),
         pool.rows(),
@@ -1393,14 +1399,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
         }
     }
     out
-}
-
-/// The platform of a slot record: every bind path applies the per-proxy limit of that platform.
-fn slot_platform_of(vm_store: Arc<VmStore>) -> vm2_slot::exit::VmPlatformOf {
-    Box::new(move |id| {
-        let vm = vm_store.read(id).ok().flatten()?;
-        Some(vm2_slot::exit_control::slot_bind_platform(&vm))
-    })
 }
 
 #[cfg(test)]

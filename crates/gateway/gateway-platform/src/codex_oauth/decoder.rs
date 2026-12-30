@@ -5,12 +5,12 @@ use crate::{DecodeError, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
     CanonicalStreamError, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage,
-    MediaKind, MediaSource, SealedBlob, VendorProto,
+    MediaKind, MediaSource, SealedBlob, UpstreamItem, VendorProto,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
-    is_responses_callback_item, record_codex_encrypted_content_owner,
+    codex_sealed_function_args, is_responses_callback_item, record_codex_encrypted_content_owner,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,11 +84,12 @@ pub struct ResponsesUpstreamEventDecoder {
     compactions_sent: HashSet<u64>,
     callback_by_key: HashMap<String, u32>,
     pending_callbacks: HashMap<u32, Value>,
-    client_tool_search_calls: HashSet<String>,
-    completed_tool_search_outputs: HashSet<String>,
+    client_callback_calls: HashSet<String>,
+    completed_callback_outputs: HashSet<String>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
+    upstream_items_sent: HashSet<u32>,
 }
 
 impl ResponsesUpstreamEventDecoder {
@@ -246,6 +247,21 @@ impl ResponsesUpstreamEventDecoder {
             item_id: emit_id,
             revised_prompt: None,
             has_output_logprobs: emit_logprobs,
+            upstream_item: None,
+        });
+    }
+
+    /// Hands the finished item to the Responses encoder once; a terminal replay cannot replace it.
+    fn emit_upstream_item(&mut self, index: u32, item: &Value, out: &mut Vec<FlatStreamEvent>) {
+        if !self.codex_oauth || !self.upstream_items_sent.insert(index) {
+            return;
+        }
+        out.push(FlatStreamEvent::ItemMeta {
+            index,
+            item_id: None,
+            revised_prompt: None,
+            has_output_logprobs: false,
+            upstream_item: Some(UpstreamItem::Done(Box::new(item.clone()))),
         });
     }
 
@@ -346,12 +362,13 @@ impl ResponsesUpstreamEventDecoder {
         if slot.call_id.is_empty() {
             slot.call_id = self.ids.synth("call_", slot.slot_seq);
         }
-        if let Some(item_id) = slot.item_id.clone() {
+        if slot.item_id.is_some() || self.codex_oauth {
             out.push(FlatStreamEvent::ItemMeta {
                 index: slot.flat_index,
-                item_id: Some(item_id),
+                item_id: slot.item_id.clone(),
                 revised_prompt: None,
                 has_output_logprobs: false,
+                upstream_item: self.codex_oauth.then_some(UpstreamItem::Pending),
             });
         }
         out.push(FlatStreamEvent::ToolCallStart {
@@ -572,6 +589,14 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty());
         let idx_key = output_index.map(|i| format!("out:{i}"));
         let id_key = item_id.map(|id| format!("id:{id}"));
+        if is_done && let Some(account) = self.origin_account_id.as_deref() {
+            if let Some(sealed) = item["encrypted_content"].as_str() {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
+            for sealed in codex_sealed_function_args(item) {
+                record_codex_encrypted_content_owner(&sealed, account);
+            }
+        }
 
         match item_type {
             "reasoning" => {
@@ -627,14 +652,12 @@ impl ResponsesUpstreamEventDecoder {
                     }
                 }
 
+                self.emit_upstream_item(self.reasoning_slots[r_idx].flat_index, item, out);
                 if let Some(enc) = item
                     .get("encrypted_content")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(acct) = self.origin_account_id.as_deref() {
-                        record_codex_encrypted_content_owner(enc, acct);
-                    }
                     if !self.reasoning_slots[r_idx].sealed_emitted {
                         self.ensure_message_started(out);
                         self.reasoning_slots[r_idx].sealed_emitted = true;
@@ -700,6 +723,7 @@ impl ResponsesUpstreamEventDecoder {
                     } else {
                         item.get("arguments").and_then(Value::as_str)
                     };
+                    self.emit_upstream_item(self.tool_slots[slot_idx].flat_index, item, out);
                     self.reconcile_tool_done_args(slot_idx, item_args, true, out);
                 }
             }
@@ -785,6 +809,8 @@ impl ResponsesUpstreamEventDecoder {
                         }
                         offset += part["text"].as_str().unwrap_or("").chars().count() as u64;
                     }
+                    let index = slot.flat_index;
+                    self.emit_upstream_item(index, item, out);
                 }
             }
             "compaction" | "compaction_summary" if is_done => {
@@ -797,9 +823,6 @@ impl ResponsesUpstreamEventDecoder {
                 else {
                     return;
                 };
-                if let Some(account) = self.origin_account_id.as_deref() {
-                    record_codex_encrypted_content_owner(content, account);
-                }
                 let mut hash = DefaultHasher::new();
                 content.hash(&mut hash);
                 if !self.compactions_sent.insert(hash.finish()) {
@@ -880,8 +903,13 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.ensure_message_started(out);
                 let sealed = if is_done {
-                    if item_type == "tool_search_call"
-                        && payload["execution"].as_str() != Some("server")
+                    if let Some(family) = match item_type {
+                        "tool_search_call" => Some("tool_search"),
+                        "shell_call" => Some("shell_call"),
+                        "local_shell_call" => Some("local_shell_call"),
+                        "apply_patch_call" => Some("apply_patch_call"),
+                        _ => None,
+                    } && payload["execution"].as_str() != Some("server")
                         && !matches!(
                             payload["status"].as_str(),
                             Some("failed" | "incomplete" | "cancelled")
@@ -892,15 +920,21 @@ impl ResponsesUpstreamEventDecoder {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            self.client_tool_search_calls.insert(cid.to_owned());
+                            self.client_callback_calls.insert(format!("{family}:{cid}"));
                         }
-                    } else if item_type == "tool_search_output"
-                        && let Some(cid) = payload["call_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                    } else if let Some(family) = match item_type {
+                        "tool_search_output" => Some("tool_search"),
+                        "shell_call_output" => Some("shell_call"),
+                        "local_shell_call_output" => Some("local_shell_call"),
+                        "apply_patch_call_output" => Some("apply_patch_call"),
+                        _ => None,
+                    } && let Some(cid) = payload["call_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        self.completed_tool_search_outputs.insert(cid.to_owned());
+                        self.completed_callback_outputs
+                            .insert(format!("{family}:{cid}"));
                     }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
@@ -945,6 +979,7 @@ impl ResponsesUpstreamEventDecoder {
                         item_id: item_id.map(str::to_owned),
                         revised_prompt,
                         has_output_logprobs: false,
+                        upstream_item: None,
                     });
                 }
                 out.push(FlatStreamEvent::MediaOutput {
@@ -1211,6 +1246,33 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty())
             .map(|id| format!("id:{id}"));
 
+        let resp = val.get("response").unwrap_or(val);
+        let failed_terminal = matches!(
+            ev_type,
+            "response.completed" | "response.done" | "response.incomplete"
+        ) && (resp.get("status").and_then(Value::as_str) == Some("failed")
+            || resp.get("error").is_some_and(|e| !e.is_null()));
+        if matches!(ev_type, "response.failed" | "response.error" | "error") || failed_terminal {
+            if let Some(open_idx) = self.open_tool_slot {
+                self.close_tool_slot(open_idx, out);
+            }
+            // A failure can still report billable partial work. Do not synthesize
+            // a successful Stop or let accounting mark the stream as started.
+            if let Some(usage) = extract_responses_usage(resp, val) {
+                out.push(FlatStreamEvent::Usage(usage));
+            }
+            let err = extract_responses_stream_error(val, self.codex_oauth);
+            if ev_type == "response.failed" && err.code == "native_rate_limited" {
+                self.native_limit_delay = val
+                    .pointer("/response/error/retry_after_seconds")
+                    .and_then(Value::as_u64)
+                    .filter(|n| (1..=605_100).contains(n));
+            }
+            self.terminated = true;
+            out.push(FlatStreamEvent::Error(err));
+            return Ok(());
+        }
+
         match ev_type {
             "response.created" | "response.in_progress" => {
                 self.ensure_message_started(out);
@@ -1429,34 +1491,7 @@ impl ResponsesUpstreamEventDecoder {
                 };
                 self.reconcile_tool_done_args(slot_idx, full_args, true, out);
             }
-            "response.failed" | "error" => {
-                if let Some(open_idx) = self.open_tool_slot {
-                    self.close_tool_slot(open_idx, out);
-                }
-                let err = extract_responses_stream_error(val, self.codex_oauth);
-                if ev_type == "response.failed" && err.code == "native_rate_limited" {
-                    self.native_limit_delay = val
-                        .pointer("/response/error/retry_after_seconds")
-                        .and_then(Value::as_u64)
-                        .filter(|n| (1..=605_100).contains(n));
-                }
-                self.terminated = true;
-                out.push(FlatStreamEvent::Error(err));
-                return Ok(());
-            }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let resp = val.get("response").unwrap_or(val);
-                let status_str = resp.get("status").and_then(Value::as_str).unwrap_or("");
-                if status_str == "failed" || resp.get("error").is_some_and(|e| !e.is_null()) {
-                    if let Some(open_idx) = self.open_tool_slot {
-                        self.close_tool_slot(open_idx, out);
-                    }
-                    let err = extract_responses_stream_error(val, self.codex_oauth);
-                    self.terminated = true;
-                    out.push(FlatStreamEvent::Error(err));
-                    return Ok(());
-                }
-
                 self.ensure_message_started(out);
 
                 // Reconcile any output items present only on the terminal response envelope.
@@ -1475,17 +1510,15 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.flush_waiting_tools(true, out);
 
-                if let Some(usage) =
-                    extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-                {
+                if let Some(usage) = extract_responses_usage(resp, val) {
                     out.push(FlatStreamEvent::Usage(usage));
                 }
 
                 let has_tool_call = self.saw_tool_call
                     || self
-                        .client_tool_search_calls
+                        .client_callback_calls
                         .iter()
-                        .any(|cid| !self.completed_tool_search_outputs.contains(cid));
+                        .any(|cid| !self.completed_callback_outputs.contains(cid));
                 let stop_reason = resolve_responses_stop_reason(ev_type, resp, has_tool_call);
                 self.emitted_stop = true;
                 self.terminated = true;
@@ -1541,6 +1574,19 @@ fn escape_json_string_inner(raw: &str) -> String {
     }
 }
 
+fn extract_responses_usage(resp: &Value, event: &Value) -> Option<FlatUsage> {
+    let mut usage = extract_responses_flat_usage(resp.get("usage").or_else(|| event.get("usage")));
+    if let Some(image) = resp
+        .get("tool_usage")
+        .or_else(|| event.get("tool_usage"))
+        .and_then(|v| v.get("image_gen"))
+        && let Ok(tool) = <gateway_ir::OpenAiImageTool as serde::Deserialize>::deserialize(image)
+    {
+        usage.get_or_insert_default().image_tool = Some(tool);
+    }
+    usage
+}
+
 fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
     let usage = usage_val?.as_object()?;
     let raw_input = usage
@@ -1577,6 +1623,8 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
                 .or_else(|| usage.get("cache_creation_tokens"))
                 .and_then(Value::as_u64)
         });
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(in_details, cache_write);
+    let cache_write = cache_write.or_else(|| openai_write.and_then(|w| w.sum()));
     let reasoning_tokens = out_details
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
@@ -1611,6 +1659,7 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
         input_tokens: uncached_input,
         output_tokens,
         cache_read_input_tokens: cached_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,
@@ -1690,9 +1739,11 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
 
     let is_ctx =
         raw_code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
-    let invalid_request =
-        is_ctx || err_type == "invalid_request_error" || raw_code == "invalid_request";
+    let invalid_request = is_ctx
+        || err_type == "invalid_request_error"
+        || matches!(raw_code, "invalid_request" | "upstream_invalid_request");
     let status = match raw_code {
+        _ if !codex_oauth && let Some(status) = responses_error_status(val) => status,
         _ if !codex_oauth && invalid_request => 400,
         "authentication_error" | "authentication" => 401,
         "permission_denied" | "permission_error" | "permission" => 403,
@@ -1703,7 +1754,10 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         _ if !codex_oauth => 502,
         _ => codex_stream_error_status(val, raw_code, err_type, invalid_request),
     };
-    let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
+    let retryable = (matches!(status, 429 | 502 | 503 | 504)
+        || (status == 400
+            && err_obj.is_some_and(|e| e.get("retryable") == Some(&Value::Bool(true)))))
+        && !is_ctx;
 
     CanonicalStreamError {
         code: CompactString::new(raw_code),
@@ -1712,6 +1766,21 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         retryable,
         is_context_length_exceeded: is_ctx,
     }
+}
+
+fn responses_error_status(frame: &Value) -> Option<u16> {
+    // `response.status` is normally the lifecycle string "failed", not an HTTP status.
+    [
+        frame,
+        &frame["error"],
+        &frame["response"]["error"],
+        &frame["response"],
+    ]
+    .into_iter()
+    .flat_map(|obj| [&obj["status"], &obj["status_code"]])
+    .filter_map(Value::as_u64)
+    .find(|s| (400..600).contains(s))
+    .map(|status| status as u16)
 }
 
 fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_request: bool) -> u16 {
@@ -1735,19 +1804,8 @@ fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_requ
     }) {
         return 502;
     }
-    // `response.status` is normally the lifecycle string "failed", not an HTTP status.
-    let wire_status = [
-        frame,
-        &frame["error"],
-        &frame["response"]["error"],
-        &frame["response"],
-    ]
-    .into_iter()
-    .flat_map(|obj| [&obj["status"], &obj["status_code"]])
-    .filter_map(Value::as_u64)
-    .find(|s| (400..600).contains(s));
-    match wire_status {
-        Some(status @ (400 | 413 | 415 | 422)) => return status as u16,
+    match responses_error_status(frame) {
+        Some(status @ (400 | 413 | 415 | 422)) => return status,
         Some(_) => return 502,
         None => {}
     }

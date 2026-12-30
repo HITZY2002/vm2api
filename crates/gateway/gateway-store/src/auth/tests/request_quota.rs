@@ -657,6 +657,54 @@ fn snapshot_delta_excludes_removed_and_only_queries_added_ids() {
 }
 
 #[tokio::test]
+async fn cached_key_reads_pick_up_policy_columns_after_migration() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='projection' WHERE id='k'",
+    )
+    .await
+    .unwrap();
+    let lookups = [("k", true), ("projection", false)];
+    for (lookup, by_id) in lookups {
+        let old = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.tier_policy.unwrap()["device_id_trust"], "trusted");
+    }
+    // An existing NULL is malformed, unlike a missing legacy column.
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN device_id_trust text DEFAULT 'untrusted',
+         ADD COLUMN key_mode text, ADD COLUMN image_billing jsonb,
+         ADD COLUMN access_mode text, ADD COLUMN platforms jsonb",
+    )
+    .await
+    .unwrap();
+    for (lookup, by_id) in lookups {
+        assert!(matches!(
+            load_api_key_pg_with_client(&db, lookup, by_id).await,
+            Err(StoreError::Database(message)) if message == "Invalid API key capability policy"
+        ));
+    }
+    db.batch_execute("UPDATE api_keys SET key_mode='standard' WHERE id='k'")
+        .await
+        .unwrap();
+    for (lookup, by_id) in lookups {
+        let current = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.tier_policy.unwrap()["device_id_trust"], "untrusted");
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
@@ -2496,6 +2544,70 @@ async fn reservation_and_settlement_do_not_wait_for_each_other() {
 }
 
 #[tokio::test]
+async fn reservation_locks_the_key_before_the_hold_foreign_key_check() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut gate = pg.pool.get().await.unwrap();
+    let mut peer = pg.pool.get().await.unwrap();
+    // A completed INSERT would already hold KEY SHARE through the foreign key,
+    // masking a missing lock in the gateway's preceding SELECT.
+    gate.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN key_mode text DEFAULT 'standard';
+         UPDATE api_keys SET quota_requests=2 WHERE id='k';
+         CREATE FUNCTION pause_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM 1 FROM api_keys WHERE id='other' FOR UPDATE;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_hold BEFORE INSERT ON request_quota_holds
+           FOR EACH ROW EXECUTE FUNCTION pause_hold()",
+    )
+    .await
+    .unwrap();
+    let tx = gate.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='other' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "before-fk", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the insert gate"),
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached the insert gate");
+    let edits = [
+        "UPDATE api_keys SET quota_requests=1 WHERE id='k'",
+        "DELETE FROM api_keys WHERE id='k'",
+    ];
+    for sql in edits {
+        let edit = peer.transaction().await.unwrap();
+        edit.batch_execute("SET LOCAL lock_timeout='100ms'")
+            .await
+            .unwrap();
+        let err = edit.execute(sql, &[]).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "55P03");
+        edit.rollback().await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let held = pending.await.unwrap().unwrap();
+    drop(held);
+    released(&pg).await;
+    for sql in edits {
+        assert_eq!(peer.execute(sql, &[]).await.unwrap(), 1);
+    }
+    drop((gate, peer));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn limit_cut_waits_for_an_open_reservation() {
     let Some(pg) = fixture().await else { return };
     let mut a = pg.pool.get().await.unwrap();
@@ -3006,6 +3118,59 @@ async fn repeated_database_error_on_one_key_does_not_stop_the_others() {
     assert_eq!(outcome(&held[2].1), SettlementOutcome::Applied);
     assert!(auth.settlements.isolated.lock().is_empty());
     drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn journal_rechecks_partial_replays_without_granting_unmatched_holds() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,hold_xid) VALUES
+         ('req:first','k','first',pg_current_xact_id()),
+         ('req:next','k','next',pg_current_xact_id()),
+         ('req:foreign','other','foreign',pg_current_xact_id())",
+    )
+    .await
+    .unwrap();
+    let mut checkout = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
+        .await
+        .unwrap();
+    let mut first = operation("req:first");
+    let initial = crate::auth::pg::journal_billing_ops_pg(&[first.clone()], &mut checkout)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial.contains("req:first"));
+    first.1.tokens_in = 99;
+    let mixed = [
+        first,
+        operation("req:next"),
+        operation("req:next"),
+        operation("req:foreign"),
+        operation("req:missing"),
+    ];
+    for _ in 0..2 {
+        let recorded = crate::auth::pg::journal_billing_ops_pg(&mixed, &mut checkout)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.contains("req:first") && recorded.contains("req:next"));
+    }
+    let rows = db
+        .query(
+            "SELECT terminal_delta FROM request_quota_holds WHERE terminal_delta IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let delta: AccumulatedBillingDelta = serde_json::from_str(row.get(0)).unwrap();
+        assert_eq!(delta.tokens_in, 21);
+        assert_eq!(delta.key_id, "k");
+    }
+    drop((checkout, db));
     pg.cleanup().await;
 }
 
@@ -3856,6 +4021,306 @@ async fn blocked_quota_statements_end_in_time_in_pg_as_well() {
     pg.cleanup().await;
 }
 
+async fn lock_waiters(db: &deadpool_postgres::Client, table: &str) -> i64 {
+    db.query_one(
+        "SELECT count(*) FROM pg_locks WHERE relation=to_regclass($1::text) AND NOT granted",
+        &[&table],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Statements which PG still runs, and busy clients which the pool would hand out.
+async fn left_behind(
+    db: &deadpool_postgres::Client,
+    table: &str,
+    pool: &crate::PgPool,
+) -> (i64, usize) {
+    // PG learns of it a moment later.
+    for _ in 0..40 {
+        if lock_waiters(db, table).await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (mut busy, mut idle) = (0, Vec::new());
+    for _ in 0..pool.status().available {
+        let client = pool.get().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"));
+        busy += usize::from(answer.await.is_err());
+        idle.push(client);
+    }
+    (lock_waiters(db, table).await, busy)
+}
+
+#[tokio::test]
+async fn confirmation_whose_caller_leaves_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    let pool = crate::build_pg_pool(&pg.url, 4).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let (held, client) = auth.prepare_request("k", "a", true).await.unwrap().unwrap();
+    drop(client);
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE request_quota_holds IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let mut confirm = Box::pin(held.confirm_request_commit(None));
+    let reached = async {
+        while lock_waiters(&locker, "request_quota_holds").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut confirm => panic!("the confirmation did not wait for the lock"),
+        () = reached => {}
+    }
+    drop(confirm);
+    let left = left_behind(&locker, "request_quota_holds", &pool).await;
+    assert_eq!(
+        left,
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    drop(held.confirm_request_commit(None).await.unwrap());
+    drop((held, locker));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+/// Holds back every COMMIT with this `event` on a hold until `locker` rolls back. PG no
+/// longer applies statement_timeout once COMMIT has begun.
+async fn block_commits(locker: &deadpool_postgres::Client, event: &str) {
+    locker
+        .batch_execute(&format!(
+            "CREATE TABLE gate(i int);
+             CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN LOCK TABLE gate IN ACCESS SHARE MODE; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_commit AFTER {event} ON request_quota_holds
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()"
+        ))
+        .await
+        .unwrap();
+    // On its own: a BEGIN in the same batch would take the statements above with it.
+    locker
+        .batch_execute("BEGIN; LOCK TABLE gate IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+}
+
+// Simulate a slow accounting COMMIT. Only the test's deferred trigger may
+// wait longer than the normal lock timeout, after the hold has been consumed.
+async fn block_accounting(locker: &deadpool_postgres::Client) {
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    locker
+        .batch_execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN SET LOCAL lock_timeout=0; RETURN OLD; END $$;
+             CREATE TRIGGER slow_commit AFTER DELETE ON request_quota_holds
+             FOR EACH ROW EXECUTE FUNCTION slow_commit()",
+        )
+        .await
+        .unwrap();
+    block_commits(locker, "DELETE").await;
+}
+
+#[tokio::test]
+async fn settlement_owner_isolated_flush_wakes_the_exact_waiter() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let held = hold_keys(&auth, ["b000".into()]).await;
+    let (key, hold) = &held[0];
+    assert!(hold.stage_billing_overlay(&usage_of(key)));
+    auth.settlements
+        .isolated
+        .lock()
+        .insert(key.clone(), (0, std::time::Instant::now()));
+    let locker = pg.pool.get().await.unwrap();
+    block_accounting(&locker).await;
+    let worker = auth.clone();
+    let flush = tokio::spawn(async move { worker.flush_pending_billing(32).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while lock_waiters(&locker, "gate").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A second DELETE of this hold would hit lock_timeout before the COMMIT.
+    let mut waiter = hold.record_billing_delta_with_stage(usage_of(key), true);
+    let early = tokio::time::timeout(Duration::from_millis(1500), &mut waiter).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    flush.await.unwrap().unwrap();
+    assert!(early.is_err(), "waiter returned before commit: {early:?}");
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome(hold), SettlementOutcome::Applied);
+    assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settlement_owner_keeps_split_batch_out_of_recovery() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 3).await;
+    let held = hold_keys(&auth, ["b000".into(), "b001".into(), "b002".into()]).await;
+    for (key, hold) in &held[..2] {
+        assert!(hold.stage_billing_overlay(&usage_of(key)));
+    }
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    locker
+        .batch_execute("BEGIN; SELECT 1 FROM api_keys WHERE id='b000' FOR UPDATE")
+        .await
+        .unwrap();
+    let worker = auth.clone();
+    let flush = tokio::spawn(async move { worker.flush_pending_billing(32).await });
+    // The shared batch timed out and is retrying b000 alone. The other half
+    // has a durable journal but owns no PG lock while it awaits its turn.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !auth.settlements.isolated.lock().contains_key("b001") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let db = pg.pool.get().await.unwrap();
+    let due = db
+        .execute(
+            "UPDATE request_quota_holds SET recover_after=now()
+             WHERE api_key_id='b001' AND terminal_delta IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(due, 1);
+    let recovered = auth.recover_requests().await.unwrap();
+    held[2]
+        .1
+        .record_billing_delta(usage_of("b002"))
+        .await
+        .unwrap();
+    assert!(!flush.is_finished());
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    flush.await.unwrap().unwrap();
+    assert_eq!(recovered, 0, "recovery took the pending half of a split");
+    for (key, hold) in &held {
+        assert_eq!(outcome(hold), SettlementOutcome::Applied);
+        assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    }
+    drop((db, locker));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn settlement_owner_timeout_cancels_the_blocked_backend() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    add_keys(&pg, "b", 1).await;
+    let held = hold_keys(&auth, ["b000".into()]).await;
+    let (key, hold) = &held[0];
+    let locker = pg.pool.get().await.unwrap();
+    block_accounting(&locker).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        hold.record_billing_delta(usage_of(key)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(StoreError::Timeout(_))), "{result:?}");
+    let left = left_behind(&locker, "gate", &pg.pool).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(left, (0, 0), "settlement left a blocked backend");
+    assert_eq!(outcome(hold), SettlementOutcome::Journaled);
+    hold.record_billing_delta_with_stage(usage_of(key), true)
+        .await
+        .unwrap();
+    assert_eq!(charged(&pg, key).await, [1, 1, 1, 0]);
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn dispatch_intent_whose_caller_leaves_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = fixture().await else { return };
+    let pool = crate::build_pg_pool(&pg.url, 4).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let (held, checkout) = auth.prepare_request("k", "a", true).await.unwrap().unwrap();
+    let locker = pg.pool.get().await.unwrap();
+    block_commits(&locker, "UPDATE").await;
+    let mut arm = Box::pin(held.arm_request_impl(checkout, "scheduler"));
+    let reached = async {
+        while lock_waiters(&locker, "gate").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut arm => panic!("the intent did not wait for the lock: {result:?}"),
+        () = reached => {}
+    }
+    drop(arm);
+    let left = left_behind(&locker, "gate", &pool).await;
+    assert_eq!(
+        left,
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    drop((held, locker));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn refund_stuck_in_its_commit_ends_in_pg_as_well() {
+    let Some(pg) = fixture().await else { return };
+    let pool = crate::build_pg_pool(&pg.url, 2).unwrap();
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute(
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id)
+             VALUES ('req:stuck','k','a','me')",
+        )
+        .await
+        .unwrap();
+    block_commits(&locker, "DELETE").await;
+    let refund = super::request_quota::release(&pool, "k", "req:stuck", "me");
+    let refund = tokio::time::timeout(Duration::from_secs(6), refund)
+        .await
+        .expect("the refund has no limit of its own");
+    assert!(matches!(refund, Err(StoreError::Database(_))), "{refund:?}");
+    let left = left_behind(&locker, "gate", &pool).await;
+    assert_eq!(
+        left,
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Given up means given up: the first refund does not commit later.
+    assert!(live_op(&pg).await.is_some());
+    super::request_quota::release(&pool, "k", "req:stuck", "me")
+        .await
+        .unwrap();
+    assert!(live_op(&pg).await.is_none());
+    drop(locker);
+    pg.cleanup().await;
+}
+
 #[tokio::test]
 async fn panic_in_a_key_refresh_leaves_no_open_transaction_in_the_pool() {
     let Some(pg) = fixture().await else { return };
@@ -4029,9 +4494,10 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
     for i in 0..20 {
         queue(&format!("b{i:03}"), 0);
     }
+    let take = |limit| auth.take_local_ops(None, None, true, limit, &mut auth.settlements.keys());
     let mut seen = std::collections::BTreeSet::new();
     for round in 1..=6 {
-        let ops = auth.take_local_ops(None, None, true, 4);
+        let ops = take(4);
         assert_eq!(ops.len(), 4);
         for (_, delta) in ops {
             queue(&delta.key_id, round);
@@ -4041,14 +4507,14 @@ async fn full_batches_reach_every_queued_key_while_others_stay_busy() {
     assert_eq!(seen.len(), 20);
     // A batch with room takes everything, also what came in meanwhile, although
     // it starts in the middle of a pass.
-    assert_eq!(auth.take_local_ops(None, None, true, 100).len(), 20);
+    assert_eq!(take(100).len(), 20);
     assert!(auth.local_dirty_queue.is_empty());
     // A key which fills a batch alone keeps the rest for the next one.
     for round in 0..6 {
         queue("b000", round);
     }
-    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 4);
-    assert_eq!(auth.take_local_ops(None, None, true, 4).len(), 2);
+    assert_eq!(take(4).len(), 4);
+    assert_eq!(take(4).len(), 2);
     assert!(auth.local_dirty_queue.is_empty());
     pg.cleanup().await;
 }

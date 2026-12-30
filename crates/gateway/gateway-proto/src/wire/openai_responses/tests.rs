@@ -739,6 +739,7 @@ fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
 #[test]
 fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation_call() {
     let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+    let image = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
     let events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "resp_img_1".to_owned(),
@@ -761,6 +762,10 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
                 media_resolution: None,
             },
         },
+        FlatStreamEvent::Usage(FlatUsage {
+            image_tool: Some(serde_json::from_value(image.clone()).unwrap()),
+            ..Default::default()
+        }),
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
@@ -831,6 +836,8 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
         .unwrap();
     let body: Value = serde_json::from_slice(&rendered.body).unwrap();
     assert_eq!(body["output"][0]["type"], "image_generation_call");
+    assert_eq!(body["tool_usage"]["image_gen"], image);
+    assert_eq!(frames[5].1["response"]["tool_usage"]["image_gen"], image);
     assert_eq!(body["output"][0]["status"], "completed");
     assert_eq!(body["output"][0]["result"], img_b64);
 }
@@ -1475,6 +1482,26 @@ fn responses_image_variants_and_image_token_usage_roundtrip() {
     assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
 }
 
+#[test]
+fn responses_write_duration_is_not_rendered_as_a_cache_hit() {
+    let usage = FlatUsage {
+        input_tokens: Some(1000),
+        cache_read_input_tokens: Some(4000),
+        cache_creation_input_tokens: Some(7000),
+        openai_write: Some(gateway_ir::OpenAiCacheWrite {
+            ttl_30m_tokens: Some(3000),
+            ttl_12h_tokens: Some(4000),
+        }),
+        ..Default::default()
+    };
+    let u = build_responses_usage_json(&usage);
+    assert_eq!(u["input_tokens"], 12000);
+    assert_eq!(
+        u["input_tokens_details"],
+        serde_json::json!({"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}})
+    );
+}
+
 fn spawn_agent_snapshot(description: &str) -> Value {
     json!({
         "type": "additional_tools", "role": "developer",
@@ -1670,4 +1697,51 @@ fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
     let original = repeated.clone();
     reconcile_mcp_snapshots(repeated.as_object_mut().unwrap());
     assert_eq!(repeated, original);
+}
+
+/// What a session called ciphertext is kept for a limited time and in limited number.
+#[test]
+fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
+    use super::{
+        CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES, CODEX_NAMED_CIPHERTEXT_TTL, CodexNamedCiphertext,
+        codex_ciphertext_scope, codex_named_ciphertext,
+    };
+    let second = std::time::Duration::from_secs(1);
+    let start = std::time::Instant::now();
+    let mut table = CodexNamedCiphertext::default();
+    table.insert("kept".into(), start);
+    table.insert("idle".into(), start);
+    let later = start + CODEX_NAMED_CIPHERTEXT_TTL - second;
+    assert!(table.holds("kept", later) && table.holds("idle", later));
+    // Use renews it, silence ends it.
+    table.insert("kept".into(), later);
+    assert!(table.holds("kept", later + second) && !table.holds("idle", later + second));
+    for n in 0..CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES {
+        table.insert(n.to_string(), later);
+    }
+    assert!(!table.holds("kept", later) && table.holds("0", later));
+    assert_eq!(table.seen.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+    assert_eq!(table.order.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+
+    let scope = codex_ciphertext_scope("key-1", "session-1");
+    assert!(codex_named_ciphertext(&scope, "same words", true));
+    assert!(codex_named_ciphertext(&scope, "same words", false));
+    assert!(!codex_named_ciphertext(&scope, "other words", false));
+    for (key, session) in [
+        ("key-2", "session-1"),
+        ("key-1", "session-2"),
+        ("", "session-1"),
+        ("key-1", ""),
+    ] {
+        let other = codex_ciphertext_scope(key, session);
+        assert!(
+            !codex_named_ciphertext(&other, "same words", false),
+            "{key} {session}"
+        );
+    }
+    // Without a scope nothing is kept.
+    assert!(codex_ciphertext_scope("", "session-1").is_empty());
+    assert!(codex_ciphertext_scope("key-1", "").is_empty());
+    assert!(codex_named_ciphertext("", "unscoped words", true));
+    assert!(!codex_named_ciphertext("", "unscoped words", false));
 }

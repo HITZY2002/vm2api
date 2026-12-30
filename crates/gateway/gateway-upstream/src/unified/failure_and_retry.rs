@@ -63,9 +63,12 @@ pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> boo
 /// Returns `Some((error_class, hard_exclude_node))`:
 /// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
 ///   and unbinds the failed session without revoking the credential.
-/// - `gemini_operation_busy` / `gemini_turn_state_unavailable`:
+/// - Account-scoped `gemini_operation_busy` (host admission 409) / `gemini_turn_state_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
+/// - Session-scoped `gemini_operation_busy` (`session_turn_busy == true`, from `TurnPool`):
+///   returns `None` because the lock key is account-independent and switching healthy nodes
+///   cannot succeed.
 /// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
 ///   `gemini_environment_required`: `ErrorClass::Server5xx` + hard-exclude this node so we never
 ///   replay onto an uncertain or misconfigured account, switching immediately to another account.
@@ -78,6 +81,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     http_status: u16,
     code: &str,
     pinned: bool,
+    session_turn_busy: bool,
 ) -> Option<(ErrorClass, bool)> {
     if target_channel == TargetChannel::GeminiCrag
         && http_status == 504
@@ -94,6 +98,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     match code {
         // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
+        "gemini_operation_busy" if session_turn_busy => None,
         "gemini_admission_unavailable"
         | "gemini_environment_conflict"
         | crate::craggemini_client::GEMINI_ENV_COLD
@@ -104,6 +109,19 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         | "gemini_environment_required" => Some((ErrorClass::Server5xx, true)),
         _ => None,
     }
+}
+
+/// Whether a Gemini pre-dispatch `GatewayError::Blocked` code guarantees the turn was never
+/// submitted to the upstream kernel and the bound account remains valid, so existing
+/// `GeminiToolContinuationStore` bindings should be preserved for the client's retry.
+pub(super) fn preserves_gemini_tool_continuations_on_blocked(code: &str) -> bool {
+    matches!(
+        code,
+        "gemini_operation_busy"
+            | "gemini_admission_unavailable"
+            | crate::craggemini_client::GEMINI_ENV_COLD
+            | "gemini_maintenance_draining"
+    )
 }
 
 pub(super) const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
@@ -273,6 +291,15 @@ pub(super) struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
+    /// Apply last so a quota or auth classification cannot re-enable replay.
+    pub(super) fn with_retry_veto(mut self, veto: bool) -> Self {
+        if veto {
+            self.canonical.retryable = false;
+            self.retry_same_account = false;
+        }
+        self
+    }
+
     pub(super) fn from_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
@@ -820,6 +847,9 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    /// Only Anthropic SSE attempts track a veto, even when attempt logging is off.
+    pub(super) anthropic_retry_veto: Option<bool>,
+    pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,
@@ -974,6 +1004,9 @@ impl AttemptDiagnostics {
     pub(super) fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
         let mut details = self.error_details.clone();
         details.insert("upstream_status".into(), Value::from(status));
+        if let Some(Value::Object(guard)) = &self.refusal_details {
+            details.extend(guard.clone());
+        }
         if let Some(ty) = ty {
             details.insert("upstream_type".into(), Value::from(ty));
         }
@@ -1026,11 +1059,29 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_frame(&mut self, name: Option<&str>, data: &str) {
-        if matches!(
-            name,
-            Some("kin_provider_result" | "error" | "response_headers")
-        ) && let Ok(body) = serde_json::from_str::<Value>(data)
+        // Data-only Anthropic frames identify the event by their JSON type.
+        let unnamed =
+            self.anthropic_retry_veto == Some(false) && name.is_none_or(|s| s.trim().is_empty());
+        if (unnamed
+            || matches!(
+                name,
+                Some("kin_provider_result" | "error" | "response_headers")
+            ))
+            && let Ok(body) = serde_json::from_str::<Value>(data)
         {
+            if let Some(veto) = &mut self.anthropic_retry_veto {
+                let kind = if unnamed { body["type"].as_str() } else { name };
+                *veto |= match kind {
+                    Some("error") => gateway_proto::anthropic_retry_veto(&body),
+                    Some("response_headers") => {
+                        gateway_proto::anthropic_response_headers_veto(&body)
+                    }
+                    _ => false,
+                };
+            }
+            if unnamed {
+                return;
+            }
             if name == Some("kin_provider_result") {
                 self.observe_provider(&body);
             }
@@ -1195,7 +1246,19 @@ fn merge_observed_sse_event_json(
         .or_else(|| val.get("message").and_then(|m| m.get("usage")))
         .or_else(|| val.get("response").and_then(|r| r.get("usage")));
     if let Some(u) = usage_obj {
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+        let details = u
+            .get("input_tokens_details")
+            .or_else(|| u.get("prompt_tokens_details"));
+        if details.is_some() && u.get("cache_creation_input_tokens").is_none() {
+            let priced = crate::pricing::UnifiedPricingInput::from_wire_usage_json(u);
+            observed_usage.merge_from(&FlatUsage {
+                input_tokens: Some(priced.input_tokens),
+                cache_read_input_tokens: Some(priced.cache_read_tokens),
+                cache_creation_input_tokens: Some(priced.cache_creation_tokens),
+                openai_write: priced.openai_write,
+                ..Default::default()
+            });
+        } else if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
             merge_u64(&mut observed_usage.input_tokens, v);
         }
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
@@ -1862,8 +1925,8 @@ pub(super) fn pending_from_pre_commit_sse_error(
                 sse_err.message
             },
             status,
-            retryable: retryable || single_model_capacity,
-            is_context_length_exceeded: false,
+            retryable: sse_err.retryable || retryable || single_model_capacity,
+            is_context_length_exceeded: error_class == ErrorClass::ContextTooLong,
         },
         error_class,
         scheduler_signature: single_model_capacity.then(|| {
@@ -1885,6 +1948,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
         auth_dead,
         auth_dead_reason,
     }
+    .with_retry_veto(sse_err.retry_veto)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2092,14 +2156,19 @@ pub(super) fn render_wire_error_response(
     proto: WireProtocol,
     err: &WireError,
 ) -> RenderedClientResponse {
+    let code = if err.to_string().contains("unsupported_media_type") {
+        "unsupported_media_type"
+    } else {
+        "invalid_request"
+    };
     let canonical = CanonicalStreamError {
-        code: CompactString::const_new("invalid_request"),
+        code: CompactString::const_new(code),
         message: err.to_string(),
         status: 400,
         retryable: false,
         is_context_length_exceeded: is_context_length_exceeded_message(&err.to_string()),
     };
-    write_error_as(proto, &canonical)
+    with_no_retry_header(write_error_as(proto, &canonical))
 }
 
 pub(super) fn flatten_headers_lowercase(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -2856,6 +2925,7 @@ mod overload_retry_tests {
                 503,
                 "gemini_admission_unavailable",
                 false,
+                false,
             ),
             Some((ErrorClass::KernelBusy, true))
         );
@@ -2865,8 +2935,54 @@ mod overload_retry_tests {
                 503,
                 "gemini_admission_unavailable",
                 true,
+                false,
             ),
             Some((ErrorClass::KernelBusy, true))
         );
+    }
+
+    #[test]
+    fn gemini_operation_busy_only_fails_over_when_account_scoped() {
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_operation_busy",
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_operation_busy",
+                false,
+                false,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_operation_busy"
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_admission_unavailable"
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            crate::craggemini_client::GEMINI_ENV_COLD
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_maintenance_draining"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_submission_uncertain"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_turn_state_unavailable"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_environment_conflict"
+        ));
     }
 }

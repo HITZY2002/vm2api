@@ -308,6 +308,15 @@ async fn image_key_migration_preserves_legacy_text_and_enforces_exclusive_policy
 }
 
 async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    image_runtime_with_engine(pg, tmp, engine).await
+}
+
+async fn image_runtime_with_engine(
+    pg: &TestPg,
+    tmp: &TempDir,
+    engine: Arc<SchedulerEngine>,
+) -> WiredGatewayRuntime {
     std::fs::write(tmp.path.join("routing.json"), "{}").unwrap();
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
@@ -321,10 +330,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         external_topology: true,
         ..Default::default()
     };
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let mut wired = WiredGatewayRuntime::open(&cfg, engine.clone())
-        .await
-        .unwrap();
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), false));
     wired
 }
@@ -603,7 +609,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             debit,
         );
         let key = stats.key_usage_stats(Some(model), 7.0).await.unwrap();
-        let slot = slot_usage::cost_by_model(&store, Some(model), None)
+        let slot = slot_usage::cost_by_model(&store, Some(model), None, None)
             .await
             .unwrap();
         let usage = wired
@@ -1378,7 +1384,8 @@ fn codex_image_response() -> Value {
 #[cfg(unix)]
 #[tokio::test]
 async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
-    use axum::{Json, routing::post};
+    use axum::{Json, response::IntoResponse, routing::post};
+    use futures_util::{StreamExt, stream};
     use gateway_store::LogSink;
     use http_body_util::BodyExt;
     use std::time::Duration;
@@ -1405,10 +1412,18 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         "/internal/v1/accounts/o/ops/{op}",
         post(move |Json(v): Json<Value>| async move {
             let mut response = fixture;
+            if v["body"]["prompt"] == "hang" {
+                let image = format!(
+                    "data: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{PNG}\"}}\n\n"
+                );
+                let image = stream::once(async move { Ok::<_, std::io::Error>(image) });
+                let body = Body::from_stream(image.chain(stream::pending()));
+                return ([("content-type", "text/event-stream")], body).into_response();
+            }
             if v["body"]["prompt"] == "empty" {
                 response["data"] = json!([]);
             }
-            ([("x-image-gen-primary-used-percent", "37")], Json(response))
+            ([("x-image-gen-primary-used-percent", "37")], Json(response)).into_response()
         }),
     );
     let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
@@ -1498,10 +1513,64 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         assert_eq!(node.consecutive_failures, 0);
         assert_eq!(status, 200);
         assert!(error.is_none());
-        assert_eq!(usage.unwrap(), expected["usage"]);
+        // The fallback is audit metadata only. The wire assertions above must
+        // still match the original upstream usage without synthetic fields.
+        let mut logged = expected["usage"].clone();
+        logged["image_usage_incomplete"] = json!(true);
+        assert_eq!(usage.unwrap(), logged);
         assert!(cost.unwrap() > 0.0);
         assert_eq!(cost, baseline);
     }
+
+    // An upstream event stream which stalls is kept alive, then ends with an error event at
+    // the deadline. As before, a failed stream of a standard key is not charged.
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: "codex_vm:o".into(),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    std::fs::write(
+        tmp.path.join("routing.json"),
+        r#"{"failover":{"total_retry_deadline_ms":2000,"stream_keepalive_ms":50}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    let request = Request::post("/v1/images/generations")
+        .header("x-api-key", STANDARD)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"gpt-image-2","prompt":"hang","stream":true}"#,
+        ))
+        .unwrap();
+    let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+    assert_eq!(parts.status, StatusCode::OK);
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let (image, rest) = text.split_once("\n\n").unwrap();
+    assert!(image.contains(PNG), "{text}");
+    let (beats, error) = rest.split_once("event: error\n").unwrap();
+    assert!(beats.len() > 13 && beats.replace(": keepalive\n\n", "").is_empty());
+    assert!(error.contains("image_stream_failed"), "{error}");
+    until("the stalled stream is logged as failed", async || {
+        wired
+            .store
+            .logs
+            .flush_pending(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let id = parts.headers["x-request-id"].to_str().unwrap();
+        db.query_opt(
+            "SELECT 1 FROM usage_logs WHERE request_id=$1 AND status=502 AND COALESCE(actual_cost,0)=0",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .is_some()
+    })
+    .await;
+    assert_eq!(engine.health().active_leases, 0);
     wired.store.auth.drain_billing().await.unwrap();
     let key = db
         .query_one(
@@ -2180,6 +2249,258 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn image_only_codex_reauth_requires_new_credentials() {
+    check_image_rejections(false, &[(401, "access_token_expired", Some("0"), 503)]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn image_only_switches_only_on_confirmed_unsent_codex_auth_failure() {
+    check_image_rejections(
+        true,
+        &[
+            (401, "access_token_expired", Some("0"), 200),
+            (401, "reauth_required", Some("0"), 200),
+            (401, "reauth_required", Some("1"), 503),
+            (401, "reauth_required", Some("unknown"), 503),
+            (401, "reauth_required", None, 503),
+            (401, "internal_unauthorized", Some("0"), 503),
+            (401, "token_expired", Some("0"), 503),
+            (401, "access_token_expired", Some("1"), 503),
+            (409, "credential_busy", Some("0"), 409),
+            (502, "upstream_transport", Some("0"), 502),
+        ],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, u16)]) {
+    use axum::{Json, extract::Path, response::IntoResponse, routing::post};
+    use tokio::net::UnixListener;
+
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let Some(gateway) = HoldGateway::with_engine("img_auth", engine.clone()).await else {
+        return;
+    };
+    let db = gateway.pg.pool.get().await.unwrap();
+    // Claiming the grant for a health write also checks the slot's runtime row.
+    db.batch_execute(include_str!(
+        "../../../../../migrations/013_codex_slot_runtime.sql"
+    ))
+    .await
+    .unwrap();
+    let dir = gateway.tmp.path.join("vms/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = UnixListener::bind(dir.join("codex-shared-kernel.sock")).unwrap();
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let rejection = Arc::new(parking_lot::Mutex::new(None));
+    let reply = rejection.clone();
+    let reject_first = move |Path(slot): Path<String>| {
+        seen.lock().push(slot);
+        let first = reply.lock().take();
+        async move { first.unwrap_or_else(|| Json(codex_image_response()).into_response()) }
+    };
+    let mock = Router::new().route(
+        "/internal/v1/accounts/{slot}/ops/images_generate",
+        post(reject_first),
+    );
+    let kernel = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let mut nodes = vec![json!({"node_key":"codex_vm:o","node_id":"o","node_type":"codex_vm"})];
+    if spare {
+        nodes.push(json!({"node_key":"codex_vm:plat","node_id":"plat","node_type":"codex_vm"}));
+    }
+    let pools = json!([{"id":"p1","provider_scope":"openai","members":nodes}]);
+    for node in &mut nodes {
+        node["provider"] = json!("openai");
+        node["plan_tier"] = json!("plus");
+    }
+    let version = engine.config_snapshot().config_version() + 1;
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: serde_json::from_value(json!({
+                    "config_version":version,"pools":pools,"nodes":nodes,
+                    "codex_quota":{"daily_image_limit":1}
+                }))
+                .unwrap(),
+            })
+            .applied
+    );
+    let addr = gateway.addr;
+    let client = reqwest::Client::new();
+    let draw = || {
+        client
+            .post(format!("http://{addr}/v1/images/generations"))
+            .bearer_auth(IMAGE)
+            .header("x-no-queue", "1")
+            .json(&json!({"model":"gpt-image-2","prompt":"draw"}))
+            .send()
+    };
+    let mut total = 0.0;
+    for (i, &(status, code, sent, expected)) in cases.iter().enumerate() {
+        // Each case starts a new quota day with a fresh credential on the rejected slot.
+        clock.advance_ms(86_400_000);
+        calls.lock().clear();
+        let message = match code {
+            "access_token_expired" => "access token expired and no refresh token is available",
+            "reauth_required" => "account requires reauthorization",
+            _ => "rejected",
+        };
+        let kind = if status == 401 {
+            "authentication_error"
+        } else {
+            "api_error"
+        };
+        let error = json!({"error":{"code":code,"type":kind,"message":message}});
+        let mut upstream = (StatusCode::from_u16(status).unwrap(), Json(error)).into_response();
+        if let Some(sent) = sent {
+            upstream
+                .headers_mut()
+                .insert("x-kin-upstream-sent", sent.parse().unwrap());
+        }
+        *rejection.lock() = Some(upstream);
+        let response = draw().await.unwrap();
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let reauth =
+            code == "reauth_required" || (code == "access_token_expired" && sent == Some("0"));
+        let switched = expected == 200;
+        assert_eq!(
+            response.status(),
+            expected,
+            "{code} {sent:?} {:?}",
+            calls.lock()
+        );
+        let body = response.json::<Value>().await.unwrap();
+        if expected == 503 {
+            assert_eq!(body["error"]["code"], "pool_unavailable");
+        }
+        let attempts = calls.lock().clone();
+        assert_eq!(attempts.len(), 1 + usize::from(switched));
+        if switched {
+            assert_ne!(attempts[0], attempts[1]);
+            assert_eq!(body["data"][0]["b64_json"], PNG);
+        }
+        let key = format!("codex_vm:{}", attempts[0]);
+        assert_eq!(
+            engine.daily_image_counts(&key, "UTC", engine.now_ms()),
+            (0, 0)
+        );
+        if switched {
+            let winner = format!("codex_vm:{}", attempts[1]);
+            assert_eq!(
+                engine.daily_image_counts(&winner, "UTC", engine.now_ms()),
+                (1, 0)
+            );
+        }
+        if !spare {
+            assert!(!draw().await.unwrap().status().is_success());
+            clock.advance_ms(601_000);
+            assert!(
+                !draw().await.unwrap().status().is_success(),
+                "expired credential was selected again"
+            );
+            assert_eq!(calls.lock().len(), 1);
+        }
+        let live = engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == key.as_str())
+            .unwrap();
+        assert_eq!(live.schedulable, !reauth, "{code} {sent:?}");
+        if reauth {
+            assert_eq!(
+                live.unschedulable_reason.as_deref(),
+                Some("reauth_required")
+            );
+            assert_eq!(
+                live.health_verdict.unwrap()["credential"]["action"],
+                "reauth"
+            );
+        }
+        assert_eq!(engine.health().active_leases, 0);
+        until("image settlement", async || {
+            db.query_opt("SELECT 1 FROM image_billing_holds", &[])
+                .await
+                .unwrap()
+                .is_none()
+        })
+        .await;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM committed", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            (i + 1) as i64
+        );
+        let row = db
+            .query_one(
+                "SELECT vm_id,final_account_id,attempt_count,actual_cost,image_billing_snapshot,
+                (SELECT quota_used FROM api_keys WHERE id='images')
+           FROM usage_logs WHERE api_key_id='images' AND request_id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let last = attempts.last().unwrap();
+        let cost = if switched { 0.04 } else { 0.0 };
+        assert_eq!(row.get::<_, String>(0), *last);
+        assert_eq!(row.get::<_, String>(1), format!("account-{last}"));
+        assert_eq!(row.get::<_, i32>(2), attempts.len() as i32);
+        assert_eq!(row.get::<_, f64>(3), cost);
+        assert_eq!(
+            row.get::<_, Value>(4)["charged_requests"],
+            u32::from(switched)
+        );
+        total += cost;
+        assert_eq!(row.get::<_, f64>(5), total);
+        let credential = "SELECT code FROM scheduler_credential_health_states
+                      WHERE node_type='codex_vm' AND node_id=$1 AND axis='credential'";
+        gateway.wired.flush_scheduler_and_observability().await;
+        let saved = db.query_opt(credential, &[&attempts[0]]).await.unwrap();
+        assert_eq!(
+            saved.map(|r| r.get::<_, String>(0)).as_deref(),
+            reauth.then_some("reauth")
+        );
+        if status == 401 {
+            clock.advance_ms(1);
+            assert!(
+                engine
+                    .credential_replaced(scheduler_proto::HealthCredentialReplacedRequest {
+                        node_key: key.into(),
+                        ..Default::default()
+                    })
+                    .cleared
+            );
+            gateway.wired.flush_scheduler_and_observability().await;
+            assert!(
+                db.query_opt(credential, &[&attempts[0]])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if !spare {
+            assert_eq!(draw().await.unwrap().status(), 200);
+        }
+    }
+    drop(db);
+    kernel.abort();
+    gateway.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_writes() {
     use axum::{Json, response::IntoResponse, routing::post};
     use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
@@ -2696,6 +3017,8 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
     // The clients have read the first frame, so the upstream may fail.
     static FAIL: Semaphore = Semaphore::const_new(0);
+    // The clients of the slow requests have read a heartbeat, so the upstream may answer.
+    static ANSWER: Semaphore = Semaphore::const_new(0);
     async fn codex_images(Json(v): Json<Value>) -> Body {
         let prompt = v["body"]["prompt"].as_str().unwrap().to_owned();
         let first = if prompt == "none" {
@@ -2716,17 +3039,26 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     let mock = Router::new().route(
         "/internal/v1/accounts/o/ops/{op}",
         post(|body: Json<Value>| async move {
-            (
-                [("content-type", "text/event-stream")],
-                codex_images(body).await,
-            )
+            let prompt = body.0["body"]["prompt"].as_str().unwrap().to_owned();
+            if prompt.starts_with("slow") {
+                ANSWER.acquire().await.unwrap().forget();
+            }
+            let sse = [("content-type", "text/event-stream")];
+            match prompt.as_str() {
+                "slow" => {
+                    let image = format!("data: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{PNG}\"}}\n\n");
+                    (StatusCode::OK, sse, Body::from(image))
+                }
+                "slow refusal" => (StatusCode::BAD_REQUEST, sse, Body::empty()),
+                _ => (StatusCode::OK, sse, codex_images(body).await),
+            }
         }),
     );
     let upstream = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
     let mut wired = image_runtime(&pg, &tmp).await;
     std::fs::write(
         tmp.path.join("routing.json"),
-        r#"{"failover":{"total_retry_deadline_ms":5000}}"#,
+        r#"{"failover":{"total_retry_deadline_ms":5000,"queue_keepalive_delay_ms":500,"stream_keepalive_ms":50}}"#,
     )
     .unwrap();
     wired.store.runtime_view.reload_routing_now();
@@ -2765,17 +3097,36 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         while !text.ends_with(b"\n\n") {
             text.extend_from_slice(&response.chunk().await.unwrap().unwrap());
         }
-        response
+        (response, String::from_utf8(text).unwrap())
     };
-    let (failed, hung, none) = tokio::join!(begin("fail"), begin("hang"), begin("none"));
+    let (failed, hung, none, slow, refused) = tokio::join!(
+        begin("fail"),
+        begin("hang"),
+        begin("none"),
+        begin("slow"),
+        begin("slow refusal")
+    );
+    for (_, first) in [&slow, &refused] {
+        assert!(first.starts_with(": keepalive\n\n"), "{first}");
+    }
+    ANSWER.add_permits(2);
+    // Let a few heartbeats pass between the batches too. They are never counted as delivery.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     FAIL.add_permits(2);
-    for (response, delivered) in [(failed, 1), (none, 0), (hung, 1)] {
+    for ((response, _), delivered, state, status, last) in [
+        (failed, 1, "failed", 502, "image_stream_failed"),
+        (none, 0, "failed", 502, "image_stream_failed"),
+        (hung, 1, "failed", 502, "image_stream_failed"),
+        (slow, 1, "success", 200, PNG),
+        (refused, 0, "failed", 400, "event: error\ndata: "),
+    ] {
         let id = response.headers()["x-request-id"]
             .to_str()
             .unwrap()
             .to_owned();
         let rest = response.text().await.unwrap();
-        assert!(rest.contains("image_stream_failed"), "{rest}");
+        assert!(rest.contains(last), "{rest}");
+        assert!(state == "success" || rest.contains(": keepalive\n\n") || status == 400);
         let row = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let row = db
@@ -2797,12 +3148,12 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         .unwrap();
         let log: Value = row.get(0);
         let cost = 0.04 * f64::from(delivered);
-        assert_eq!(log["outcome"], "failed", "{log}");
+        assert_eq!(log["outcome"], state, "{log}");
         assert_eq!(log["delivered_images"], delivered, "{log}");
         assert_eq!(log["charged_requests"], delivered, "{log}");
         assert_eq!(log["actual_usd"], cost, "{log}");
-        assert_eq!(row.get::<_, i64>(1), 502);
-        assert_eq!(row.get::<_, String>(2), "failed");
+        assert_eq!(row.get::<_, i64>(1), status);
+        assert_eq!(row.get::<_, String>(2), state);
         assert_eq!(row.get::<_, f64>(3), cost);
         assert_eq!(row.get::<_, i64>(4), 0, "{log}");
     }
@@ -2811,7 +3162,7 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         .await
         .unwrap()
         .get(0);
-    assert!((used - 0.08).abs() < 1e-9, "{used}");
+    assert!((used - 0.12).abs() < 1e-9, "{used}");
     drop(db);
     server.abort();
     upstream.abort();
@@ -2873,11 +3224,19 @@ struct HoldGateway {
 
 impl HoldGateway {
     async fn open(tag: &str) -> Option<Self> {
+        Self::with_engine(
+            tag,
+            Arc::new(SchedulerEngine::new(EngineOptions::default())),
+        )
+        .await
+    }
+
+    async fn with_engine(tag: &str, engine: Arc<SchedulerEngine>) -> Option<Self> {
         use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
         let pg = TestPg::open(tag).await?;
         seed(&pg).await;
         let tmp = TempDir::new(tag);
-        let mut wired = image_runtime(&pg, &tmp).await;
+        let mut wired = image_runtime_with_engine(&pg, &tmp, engine).await;
         wire_image_clients(&mut wired, &tmp);
         image_topology(&wired.dataplane.engine, true);
         let billing = build_pg_pool(&pg.url, 2).unwrap();
@@ -3452,7 +3811,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
             &json!({"model":model,"prompt":"draw"}),
             "/v1/images/generations",
             format!("plan-{model}").into(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(300),
         )
         .await;
         if status != 200 {
@@ -3463,6 +3822,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
         }
         let req = result.unwrap();
         assert_eq!(req.origin_pool_id, code);
+        assert_eq!(req.max_wait_ms, Some(55_000));
         assert_eq!(
             req.min_config_version,
             engine.config_snapshot().config_version()
@@ -3531,7 +3891,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     ] {
         check(&app, Request::get(path), "", 404, "model_not_found").await;
     }
-    for path in ["/v1/me/quota", "/v1/me/usage"] {
+    for path in ["/v1/me/quota", "/v1/me/usage", "/api/usage/token"] {
         check(
             &app,
             Request::get(path).header("x-vm2api-pool", "p1"),

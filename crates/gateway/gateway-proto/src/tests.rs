@@ -1,4 +1,6 @@
 use super::*;
+use crate::convert::{InboundEndpointKind, ParsedInbound};
+use crate::wire::InboundParser;
 use bytes::Bytes;
 use compact_str::CompactString;
 use http::{HeaderMap, HeaderValue};
@@ -6,6 +8,493 @@ use scheduler_proto::ErrorClass;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::mpsc;
+
+fn native_pdf_fixture() -> String {
+    use base64::Engine;
+
+    base64::engine::general_purpose::STANDARD
+        .encode(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+}
+
+fn assert_inline_pdf_items(req: &gateway_ir::NormalizedFlatRequest, expected: &str) {
+    let mut media = Vec::new();
+    for item in &req.items {
+        match &item.block {
+            gateway_ir::FlatBlock::Media(m) => media.push(m),
+            gateway_ir::FlatBlock::ToolResult { attachments, .. } => {
+                media.extend(attachments);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(media.len(), 2, "normalized media: {media:?}");
+    for attached in media {
+        assert_eq!(attached.media_type.as_str(), "application/pdf");
+        if attached.context.is_some() {
+            assert_eq!(attached.filename.as_deref(), Some("document.pdf"));
+            assert_eq!(
+                attached.context.as_deref(),
+                Some("file:///document.pdf"),
+                "resource URI must remain a label"
+            );
+        }
+        match &attached.source {
+            gateway_ir::MediaSource::Base64 { data } => assert_eq!(data, expected),
+            other => panic!("expected inline PDF, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn native_pdf_is_preserved_across_all_supported_wires_and_tool_results() {
+    let pdf = native_pdf_fixture();
+    let resource = json!({
+        "type": "resource",
+        "resource": {
+            "uri": "file:///document.pdf",
+            "mimeType": "application/pdf",
+            "blob": pdf,
+            "filename": "document.pdf"
+        }
+    });
+    let headers = HeaderMap::new();
+
+    let gemini = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [
+                    {"role": "user", "parts": [resource.clone()]},
+                    {"role": "model", "parts": [{"functionResponse": {
+                        "name": "lookup", "response": {"ok": true},
+                        "parts": [resource]
+                    }}]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&gemini, &pdf);
+    let gemini_inline = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "application/pdf", "data": pdf}}
+                ]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert!(matches!(
+        &gemini_inline.items[0].block,
+        gateway_ir::FlatBlock::Media(gateway_ir::FlatMedia {
+            source: gateway_ir::MediaSource::Base64 { data }, ..
+        }) if data.as_str() == pdf.as_str()
+    ));
+
+    let anthropic = wire::anthropic::AnthropicWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "document", "title": "document.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}},
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": [resource]}
+                    ]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&anthropic, &pdf);
+
+    let chat = wire::openai_chat::OpenAiChatWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "gpt-5",
+                "messages": [
+                    {"role": "user", "content": [{"type": "file", "file": {"file_data": pdf, "filename": "document.pdf"}}]},
+                    {"role": "tool", "tool_call_id": "call-1", "content": [resource]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&chat, &pdf);
+
+    let responses = wire::openai_responses::OpenAiResponsesWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "gpt-5",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_file", "filename": "document.pdf", "file_data": pdf}]},
+                    {"type": "function_call_output", "call_id": "call-1", "output": [resource]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&responses, &pdf);
+}
+
+#[test]
+fn native_pdf_rejects_invalid_or_local_references_and_enforces_limits() {
+    let headers = HeaderMap::new();
+    let parse = |part: serde_json::Value| {
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [part]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+
+    for (label, part) in [
+        (
+            "invalid base64",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "%%%"}}),
+        ),
+        (
+            "missing header",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "aGVsbG8="}}),
+        ),
+        (
+            "missing EOF",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQK"}}),
+        ),
+        (
+            "encrypted",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": {
+                "value": "JVBERi0xLjQK"
+            }}}),
+        ),
+    ] {
+        assert!(parse(part).is_err(), "{label} must be rejected");
+    }
+
+    let encrypted = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n/Encrypt 7 0 R\n%%EOF")
+    };
+    assert!(
+        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": encrypted}})).is_err()
+    );
+
+    let encrypt_metadata = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n/EncryptMetadata false\n%%EOF")
+    };
+    assert!(
+        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": encrypt_metadata}}))
+            .is_ok()
+    );
+    assert!(
+        parse(json!({"type": "resource", "resource": {
+            "uri": "file:///document.pdf", "mimeType": "application/pdf"
+        }}))
+        .is_err()
+    );
+    assert!(parse(json!({"type": "resource_link", "uri": "file:///document.pdf"})).is_err());
+    assert!(
+        parse(
+            json!({"fileData": {"mimeType": "application/pdf", "fileUri": "file:///document.pdf"}})
+        )
+        .is_err()
+    );
+    assert!(parse(json!({"fileData": "file:///document.pdf"})).is_err());
+    assert!(
+        parse(json!({
+            "type": "resource",
+            "resource": {"uri": "file:///document.pdf", "blob": native_pdf_fixture()}
+        }))
+        .is_err()
+    );
+
+    let oversized = {
+        use base64::Engine;
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.resize(20 * 1024 * 1024 + 1, b'x');
+        bytes.extend_from_slice(b"\n%%EOF");
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let oversized_error = parse(json!({
+        "inlineData": {"mimeType": "application/pdf", "data": oversized}
+    }))
+    .expect_err("an oversized PDF must be rejected");
+    assert!(format!("{oversized_error:?}").contains("20 MiB"));
+
+    let two_pdfs = {
+        use base64::Engine;
+        let make = || {
+            let mut bytes = b"%PDF-1.7\n".to_vec();
+            bytes.resize(15 * 1024 * 1024, b'y');
+            bytes.extend_from_slice(b"\n%%EOF");
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let first = make();
+        let second = make();
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "application/pdf", "data": first}},
+                    {"inlineData": {"mimeType": "application/pdf", "data": second}}
+                ]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+    assert!(
+        two_pdfs.is_err(),
+        "the 30 MiB per-turn limit must be enforced"
+    );
+}
+
+#[test]
+fn media_validation_only_inspects_actual_content_blocks() {
+    let headers = HeaderMap::new();
+    let anthropic = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "tools": [{
+            "name": "lookup",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "resource": {"type": "resource"},
+                    "link": {"type": "resource_link"},
+                    "file": {"file_data": "/tmp/a.txt"}
+                }
+            }
+        }],
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "hello"}]
+        }]
+    });
+    let parsed = ParsedInbound::from_raw(
+        InboundEndpointKind::AnthropicMessages,
+        Bytes::from(serde_json::to_vec(&anthropic).unwrap()),
+        &headers,
+    )
+    .unwrap();
+    assert!(parsed.normalized(&headers).is_ok());
+
+    let gemini = json!({
+        "contents": [
+            {"role": "model", "parts": [{
+                "functionCall": {"name": "lookup", "args": {
+                    "resource": {"type": "resource"},
+                    "link": {"type": "resource_link"},
+                    "file_data": "/tmp/a.txt"
+                }}
+            }]},
+            {"role": "user", "parts": [{
+                "functionResponse": {
+                    "name": "lookup",
+                    "response": {"resource": {"type": "resource_link"}},
+                    "parts": [{"resource": {
+                        "uri": "mcp://docs/1",
+                        "mimeType": "text/plain",
+                        "text": "hello"
+                    }}]
+                }
+            }]}
+        ]
+    });
+    let parsed = ParsedInbound::from_raw(
+        InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+        },
+        Bytes::from(serde_json::to_vec(&gemini).unwrap()),
+        &headers,
+    )
+    .unwrap();
+    assert!(parsed.normalized(&headers).is_ok());
+
+    for (endpoint_kind, body) in [
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({
+                "model": "gpt-5",
+                "tools": [{"type": "function", "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "resource_link", "file_data": "/tmp/a.txt"}
+                }}],
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+        ),
+        (
+            InboundEndpointKind::OpenAiResponsesHttp,
+            json!({
+                "model": "gpt-5",
+                "tools": [{"type": "function", "name": "lookup", "parameters": {
+                    "type": "resource", "file_data": "https://example.test/a.bin"
+                }}],
+                "input": [{"role": "user", "content": "hello"}]
+            }),
+        ),
+    ] {
+        let parsed = ParsedInbound::from_raw(
+            endpoint_kind,
+            Bytes::from(serde_json::to_vec(&body).unwrap()),
+            &headers,
+        )
+        .unwrap();
+        let normalized = parsed.normalized(&headers);
+        assert!(normalized.is_ok(), "{normalized:?}");
+    }
+}
+
+#[test]
+fn resource_links_are_ignored_outside_gemini_but_pdf_links_are_rejected_by_gemini() {
+    let headers = HeaderMap::new();
+    let ordinary_link = json!({
+        "type": "resource_link",
+        "uri": "https://example.com/a",
+        "name": "a"
+    });
+    let anthropic = wire::anthropic::AnthropicWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 16,
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "content": [ordinary_link]
+                    }]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .expect("ordinary MCP resource links must remain ignored for Anthropic");
+    assert!(
+        anthropic
+            .items
+            .iter()
+            .all(|item| { !matches!(item.block, gateway_ir::FlatBlock::Media(_)) })
+    );
+
+    let gemini_error = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{
+                        "type": "resource_link",
+                        "uri": "https://example.com/document.pdf",
+                        "name": "document.pdf"
+                    }]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .expect_err("Gemini PDF resource links must be rejected");
+    assert!(format!("{gemini_error:?}").contains("unsupported_media_type"));
+}
+
+#[test]
+fn gemini_accepts_ascii_whitespace_in_standard_pdf_base64() {
+    let pdf = native_pdf_fixture();
+    let spaced = pdf
+        .as_bytes()
+        .chunks(5)
+        .map(|chunk| format!("{}\n", std::str::from_utf8(chunk).unwrap()))
+        .collect::<String>();
+    let req = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [{
+                    "inlineData": {"mimeType": "application/pdf", "data": spaced}
+                }]}]
+            }))
+            .unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        &req.items[0].block,
+        gateway_ir::FlatBlock::Media(gateway_ir::FlatMedia {
+            source: gateway_ir::MediaSource::Base64 { data },
+            ..
+        }) if data == &pdf
+    ));
+}
+
+#[test]
+fn local_pdf_file_references_are_rejected_at_the_actual_media_entrypoint() {
+    let headers = HeaderMap::new();
+    let gemini = wire::gemini::GeminiWireParser::default().parse_normalized(
+        &serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{
+                "file_data": {
+                    "mime_type": "application/pdf",
+                    "file_uri": "file:///document.pdf"
+                }
+            }]}]
+        }))
+        .unwrap(),
+        &headers,
+    );
+    assert!(gemini.is_err());
+
+    let responses = wire::openai_responses::OpenAiResponsesWireParser.parse_normalized(
+        &serde_json::to_vec(&json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_file",
+                    "filename": "document.pdf",
+                    "file_url": "file:///document.pdf"
+                }]
+            }]
+        }))
+        .unwrap(),
+        &headers,
+    );
+    assert!(responses.is_err());
+}
+
+#[test]
+fn non_gemini_pdf_size_limit_does_not_apply_during_wire_normalization() {
+    use base64::Engine;
+
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    bytes.resize(20 * 1024 * 1024 + 1, b'x');
+    bytes.extend_from_slice(b"\n%%EOF");
+    let pdf = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let raw = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}
+            }]
+        }]
+    }))
+    .unwrap();
+    assert!(
+        wire::anthropic::AnthropicWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .is_ok()
+    );
+}
 
 // --- Frozen Wave 1 baseline tests (preserved verbatim) ---
 
@@ -743,6 +1232,402 @@ async fn sse_text_path_restoration_preserves_native_anthropic_fields_and_chunked
     let parsed: serde_json::Value =
         serde_json::from_str(&tool_json).expect("restored tool JSON must parse");
     assert_eq!(parsed["file_path"], r"C:\Users\bob\win-repo\src\a.rs");
+}
+
+#[tokio::test]
+async fn sse_text_path_restorer_restores_inline_content_block_start_tool_input() {
+    let mut id_map = gateway_ir::AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+        .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+    let payload = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_inline_tool\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_inline_1\",\"name\":\"Read\",\"input\":{\"path\":\"/home/techacc/proj/main.rs\",\"nested\":[\"/home/techacc/a/b.txt\"]}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    proc.push_chunk(payload.as_bytes()).await.unwrap();
+    let outcome = proc.finish().await.unwrap();
+    assert!(outcome.terminal_verified);
+
+    let mut raw = Vec::new();
+    while let Some(b) = rx.recv().await {
+        raw.extend_from_slice(&b);
+    }
+    let out = String::from_utf8(raw).unwrap();
+    assert!(!out.contains("/home/techacc"), "slot path leaked: {out}");
+    let start_event = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .find(|v| v["type"] == "content_block_start")
+        .expect("content_block_start present");
+    assert_eq!(
+        start_event["content_block"]["input"]["path"],
+        r"C:\Users\admin\proj\main.rs"
+    );
+    assert_eq!(
+        start_event["content_block"]["input"]["nested"][0],
+        r"C:\Users\admin\a\b.txt"
+    );
+
+    // 1-byte arbitrary chunk splitting through `SseStreamProcessor` across BOTH cross-OS
+    // directions: (a) Linux slot -> Windows caller with `\n` before path in `input_json_delta`,
+    // and (b) Win32 slot -> Linux caller with JSON-escaped `C:\\Users\\techacc\\app\\main.rs`.
+    let mut win_slot_map = gateway_ir::AttemptIdMap::new();
+    win_slot_map.record_path_mapping("/home/admin", r"C:\Users\techacc");
+    win_slot_map.record_reverse_path_alias(r"C:\\Users\\techacc", "/home/admin");
+    win_slot_map.record_reverse_path_alias("C:/Users/techacc", "/home/admin");
+
+    let (tx2, mut rx2) = mpsc::channel(256);
+    let mut proc2 = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx2)
+        .with_text_path_id_map(Some(std::sync::Arc::new(win_slot_map.clone())));
+    let win_slot_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1b_win\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked C:\\\\Users\\\\techacc\\\\app\\\\main.rs and {\\\"p\\\":\\\"C:\\\\\\\\Users\\\\\\\\techacc\\\\\\\\app\\\\\\\\lib.rs\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1b_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"echo hi\\\\nC:\\\\\\\\Users\\\\\\\\techacc\\\\\\\\app\\\\\\\\run.sh\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let collector = tokio::spawn(async move {
+        let mut raw = Vec::new();
+        while let Some(b) = rx2.recv().await {
+            raw.extend_from_slice(&b);
+        }
+        String::from_utf8(raw).unwrap()
+    });
+    for byte in win_slot_sse.as_bytes() {
+        proc2.push_chunk(std::slice::from_ref(byte)).await.unwrap();
+    }
+    let outcome2 = proc2.finish().await.unwrap();
+    assert!(outcome2.terminal_verified);
+    let out2 = collector.await.unwrap();
+    assert!(!out2.contains("techacc"), "win32 slot path leaked: {out2}");
+    let mut text_joined = String::new();
+    let mut tool_joined = String::new();
+    for line in out2.lines() {
+        if let Some(d) = line.strip_prefix("data: ")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(d)
+            && v["type"] == "content_block_delta"
+        {
+            match v["delta"]["type"].as_str() {
+                Some("text_delta") => text_joined.push_str(v["delta"]["text"].as_str().unwrap()),
+                Some("input_json_delta") => {
+                    tool_joined.push_str(v["delta"]["partial_json"].as_str().unwrap())
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        text_joined,
+        r#"Checked /home/admin/app/main.rs and {"p":"/home/admin/app/lib.rs"}"#
+    );
+    let parsed_tool: serde_json::Value = serde_json::from_str(&tool_joined)
+        .unwrap_or_else(|e| panic!("invalid restored tool JSON ({e}): {tool_joined}"));
+    assert_eq!(parsed_tool["cmd"], "echo hi\n/home/admin/app/run.sh");
+
+    // Non-streaming native Anthropic response restores `server_tool_use` and `mcp_tool_use` too.
+    let native_msg = serde_json::json!({
+        "id": "msg_native_mcp",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-6",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "fs", "input": { "path": r"C:\Users\techacc\app\a.rs" } },
+            { "type": "mcp_tool_use", "id": "mcptoolu_1", "name": "mcp_read", "input": { "path": r"C:\Users\techacc\app\b.rs" } }
+        ],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 5, "output_tokens": 5 }
+    });
+    let native_res = crate::wire::anthropic::finalize_native_anthropic_json_with_id_map(
+        &serde_json::to_vec(&native_msg).unwrap(),
+        None,
+        None,
+        None,
+        None,
+        Some(&win_slot_map),
+    )
+    .unwrap();
+    let restored_native: serde_json::Value =
+        serde_json::from_slice(&native_res.body_bytes).unwrap();
+    assert_eq!(
+        restored_native["content"][0]["input"]["path"],
+        "/home/admin/app/a.rs"
+    );
+    assert_eq!(
+        restored_native["content"][1]["input"]["path"],
+        "/home/admin/app/b.rs"
+    );
+
+    // Cross-frame Anthropic SSE splitting of `file://` links, IPv6/key= remote URLs, and
+    // start-of-line vs mid-line `-` boundaries through `SseStreamProcessor` (1-byte chunks too!).
+    let mut link_map = gateway_ir::AttemptIdMap::new();
+    link_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    link_map.record_reverse_path_alias("file:///home/techacc", "file:///C:/Users/admin");
+    let (tx3, mut rx3) = mpsc::channel(256);
+    let mut proc3 = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx3)
+        .with_text_path_id_map(Some(std::sync::Arc::new(link_map)));
+    let split_deltas = [
+        "See [main.rs](file://",
+        "/home/techacc/proj/main.rs) and https://[::1]",
+        "/home/techacc/raw and origin=https://[::1]",
+        "/home/techacc/api\n-",
+        "/home/techacc/old.rs\nfoo -",
+        "/home/techacc/keep",
+    ];
+    let mut sse_split = String::from(concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_split_url\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    ));
+    for piece in split_deltas {
+        let frame = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": piece }
+        });
+        sse_split.push_str(&format!("event: content_block_delta\ndata: {frame}\n\n"));
+    }
+    sse_split.push_str(concat!(
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":6}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ));
+    let collector3 = tokio::spawn(async move {
+        let mut raw = Vec::new();
+        while let Some(b) = rx3.recv().await {
+            raw.extend_from_slice(&b);
+        }
+        String::from_utf8(raw).unwrap()
+    });
+    for byte in sse_split.as_bytes() {
+        proc3.push_chunk(std::slice::from_ref(byte)).await.unwrap();
+    }
+    assert!(proc3.finish().await.unwrap().terminal_verified);
+    let out3 = collector3.await.unwrap();
+    let mut joined3 = String::new();
+    for line in out3.lines() {
+        if let Some(d) = line.strip_prefix("data: ")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(d)
+            && v["type"] == "content_block_delta"
+            && v["delta"]["type"] == "text_delta"
+        {
+            joined3.push_str(v["delta"]["text"].as_str().unwrap());
+        }
+    }
+    assert_eq!(
+        joined3,
+        "See [main.rs](file:///C:/Users/admin/proj/main.rs) and https://[::1]/home/techacc/raw and origin=https://[::1]/home/techacc/api\n-C:\\Users\\admin\\old.rs\nfoo -/home/techacc/keep"
+    );
+}
+
+#[tokio::test]
+async fn raw_sse_and_native_anthropic_restore_server_mcp_and_all_four_tool_result_blocks() {
+    let mut id_map = gateway_ir::AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+
+    // 1. Raw SSE (`SseStreamProcessor`): restores `server_tool_use`, `mcp_tool_use`, and all 4
+    //    `*_tool_result` blocks in `content_block_start` + chunked `input_json_delta`, while
+    //    leaving `compaction` / `advisor_tool_result` / `web_search_tool_result` untouched.
+    let sse_frames = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tr_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"bash_code_execution\",\"input\":{\"command\":\"ls /home/techacc/proj\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"mcp_tool_use\",\"id\":\"mcptoolu_1\",\"name\":\"read\",\"server_name\":\"fs\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"/home/tech\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"acc/proj/a.rs\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"code_execution_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{\"type\":\"code_execution_result\",\"stdout\":\"/home/techacc/proj/py.py\",\"stderr\":\"err /home/techacc/proj/e.py\",\"return_code\":0,\"content\":[{\"type\":\"code_execution_output\",\"file_id\":\"f_/home/techacc\"}]}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"bash_code_execution_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{\"type\":\"bash_code_execution_result\",\"stdout\":\"pwd=/home/techacc/proj\",\"stderr\":\"\",\"return_code\":0}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"text_editor_code_execution_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{\"type\":\"text_editor_code_execution_view_result\",\"file_type\":\"text\",\"content\":\"src=/home/techacc/proj/lib.rs\",\"lines\":[\"/home/techacc/proj/line.rs\"]}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":4}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":5,\"content_block\":{\"type\":\"mcp_tool_result\",\"tool_use_id\":\"mcptoolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"mcp /home/techacc/proj/m.rs\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"/home/techacc/b64\"}}]}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":5}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":6,\"content_block\":{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srvtoolu_adv\",\"content\":{\"type\":\"advisor_redacted_result\",\"encrypted_content\":\"/home/techacc/enc\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":6}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":20}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+        .with_text_path_id_map(Some(std::sync::Arc::new(id_map.clone())));
+    let collector = tokio::spawn(async move {
+        let mut raw = Vec::new();
+        while let Some(b) = rx.recv().await {
+            raw.extend_from_slice(&b);
+        }
+        String::from_utf8(raw).unwrap()
+    });
+    proc.push_chunk(sse_frames.as_bytes()).await.unwrap();
+    assert!(proc.finish().await.unwrap().terminal_verified);
+    let sse_out = collector.await.unwrap();
+    let mut started_blocks: std::collections::BTreeMap<u64, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let mut mcp_input_json = String::new();
+    for line in sse_out.lines() {
+        if let Some(d) = line.strip_prefix("data: ")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(d)
+        {
+            if v["type"] == "content_block_start" {
+                started_blocks.insert(v["index"].as_u64().unwrap(), v["content_block"].clone());
+            } else if v["type"] == "content_block_delta"
+                && v["index"] == 1
+                && v["delta"]["type"] == "input_json_delta"
+            {
+                mcp_input_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    assert_eq!(
+        started_blocks[&0]["input"]["command"],
+        r"ls C:\Users\admin\proj"
+    );
+    let mcp_in: serde_json::Value = serde_json::from_str(&mcp_input_json).unwrap();
+    assert_eq!(mcp_in["path"], r"C:\Users\admin\proj\a.rs");
+    assert_eq!(
+        started_blocks[&2]["content"]["stdout"],
+        r"C:\Users\admin\proj\py.py"
+    );
+    assert_eq!(
+        started_blocks[&2]["content"]["stderr"],
+        r"err C:\Users\admin\proj\e.py"
+    );
+    assert_eq!(
+        started_blocks[&2]["content"]["content"][0]["file_id"],
+        "f_/home/techacc"
+    );
+    assert_eq!(
+        started_blocks[&3]["content"]["stdout"],
+        r"pwd=C:\Users\admin\proj"
+    );
+    assert_eq!(
+        started_blocks[&4]["content"]["content"],
+        r"src=C:\Users\admin\proj\lib.rs"
+    );
+    assert_eq!(
+        started_blocks[&4]["content"]["lines"][0],
+        r"C:\Users\admin\proj\line.rs"
+    );
+    assert_eq!(
+        started_blocks[&5]["content"][0]["text"],
+        r"mcp C:\Users\admin\proj\m.rs"
+    );
+    assert_eq!(
+        started_blocks[&5]["content"][1]["source"]["data"],
+        "/home/techacc/b64"
+    );
+    assert_eq!(
+        started_blocks[&6]["content"]["encrypted_content"],
+        "/home/techacc/enc"
+    );
+
+    // 2. Native non-streaming Anthropic JSON (`parse_native_anthropic_message_with_id_map`):
+    let native_json = serde_json::json!({
+        "id": "msg_tr_json",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-6",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "bash_code_execution", "input": { "command": "cat /home/techacc/proj/a.rs" } },
+            { "type": "mcp_tool_use", "id": "mcptoolu_1", "name": "read", "server_name": "fs", "input": { "path": "/home/techacc/proj/b.rs" } },
+            { "type": "code_execution_tool_result", "tool_use_id": "srvtoolu_1", "content": { "type": "code_execution_result", "stdout": "/home/techacc/proj/c.rs", "stderr": "", "return_code": 0 } },
+            { "type": "bash_code_execution_tool_result", "tool_use_id": "srvtoolu_1", "content": { "type": "bash_code_execution_result", "stdout": "/home/techacc/proj/d.rs", "stderr": "", "return_code": 0 } },
+            { "type": "text_editor_code_execution_tool_result", "tool_use_id": "srvtoolu_1", "content": { "type": "text_editor_code_execution_view_result", "file_type": "text", "content": "/home/techacc/proj/e.rs" } },
+            { "type": "mcp_tool_result", "tool_use_id": "mcptoolu_1", "content": "plain /home/techacc/proj/f.rs" },
+            { "type": "advisor_tool_result", "tool_use_id": "srvtoolu_adv", "content": { "type": "advisor_redacted_result", "encrypted_content": "/home/techacc/enc" } }
+        ],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 10, "output_tokens": 20 }
+    });
+    let raw_native = serde_json::to_vec(&native_json).unwrap();
+    let res = crate::wire::anthropic::finalize_native_anthropic_json_with_id_map(
+        &raw_native,
+        None,
+        None,
+        None,
+        None,
+        Some(&id_map),
+    )
+    .unwrap();
+    let parsed_native: serde_json::Value = serde_json::from_slice(&res.body_bytes).unwrap();
+    assert_eq!(
+        parsed_native["content"][0]["input"]["command"],
+        r"cat C:\Users\admin\proj\a.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][1]["input"]["path"],
+        r"C:\Users\admin\proj\b.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][2]["content"]["stdout"],
+        r"C:\Users\admin\proj\c.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][3]["content"]["stdout"],
+        r"C:\Users\admin\proj\d.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][4]["content"]["content"],
+        r"C:\Users\admin\proj\e.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][5]["content"],
+        r"plain C:\Users\admin\proj\f.rs"
+    );
+    assert_eq!(
+        parsed_native["content"][6]["content"]["encrypted_content"],
+        "/home/techacc/enc"
+    );
 }
 
 /// P2-1 regression: `SseStreamProcessor` must flush any held path-restoration buffer on a
@@ -1847,6 +2732,14 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert_eq!(v_no_cch.tier, OfficialCcTier::OfficialProxied);
     assert!(v_no_cch.official);
     assert!(!v_no_cch.billing.cch_verified);
+    let parsed = crate::convert::ParsedInbound::from_raw(
+        crate::convert::InboundEndpointKind::AnthropicMessages,
+        no_cch_raw,
+        &relay_h,
+    )
+    .unwrap();
+    assert!(parsed.facts.client_origin.is_verified_official_cc());
+    assert_eq!(parsed.cch_verified(), None);
 
     // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({
@@ -1877,6 +2770,13 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert_eq!(v_with_cch.tier, OfficialCcTier::OfficialProxied);
     assert!(v_with_cch.official);
     assert!(v_with_cch.billing.cch_verified);
+    let parsed = crate::convert::ParsedInbound::from_raw(
+        crate::convert::InboundEndpointKind::AnthropicMessages,
+        Bytes::copy_from_slice(&sealed_desktop),
+        &relay_h,
+    )
+    .unwrap();
+    assert_eq!(parsed.cch_verified(), Some(true));
 }
 
 #[test]
@@ -4627,7 +5527,7 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
         {"type": "file", "file": {"file_id": "file_1", "filename": "talk.mp3"}},
         {"type": "file", "file": {"file_id": "file_2", "filename": "clip.mkv"}},
         {"type": "file", "file": {"file_id": "file_3", "filename": "report.pdf"}},
-        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}
+        {"type": "file", "file": {"filename": "report.pdf", "file_data": format!("data:application/pdf;base64,{}", native_pdf_fixture())}}
     ]));
     let kinds: Vec<(MediaKind, &str)> = m.iter().map(|x| (x.kind, x.media_type.as_str())).collect();
     assert_eq!(

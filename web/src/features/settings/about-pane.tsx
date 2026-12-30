@@ -18,7 +18,7 @@ import {
 } from '@/features/settings/queries'
 
 const upstreamBuild = import.meta.env.VITE_VM2_UPSTREAM as string | undefined
-const localUpgrade = 'git pull && docker compose up -d --build'
+const localUpgrade = 'python3 /opt/vm2api-maint/ops/maintain.py upgrade'
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
 
