@@ -2257,7 +2257,29 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.headers.get('x-codex-primary-window-minutes'), '300')
         self.assertEqual(reply.headers.get('x-codex-primary-reset-at'), str(reset_at))
         self.assertEqual(self.pool.block_reason, 'native_rate_limited')
-        self.assertGreaterEqual(self.pool.cooldown(), 5390)
+        self.assertLessEqual(self.pool.cooldown(), slots.MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC)
+        self.assertGreaterEqual(self.pool.cooldown(), slots.MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC - 5)
+
+    async def test_long_rate_limit_caps_local_cooldown_but_preserves_retry_after_and_overload(self):
+        error = dict(codexErrorInfo='usageLimitExceeded', retryAfterSeconds=14400)
+        reply = await self.run_request([event('thread/tokenUsage/updated'), event('error', willRetry=False, error=error)])
+        self.assertEqual(reply.status, 429)
+        self.assertEqual(reply.headers['Retry-After'], '14400')
+        self.assertEqual(self.pool.block_reason, 'native_rate_limited')
+        self.assertLessEqual(self.pool.cooldown(), slots.MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC)
+        self.assertGreaterEqual(self.pool.cooldown(), slots.MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC - 5)
+
+        pool2 = slots.SlotPool('offline-overload')
+        pool2.rpc = FakeApp(pool2)
+        pool2.rpc.batches.append([])
+        async def fail_overload(ctx, r, started):
+            raise proto.Problem('server_is_overloaded', 503, 7200)
+        pool2.run_turn = fail_overload
+        pool2.discard = lambda ctx: asyncio.sleep(0)
+        res2 = await asyncio.wait_for(pool2.dispatch(self.req, 'ov-1', envelope()), 2.0)
+        self.assertEqual(res2.status, 503)
+        self.assertEqual(pool2.block_reason, 'server_is_overloaded')
+        self.assertGreaterEqual(pool2.cooldown(), 7190)
 
     async def test_read_rate_limits_debounces_and_degrades_gracefully(self):
         pool = slots.SlotPool('test')

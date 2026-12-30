@@ -23,6 +23,10 @@ MAX_QUEUED_ACTIVE = 6
 SLOT_QUEUE_WAIT_SECONDS = 30.0
 CONSECUTIVE_TURN_FAIL_THRESHOLD = 3
 CONSECUTIVE_TURN_FAIL_COOLDOWN_SEC = 60
+# Cap local in-memory rate-limit backoff so gateway revalidation or manual
+# cooldown clear can immediately resume a slot if OpenAI resets quota early.
+# The full Retry-After is still returned to the gateway for long scheduling cooldowns.
+MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC = 180
 # Heartbeats are only transport liveness. Progress comes from this turn's model events.
 STREAM_IDLE_SECONDS = 900
 TURN_LIMIT_SECONDS = 3300
@@ -872,8 +876,9 @@ class SlotPool:
                     reset_delay=self.rpc.exhausted_reset_delay()
                     if reset_delay>problem.retry:
                         problem.retry=reset_delay
-            if problem.retry and time.monotonic()+problem.retry>self.blocked_until:
-                self.blocked_until=time.monotonic()+problem.retry
+            local_retry=min(problem.retry,MAX_LOCAL_RATE_LIMIT_COOLDOWN_SEC) if problem.code=="native_rate_limited" else problem.retry
+            if local_retry and time.monotonic()+local_retry>self.blocked_until:
+                self.blocked_until=time.monotonic()+local_retry
                 self.block_reason=problem.code
                 self.counters["cooldown"]+=1
             self.counters["failures"]+=1
