@@ -1,6 +1,3 @@
-//! Upstream OpenAI Responses SSE / JSON event decoder (`ResponsesUpstreamEventDecoder`)
-//! shared by Codex OAuth and OpenAI API-Direct Responses pipelines.
-
 use crate::{DecodeError, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
@@ -56,10 +53,6 @@ struct ToolCallItemState {
     buffered_raw_args: String,
 }
 
-/// Step 5 upstream OpenAI Responses SSE event decoder (`response.created`,
-/// `response.output_text.delta`, `response.reasoning_summary_text.delta`,
-/// `response.output_item.added/done`, `response.function_call_arguments.delta/done` with
-/// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
     ids: ResponseIds,
@@ -126,8 +119,7 @@ impl ResponsesUpstreamEventDecoder {
         (!self.message_id.is_empty()).then_some(self.message_id.as_str())
     }
 
-    /// True once replaying the request could duplicate output or a hosted tool call.
-    /// Some tool progress frames have no corresponding flat event.
+    /// True once replaying could duplicate output or a hosted tool call (some progress frames emit no flat event).
     pub fn has_started_output(&self) -> bool {
         self.output_started
     }
@@ -251,7 +243,6 @@ impl ResponsesUpstreamEventDecoder {
         });
     }
 
-    /// Hands the finished item to the Responses encoder once; a terminal replay cannot replace it.
     fn emit_upstream_item(&mut self, index: u32, item: &Value, out: &mut Vec<FlatStreamEvent>) {
         if !self.codex_oauth || !self.upstream_items_sent.insert(index) {
             return;
@@ -444,9 +435,7 @@ impl ResponsesUpstreamEventDecoder {
         });
     }
 
-    /// Reconciles full `arguments` / `input` reported on `.done` events against the already
-    /// streamed prefix, emitting `FlatStreamEvent::Error` (`tool_arguments_mismatch`) if the
-    /// upstream contradicts bytes already delivered downstream (`codex-convert.mjs:463-477`).
+    /// Emits `tool_arguments_mismatch` if `.done` contradicts already-streamed argument bytes.
     fn reconcile_tool_done_args(
         &mut self,
         slot_idx: usize,
@@ -593,6 +582,15 @@ impl ResponsesUpstreamEventDecoder {
             if let Some(sealed) = item["encrypted_content"].as_str() {
                 record_codex_encrypted_content_owner(sealed, account);
             }
+            for sealed in [&item["content"], &item["output"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter(|part| part["type"] == "encrypted_content")
+                .filter_map(|part| part["encrypted_content"].as_str())
+            {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
             for sealed in codex_sealed_function_args(item) {
                 record_codex_encrypted_content_owner(&sealed, account);
             }
@@ -615,7 +613,6 @@ impl ResponsesUpstreamEventDecoder {
                     return;
                 }
 
-                // Extract summary array on `output_item.done`
                 let summary_vec: Vec<String> = item
                     .get("summary")
                     .and_then(Value::as_array)
@@ -814,8 +811,7 @@ impl ResponsesUpstreamEventDecoder {
                 }
             }
             "compaction" | "compaction_summary" if is_done => {
-                // Codex installs the opaque summary from output_item.done. A terminal
-                // response may repeat it, or supply it for the first time without an id.
+                // Terminal response may repeat the opaque summary from `output_item.done` or supply it without an id.
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let Some(content) = item["encrypted_content"]
                     .as_str()
@@ -838,8 +834,7 @@ impl ResponsesUpstreamEventDecoder {
                 });
             }
             _ if is_responses_callback_item(item) => {
-                // Calls and their outputs share call_id, so scope aliases by type.
-                // Keep the aliases after completion to deduplicate the terminal replay.
+                // Calls and outputs share `call_id`, so scope aliases by type and retain them to deduplicate terminal replay.
                 let keys = [
                     item["call_id"]
                         .as_str()
@@ -882,8 +877,7 @@ impl ResponsesUpstreamEventDecoder {
                 {
                     payload["id"] = Value::from(id);
                 }
-                // A client callback may omit execution. Do not lose the call_id if
-                // it only arrives on the terminal replay of a sparse .done.
+                // Keep `call_id` in case a sparse `.done` only receives it on terminal replay.
                 let needs_call_id = if item_type == "tool_search_output" {
                     payload["execution"] != "server"
                         && payload["tools"].is_null()
@@ -996,6 +990,7 @@ impl ResponsesUpstreamEventDecoder {
                         citations: None,
                         video_metadata: None,
                         media_resolution: None,
+                        media_options: None,
                     },
                 });
             }
@@ -1163,8 +1158,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
 
     fn finish(&mut self, _out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
         if self.saw_stream_activity && !self.terminated {
-            // Iron Rule 6: NEVER synthesize a fake Stop event on truncated streams!
-            // Fail closed at EOF so streaming callers record `incomplete` instead of `verified`.
+            // Fail closed on truncated streams; never synthesize a fake `Stop` at EOF.
             return Err(DecodeError::MalformedFrame(
                 "truncated Responses SSE stream: missing terminal response event".to_owned(),
             ));
@@ -1256,8 +1250,7 @@ impl ResponsesUpstreamEventDecoder {
             if let Some(open_idx) = self.open_tool_slot {
                 self.close_tool_slot(open_idx, out);
             }
-            // A failure can still report billable partial work. Do not synthesize
-            // a successful Stop or let accounting mark the stream as started.
+            // A failure can report billable partial usage; do not synthesize `Stop` or mark output started.
             if let Some(usage) = extract_responses_usage(resp, val) {
                 out.push(FlatStreamEvent::Usage(usage));
             }
@@ -1278,7 +1271,6 @@ impl ResponsesUpstreamEventDecoder {
                 self.ensure_message_started(out);
                 return Ok(());
             }
-            // Quota and session metadata arrive before the output. The quota tap reads the raw frames.
             ""
             | "ping"
             | "keepalive"
@@ -1305,12 +1297,9 @@ impl ResponsesUpstreamEventDecoder {
             "response.image_generation_call.in_progress"
             | "response.image_generation_call.generating"
             | "response.image_generation_call.partial_image" => {
-                // Hosted tool progress commits `output_started` below without emitting
-                // a premature flat `MessageStart` before actual output arrives.
+                // Fall through to commit `output_started` below without emitting a premature `MessageStart`.
             }
             "response.image_generation_call.completed" => {
-                // If an upstream emits `result` directly on `.completed` without an accompanying
-                // `output_item.done`, surface it as `MediaOutput` deduplicated by `images_sent`.
                 if let Some(data) = val
                     .get("result")
                     .and_then(Value::as_str)
@@ -1494,7 +1483,6 @@ impl ResponsesUpstreamEventDecoder {
             "response.completed" | "response.done" | "response.incomplete" => {
                 self.ensure_message_started(out);
 
-                // Reconcile any output items present only on the terminal response envelope.
                 if let Some(output_arr) = resp.get("output").and_then(Value::as_array) {
                     for (arr_idx, item) in output_arr.iter().enumerate() {
                         self.handle_output_item(item, Some(arr_idx as u64), None, true, out);
@@ -1504,7 +1492,6 @@ impl ResponsesUpstreamEventDecoder {
                     }
                 }
 
-                // Close any remaining open or queued tool calls cleanly before emitting Stop.
                 if let Some(open_idx) = self.open_tool_slot {
                     self.close_tool_slot(open_idx, out);
                 }
@@ -1531,8 +1518,7 @@ impl ResponsesUpstreamEventDecoder {
             _ => {}
         }
 
-        // Only opening frames, heartbeats and failures may leave the stream replayable.
-        // Commit even on unknown progress events before a new tool is supported here.
+        // Commit `output_started` even on unknown progress events so retries cannot duplicate hosted tool calls.
         self.output_started = true;
         Ok(())
     }
@@ -1647,8 +1633,7 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
         return None;
     }
 
-    // Iron Rule 6 (`cli_replay_parity_spec.md` §2.1 #1): OpenAI `input_tokens` includes cached
-    // tokens, whereas `FlatUsage::input_tokens` represents uncached input tokens.
+    // OpenAI `input_tokens` includes cached tokens; `FlatUsage::input_tokens` is uncached.
     let uncached_input = raw_input.map(|total_in| {
         total_in
             .saturating_sub(cached_read.unwrap_or(0))
@@ -1809,8 +1794,6 @@ fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_requ
         Some(_) => return 502,
         None => {}
     }
-    // Keep request-specific terminal codes distinct from account, quota and capacity
-    // errors in Codex's parse_terminal_provider_error. Upload errors carry unsupported_file.
     if invalid_request
         || matches!(
             code,

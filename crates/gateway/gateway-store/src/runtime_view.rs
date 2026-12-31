@@ -14,6 +14,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -287,10 +288,15 @@ impl RuntimeViewStore {
                                     true
                                 }
                             };
-                        if do_vm {
-                            let _ = s.refresh_vm_runtime_states_from_db().await;
-                        }
-                        if ep_failed {
+                        let vm_failed = do_vm
+                            && match s.refresh_vm_runtime_states_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "vm runtime refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
+                        if ep_failed || vm_failed {
                             drop(s);
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
@@ -491,6 +497,15 @@ impl RuntimeViewStore {
     /// Load `accounts.extra` (`unified.model_denied_until`, `allowed_models`, Gemini group fields)
     /// and `account_runtime.model_states_json` from DB, overlaying them onto in-memory `vms`.
     pub async fn refresh_vm_runtime_states_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_vm_runtime_states().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_vm.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
+    }
+
+    async fn reload_vm_runtime_states(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.vms.len());
         };
@@ -1110,6 +1125,20 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .map(CompactString::from)
     };
+    let codex_credential_present = is_codex
+        && (obj.get("codex").is_some_and(|codex| {
+            codex.get("has_access").and_then(Value::as_bool) == Some(true)
+                || codex.get("has_refresh").and_then(Value::as_bool) == Some(true)
+                || codex
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+                || codex
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+        }) || obj.get("has_token").and_then(Value::as_bool) == Some(true)
+            || obj.get("has_refresh").and_then(Value::as_bool) == Some(true));
 
     let plan_tier = if is_codex {
         // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
@@ -1451,6 +1480,24 @@ pub fn parse_vm_runtime_record(
     } else {
         None
     };
+    let siwc = obj.get("codex").and_then(|codex| codex.get("siwc"));
+    let siwc_present = siwc.is_some_and(Value::is_object);
+    let siwc_enabled = siwc
+        .and_then(|metadata| metadata.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let siwc_global_enabled = Some(
+        routing
+            .pointer("/codex/siwc/enabled")
+            .and_then(Value::as_bool)
+            != Some(false),
+    );
+    let siwc_available = siwc.map(|metadata| {
+        !matches!(
+            metadata.get("refresh_error").and_then(Value::as_str),
+            Some("reauth_required" | "subscription_sharing_user_not_eligible")
+        )
+    });
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1588,6 +1635,11 @@ pub fn parse_vm_runtime_record(
         credentials_file,
         account_id,
         plan_tier,
+        siwc_present,
+        siwc_enabled,
+        siwc_global_enabled,
+        codex_credential_present,
+        siwc_available,
         proxy_id,
         proxy_url,
         proxy_ready,
@@ -1680,7 +1732,7 @@ pub fn parse_gemini_env_host_profile(raw_env: &serde_json::Value) -> GeminiEnvHo
                 if b.len() >= 9
                     && b[0].is_ascii_alphabetic()
                     && b[1] == b':'
-                    && fwd[2..9].eq_ignore_ascii_case("/users/")
+                    && b[2..9].eq_ignore_ascii_case(b"/users/")
                 {
                     let drive = (b[0] as char).to_ascii_uppercase();
                     let user = fwd[9..].split('/').next().filter(|u| valid_username(u))?;
@@ -2064,6 +2116,7 @@ fn synthesize_vm_record_from_overlay(
         dataplane: resolve_vm_dataplane(None, routing),
         kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
+        codex_credential_present: is_codex_platform && overlay.account_id.is_some(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
         ..Default::default()
@@ -2098,23 +2151,26 @@ async fn try_pg_table_columns(
 async fn load_vm_db_overlays_pg(
     pool: &deadpool_postgres::Pool,
 ) -> Result<BTreeMap<CompactString, VmDbRuntimeOverlay>, StoreError> {
-    let client = pool
-        .get()
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let raw_client = tokio::time::timeout_at(deadline, pool.get())
         .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg pool checkout timed out".into()))?
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
+    let client = crate::db::InUse::new(raw_client);
+    let load = async {
+        let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
-                    COALESCE(schedulable, 1), extra
-             FROM accounts
-             WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let account_rows = client
+            .query(
+                "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
+                        COALESCE(schedulable, 1), extra
+                 FROM accounts
+                 WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in account_rows {
             let acc_id: Option<String> = r.get(0);
             let vm_id: String = r.get(1);
             let platform: String = r.get(2);
@@ -2142,18 +2198,17 @@ async fn load_vm_db_overlays_pg(
             ov.schedulable = Some(schedulable != 0);
             merge_extra_json_into_overlay(ov, extra.as_deref());
         }
-    }
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT vm_id, model_states_json
-             FROM account_runtime
-             WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let runtime_rows = client
+            .query(
+                "SELECT vm_id, model_states_json
+                 FROM account_runtime
+                 WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in runtime_rows {
             let vm_id: String = r.get(0);
             let states_raw: Option<String> = r.get(1);
             let vm_key = CompactString::from(vm_id.trim());
@@ -2175,20 +2230,19 @@ async fn load_vm_db_overlays_pg(
                 ov.model_states.insert(k, st);
             }
         }
-    }
 
-    let vm_cols = pg_table_columns(&client, "vms").await;
-    if vm_cols.contains("prompt_mask_override") {
-        if let Ok(rows) = client
-            .query(
-                "SELECT id, prompt_mask_override
-                 FROM vms
-                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
-                &[],
-            )
-            .await
-        {
-            for r in rows {
+        let vm_cols = try_pg_table_columns(&client, "vms").await?;
+        if vm_cols.contains("prompt_mask_override") {
+            let vm_rows = client
+                .query(
+                    "SELECT id, prompt_mask_override
+                     FROM vms
+                     WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                    &[],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            for r in vm_rows {
                 let vm_id: String = r.get(0);
                 let raw_mask: Option<String> = r.get(1);
                 let vm_key = CompactString::from(vm_id.trim());
@@ -2205,9 +2259,15 @@ async fn load_vm_db_overlays_pg(
                 }
             }
         }
-    }
 
-    Ok(out)
+        Ok::<_, StoreError>(out)
+    };
+
+    let res = tokio::time::timeout_at(deadline, load)
+        .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg query timed out".into()))?;
+    let _ = client.release();
+    res
 }
 
 pub(crate) async fn persist_api_endpoint_key_cooldown(
@@ -3305,6 +3365,19 @@ mod tests {
         let p_mshared = parse_gemini_env_host_profile(&mac_shared);
         assert_eq!(p_mshared.slot_os_family.as_deref(), Some("darwin"));
         assert_eq!(p_mshared.slot_guest_home, None);
+    }
+
+    #[test]
+    fn parse_gemini_env_host_profile_win32_utf8_multibyte_does_not_panic() {
+        let win_multibyte = serde_json::json!({
+            "id": "gemini-win-utf8",
+            "slot_os_family": "win32",
+            "work_root": r"D:\work项目"
+        });
+        let parsed = parse_gemini_env_host_profile(&win_multibyte);
+        assert_eq!(parsed.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(parsed.slot_guest_home, None);
+        assert_eq!(parsed.slot_work_root.as_deref(), Some(r"D:\work项目"));
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

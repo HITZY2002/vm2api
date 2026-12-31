@@ -61,9 +61,7 @@ describe('status board today cost wording', () => {
       expect(html).toContain('全生命周期总消耗')
       expect(html).toContain('凭证全生命周期统计')
       expect(html).not.toContain('$91.50')
-      expect(html.match(/3 req · 600 tok · 凭证累计/g)).toHaveLength(
-        platform === 'openai' ? 2 : 1
-      )
+      expect(html.match(/3 req · 600 tok · 凭证累计/g)).toHaveLength(2)
       if (platform === 'openai') {
         expect(html).toContain('>全生命周期</div>')
         expect(html).toContain('sm:grid-cols-4')

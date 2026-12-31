@@ -1,8 +1,3 @@
-//! `POST /vms/import` (panel-routes.mjs:9924-10122, Claude slots): import a credential into an
-//! existing slot from a Console API key, a claude.ai sessionKey (kin-oauth-auth exchange in the
-//! slot), an account export (sub2api / vm2api-vm-package / credentials.json) or a raw access token,
-//! then commit it with [`super::commit`].
-
 use super::commit::{CommitArgs, commit_imported_oauth};
 use super::edit::{is_sub2api_account_export, sub2api_account_to_oauth};
 use super::{actor_of, commit_ctx, err, msg, ok, read_existing, st, summary};
@@ -47,7 +42,6 @@ fn or_null(body: &Value, k: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `userMissesVmId(req, projectRoot, id)` (admin/panel-tenant.mjs:25).
 fn user_misses(auth: &AuthContext, vm: Option<&Value>) -> bool {
     let ident = auth.identity();
     if ident.role != PanelRole::User {
@@ -80,11 +74,11 @@ fn opt_nonempty(v: Option<&Value>) -> Option<String> {
 
 fn looks_like_claude_secret(s: &str) -> bool {
     let t = s.trim();
-    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+    t.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"sk-ant-"))
 }
 
-/// True when the Codex import payload explicitly supplies only a refresh_token (requiring an
-/// upstream OAuth token exchange via the slot's proxy before committing).
 fn codex_payload_needs_rt_exchange(body: &Value) -> bool {
     let mode = first_str(body, &["mode", "import_mode"])
         .trim()
@@ -161,7 +155,6 @@ fn codex_payload_needs_rt_exchange(body: &Value) -> bool {
     false
 }
 
-/// `deriveCredentialKey({ provider: 'openai', chatgptAccountId, email, secretMaterial })`.
 fn derive_codex_credential_key(
     vm_id: &str,
     chatgpt_account_id: Option<&str>,
@@ -194,9 +187,6 @@ fn derive_codex_credential_key(
     format!("openai:slot:{vm_id}")
 }
 
-/// Post-commit bookkeeping shared by `POST /vms/import` and `POST /vms/:id/oauth/exchange-code`
-/// for Codex slots: ensures slot code/seq, syncs slot metadata, emits `CredentialLoaded`,
-/// clears auth cooldowns, invalidates live credentials, and attaches supplier tag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_codex_credential_commit(
     cx: &super::commit::CommitCtx,
@@ -286,7 +276,6 @@ pub(super) fn finalize_codex_credential_commit(
     }
 }
 
-/// `POST /api/panel/vms/import`.
 pub async fn import(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -669,5 +658,11 @@ mod tests {
         assert!(looks_like_claude_secret("  sk-ant-sid01-xxx "));
         assert!(!looks_like_claude_secret("eyJhbGciOiJSUzI1NiJ9"));
         assert!(!looks_like_claude_secret("rt_valid_token"));
+    }
+
+    #[test]
+    fn looks_like_claude_secret_utf8_multibyte_does_not_panic() {
+        assert!(!looks_like_claude_secret("中文密钥测试"));
+        assert!(looks_like_claude_secret("sk-ant-api03-test"));
     }
 }

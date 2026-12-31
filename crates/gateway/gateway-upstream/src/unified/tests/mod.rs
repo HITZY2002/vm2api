@@ -1,5 +1,3 @@
-//! Scenario-organized test suite for `unified`, preserving original `unified::tests::*` discovery names.
-
 mod billing_crag_and_audit;
 mod caller_paths_4806;
 mod failover_and_routing;
@@ -378,9 +376,22 @@ async fn execute_unified_replaces_blockable_400_client_copy_with_1m_ban_and_trac
     failover_and_routing::execute_unified_replaces_blockable_400_client_copy_with_1m_ban_and_tracks_reasoning_extraction().await;
 }
 
-#[tokio::test]
-async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_activate_failover() {
-    gemini_policy_and_tools::gemini_turn_503_busy_uncertain_binding_and_empty_stream_activate_failover().await;
+#[test]
+fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_activate_failover() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(
+                    gemini_policy_and_tools::gemini_turn_503_busy_uncertain_binding_and_empty_stream_activate_failover(),
+                );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

@@ -64,6 +64,10 @@ import {
 } from '@/features/pools/node-pool-badges'
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import {
+  geminiProxyChoices,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
@@ -1950,6 +1954,12 @@ export function GeminiEnvironments({
     [exits, seats, retrySeatEnvId]
   )
 
+  const proxyOptions = geminiProxyChoices(
+    openExits,
+    seats,
+    proxies.data?.config?.degraded_pool_ids
+  )
+
   // Accounts a batch import would skip for want of a free Gemini seat.
   const batchSeatsShort =
     batchImport && proxyId && accountImport && accountImport.accounts.length > 1
@@ -2062,7 +2072,8 @@ export function GeminiEnvironments({
       toast.success(reused ? '该代理已在池中，已自动选中' : '已导入代理并选中')
       return proxy
     }
-    const chosen = openExits.find((proxy) => proxy.id === proxyId)
+    const chosenId = resolveAccountProxy(proxyId, proxyOptions)
+    const chosen = openExits.find((proxy) => proxy.id === chosenId)
     if (!chosen) {
       throw new Error('请先配置或选择一条可用的出口代理。')
     }
@@ -2688,6 +2699,7 @@ export function GeminiEnvironments({
         ) : (
           <div className='space-y-4'>
             <GeminiImportProxy
+              options={proxyOptions}
               exits={exits}
               openExits={openExits}
               seats={seats}

@@ -184,6 +184,7 @@ struct AccountEntry {
 pub struct AccountQuotaBook {
     entries: Mutex<HashMap<String, Arc<Mutex<AccountEntry>>>>,
     flusher: Option<QuotaFlusher>,
+    store: Option<vm2_store::Store>,
 }
 
 impl AccountQuotaBook {
@@ -191,6 +192,15 @@ impl AccountQuotaBook {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
             flusher,
+            store: None,
+        })
+    }
+
+    pub fn with_store(flusher: Option<QuotaFlusher>, store: vm2_store::Store) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            flusher,
+            store: Some(store),
         })
     }
 
@@ -198,16 +208,11 @@ impl AccountQuotaBook {
         self.entries.lock().get(id).cloned()
     }
 
-    /// Install `acc` as the hot row and return what is stored. Callers save full rows they read
-    /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
-    /// that read (a passive header sample or an official probe landing in between) is carried
-    /// over instead of being reverted (#4016).
     pub fn load(&self, acc: Map<String, Value>) -> Map<String, Value> {
         self.install(acc, Clone::clone)
     }
 
-    // Queue a save under the same lock as the merge. Otherwise a newer probe can queue its
-    // snapshot first and lose it when the older save resumes (#4872).
+    // Queue persistence under the entry lock so an older save cannot overwrite a newer probe.
     fn install<T>(
         &self,
         mut acc: Map<String, Value>,
@@ -250,7 +255,6 @@ impl AccountQuotaBook {
         self.slot_lock(id).map(|e| e.lock().acc.clone())
     }
 
-    /// Every loaded row (a snapshot copy).
     pub fn accounts(&self) -> Vec<Map<String, Value>> {
         let entries: Vec<_> = self.entries.lock().values().cloned().collect();
         entries.iter().map(|e| e.lock().acc.clone()).collect()
@@ -298,39 +302,67 @@ impl AccountQuotaBook {
         wall: f64,
     ) -> Option<(Map<String, Value>, OauthIngestOutcome)> {
         let entry = self.slot_lock(id)?;
-        let mut g = entry.lock();
-        let outcome = apply_oauth_usage(&mut g.acc, probe, opts, wall);
-        let saved = g.acc.clone();
-        if let Some(f) = &self.flusher {
-            f.account(saved.clone());
+        let (saved, outcome, rolled) = {
+            let mut g = entry.lock();
+            let before_hist = g.acc.get("window_history").cloned();
+            let outcome = apply_oauth_usage(&mut g.acc, probe, opts, wall);
+            let saved = g.acc.clone();
+            if let Some(f) = &self.flusher {
+                f.account(saved.clone());
+            }
+            let rolled =
+                !window::rolled_prev_windows(before_hist.as_ref(), saved.get("window_history"))
+                    .is_empty();
+            (saved, outcome, rolled)
+        };
+        if rolled && let Some(store) = &self.store {
+            let seal_now = window::parse_timestamp_ms(
+                opts.now
+                    .as_ref()
+                    .filter(|v| !v.is_null())
+                    .or_else(|| probe.get("now")),
+            )
+            .unwrap_or(wall);
+            vm2_panel::slot_usage::spawn_seal_claude_account(
+                store.clone(),
+                saved.clone(),
+                seal_now.trunc() as i64,
+            );
         }
         Some((saved, outcome))
     }
 
-    /// `ingestHeaders(accountId, headers)` for the Rust Anthropic dataplane (#4016): merge one
-    /// passive `anthropic-ratelimit-unified-*` snapshot into the hot row under its lock and queue
-    /// it on `QuotaFlusher`. Returns the saved row when any window changed; `None` when the
-    /// account is not loaded or every window was older than what is stored.
     pub fn ingest_passive_headers(
         &self,
         ev: &gateway_upstream::AnthropicQuotaPersistEvent,
         now: f64,
     ) -> Option<Map<String, Value>> {
         let entry = self.slot_lock(&ev.account_id)?;
-        let mut g = entry.lock();
-        if !apply_passive_headers(&mut g.acc, ev, now) {
-            return None;
-        }
-        let saved = g.acc.clone();
-        if let Some(f) = &self.flusher {
-            f.account(saved.clone());
+        let (saved, rolled) = {
+            let mut g = entry.lock();
+            let before_hist = g.acc.get("window_history").cloned();
+            if !apply_passive_headers(&mut g.acc, ev, now) {
+                return None;
+            }
+            let saved = g.acc.clone();
+            if let Some(f) = &self.flusher {
+                f.account(saved.clone());
+            }
+            let rolled =
+                !window::rolled_prev_windows(before_hist.as_ref(), saved.get("window_history"))
+                    .is_empty();
+            (saved, rolled)
+        };
+        if rolled && let Some(store) = &self.store {
+            vm2_panel::slot_usage::spawn_seal_claude_account(
+                store.clone(),
+                saved.clone(),
+                now.trunc() as i64,
+            );
         }
         Some(saved)
     }
 
-    /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
-    /// newer good non-test probe; otherwise `last_probe` (and `unified.last_probe`) becomes
-    /// `{ at, ok, source, error, transport, status }` and the row is queued on `QuotaFlusher`.
     pub fn record_last_probe(&self, id: &str, probe: &Value) -> Option<Map<String, Value>> {
         const TEST_SOURCES: [&str; 4] = [
             "test-chat",

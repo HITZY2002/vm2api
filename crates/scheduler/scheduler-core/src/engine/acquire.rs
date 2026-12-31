@@ -1,5 +1,5 @@
 use super::{
-    CodexTurn, SELECTION_PROBE_LIMIT, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
+    CodexTurn, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
     combine_req_deadline, compute_dynamic_retry_after, remaining_deadline_ms,
 };
 use crate::admission::{self, AdmittedCandidate};
@@ -531,7 +531,10 @@ impl SchedulerEngine {
             req.machine_id.is_some(),
             req.session_id_source.clone(),
         );
-        let mut budget = SelectionProbeBudget::default();
+        let mut budget = SelectionProbeBudget {
+            limit: 1,
+            ..Default::default()
+        };
         let reserve = self.try_reserve_candidate(
             &mut budget,
             &mut explain,
@@ -1881,6 +1884,7 @@ impl SchedulerEngine {
             };
             (current.as_ref(), current.request_pool(pool, req))
         };
+        probe_budget.limit = snap.raw.nodes.len();
         let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
             &req.request_id,
@@ -2059,6 +2063,7 @@ impl SchedulerEngine {
                 );
             }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
+            let own_stick_stood_in = own_stick.as_ref().is_some_and(|s| s.stood_in);
             let parent_key = self.verified_parent(req, cur_pool, now);
             let parent_stick = if own_continuing_node.is_none() && cur_pool.session_sticky_enabled {
                 parent_key.as_ref().and_then(|key| {
@@ -2650,6 +2655,7 @@ impl SchedulerEngine {
                                                     &s_key,
                                                     continuing_node.clone(),
                                                     own_continuing_node.clone(),
+                                                    stick.stood_in,
                                                     true,
                                                     wait_ms,
                                                     req_deadline,
@@ -2712,6 +2718,7 @@ impl SchedulerEngine {
                                                     &s_key,
                                                     continuing_node.clone(),
                                                     own_continuing_node.clone(),
+                                                    stick.stood_in,
                                                     true,
                                                     wait_ms,
                                                     req_deadline,
@@ -3251,6 +3258,7 @@ impl SchedulerEngine {
                         s_key,
                         continuing_node,
                         own_continuing_node,
+                        own_stick_stood_in,
                         preserve_machine_home,
                         machine_home_key: machine_home_node_key,
                         borrow_session_pin,
@@ -3323,6 +3331,7 @@ impl SchedulerEngine {
                         s_key,
                         continuing_node,
                         own_continuing_node,
+                        own_stick_stood_in,
                         preserve_machine_home: is_downgraded
                             || session_gate_overflow_node.is_some(),
                         machine_home_key: None,
@@ -3374,7 +3383,7 @@ impl SchedulerEngine {
                 tracing::info!(
                     request_id = %req.request_id,
                     probed = probe_budget.used(),
-                    limit = SELECTION_PROBE_LIMIT,
+                    limit = probe_budget.limit,
                     "selection probe budget exhausted; remaining candidates count as none this round"
                 );
             }
@@ -3646,6 +3655,7 @@ mod headroom_tests {
     ) -> AdmittedCandidate<'a> {
         AdmittedCandidate {
             node_key: cfg.node_key.clone(),
+            member_index: None,
             node_type: NodeType::GeminiEnv,
             node_id: cfg.node_id.clone(),
             provider: Provider::Google,

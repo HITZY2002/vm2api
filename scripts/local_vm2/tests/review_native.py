@@ -2303,6 +2303,71 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 1)
 
 
+
+class NativeMimicryTests(unittest.TestCase):
+    def _load_boot(self):
+        import importlib.util
+        adapter_dir = Path(slots.__file__).resolve().parent
+        candidates = (adapter_dir / "official" / "start.py", adapter_dir / "native_boot.py")
+        target = next((p for p in candidates if p.is_file()), None)
+        self.assertIsNotNone(target, "missing native_boot.py / official/start.py")
+        spec = importlib.util.spec_from_file_location("vm2_native_boot_test", target)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_deterministic_installation_id_stable_v4_and_unique(self):
+        import uuid
+        boot = self._load_boot()
+        a1 = boot._deterministic_installation_id("23f51ae5e3d7d1579d4b283cb3d1bcdf")
+        a2 = boot._deterministic_installation_id("23f51ae5e3d7d1579d4b283cb3d1bcdf")
+        b = boot._deterministic_installation_id("c88f24f0e3d7d1579d4b283cb3d1bcdf")
+        self.assertEqual(a1, a2)
+        self.assertNotEqual(a1, b)
+        ua = uuid.UUID(a1)
+        self.assertEqual(ua.version, 4)
+        self.assertEqual(ua.variant, uuid.RFC_4122)
+        self.assertEqual(a1, str(ua))
+
+    def test_slot_user_agent_matches_codex_app_server_format(self):
+        boot = self._load_boot()
+        ua_deb = boot._slot_user_agent(
+            'NAME="Debian GNU/Linux"\nVERSION_ID="12"\n',
+            "x86_64",
+            {"TERM": "xterm-256color", "VTE_VERSION": "7800"},
+        )
+        self.assertEqual(ua_deb, "codex_cli_rs/0.179.0 (Debian 12.0.0; x86_64) VTE/7800 (codex_cli_rs; 0.179.0)")
+        self.assertNotIn("GNULinux", ua_deb)
+        ua_ubu = boot._slot_user_agent(
+            'NAME="Ubuntu"\nVERSION_ID="24.04"\n',
+            "x86_64",
+            {"TERM": "xterm-kitty", "KITTY_WINDOW_ID": "1"},
+        )
+        self.assertEqual(ua_ubu, "codex_cli_rs/0.179.0 (Ubuntu 24.4.0; x86_64) kitty (codex_cli_rs; 0.179.0)")
+        ua_kon = boot._slot_user_agent(
+            'NAME="Linux Mint"\nVERSION_ID="22.1"\n',
+            "x86_64",
+            {"TERM": "xterm-256color", "KONSOLE_VERSION": "240803"},
+        )
+        self.assertEqual(ua_kon, "codex_cli_rs/0.179.0 (Linux Mint 22.1.0; x86_64) Konsole/240803 (codex_cli_rs; 0.179.0)")
+        ua_gh = boot._slot_user_agent(
+            'NAME="Debian GNU/Linux"\nVERSION_ID="13"\n',
+            "x86_64",
+            {"TERM": "xterm-256color", "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.1.3"},
+        )
+        self.assertEqual(ua_gh, "codex_cli_rs/0.179.0 (Debian 13.0.0; x86_64) ghostty/1.1.3 (codex_cli_rs; 0.179.0)")
+        self.assertGreaterEqual(len(boot.TERMINAL_PROFILES), 10)
+
+    def test_safe_app_user_agent_validates_and_falls_back(self):
+        boot = self._load_boot()
+        good = "codex_cli_rs/0.179.0 (Debian 12.0.0; x86_64) vscode/1.107.1 (codex_cli_rs; 0.179.0)"
+        self.assertEqual(boot._safe_app_user_agent(good), good)
+        for bad in (None, "", "curl/8.0", "codex_cli_rs/0.179.0 (unknown; x86_64)", "codex_cli_rs/0.179.0 (vm2api; x86_64)", "codex_cli_rs/0.179.0 (x)\n"):
+            fb = boot._safe_app_user_agent(bad)
+            self.assertTrue(fb.startswith("codex_cli_rs/0.179.0 ("))
+            self.assertNotIn("vm2api", fb.lower())
+            self.assertNotIn("unknown", fb.lower())
+
 class Results(unittest.TestResult):
     def __init__(self):
         super().__init__()

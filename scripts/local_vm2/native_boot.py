@@ -6,6 +6,7 @@ import select
 import signal
 import subprocess
 import tempfile
+import uuid
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = """sandbox_mode = "read-only"
@@ -33,8 +34,14 @@ enabled = false
 TERMINAL_PROFILES = (
     {"TERM": "xterm-256color", "VTE_VERSION": "7600"},
     {"TERM": "xterm-256color", "VTE_VERSION": "7800"},
-    {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode", "TERM_PROGRAM_VERSION": "1.99.3"},
-    {"TERM": "xterm-256color", "TERM_PROGRAM": "WezTerm", "TERM_PROGRAM_VERSION": "20240203-110809-5046fc22"},
+    {"TERM": "xterm-256color", "VTE_VERSION": "8000"},
+    {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode", "TERM_PROGRAM_VERSION": "1.106.2"},
+    {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode", "TERM_PROGRAM_VERSION": "1.107.1"},
+    {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode", "TERM_PROGRAM_VERSION": "1.108.0"},
+    {"TERM": "xterm-256color", "TERM_PROGRAM": "WezTerm", "TERM_PROGRAM_VERSION": "20250412-104218-a9b8c7d6"},
+    {"TERM": "xterm-256color", "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.1.3"},
+    {"TERM": "xterm-kitty", "KITTY_WINDOW_ID": "1"},
+    {"TERM": "xterm-256color", "KONSOLE_VERSION": "240803"},
 )
 
 
@@ -51,11 +58,24 @@ def _safe_tz():
     return tz
 
 
-def _terminal_env():
+def _machine_seed():
     try:
-        seed = Path("/etc/machine-id").read_text(encoding="utf-8", errors="ignore").strip() or "0"
+        return Path("/etc/machine-id").read_text(encoding="utf-8", errors="ignore").strip() or "0"
     except OSError:
-        seed = "0"
+        return "0"
+
+
+def _deterministic_installation_id(seed=None):
+    if seed is None:
+        seed = _machine_seed()
+    raw = bytearray(hashlib.sha256(f"codex-installation-id:{seed}".encode("utf-8")).digest()[:16])
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
+
+
+def _terminal_env():
+    seed = _machine_seed()
     idx = hashlib.sha256(seed.encode("utf-8")).digest()[0] % len(TERMINAL_PROFILES)
     return dict(TERMINAL_PROFILES[idx])
 
@@ -69,6 +89,9 @@ def launch(config=CONFIG):
         for name in ("home", "codex", "work"):
             (root / name).mkdir(mode=0o700)
         (root / "codex/config.toml").write_text(config)
+        inst_path = root / "codex/installation_id"
+        inst_path.write_text(_deterministic_installation_id() + "\n", encoding="utf-8")
+        inst_path.chmod(0o600)
         env = dict(
             HOME=str(root / "home"),
             CODEX_HOME=str(root / "codex"),
@@ -77,7 +100,6 @@ def launch(config=CONFIG):
             TZ=_safe_tz(),
             LANG="C.UTF-8",
             LC_ALL="C.UTF-8",
-            NO_COLOR="1",
             RUST_LOG="error,codex_api::sse::responses=trace,tungstenite::protocol=trace,tungstenite::protocol::frame=off",
         )
         env.update(_terminal_env())
@@ -122,32 +144,89 @@ MAX_OP_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_MATERIALIZE_IMAGE_BYTES = 20 * 1024 * 1024
 
 
-def _slot_user_agent():
+def _format_os_semver(ver):
+    parts = [p for p in str(ver or "").strip().split(".") if p]
+    nums = []
+    for p in parts[:3]:
+        if not p.isdigit():
+            return str(ver or "").strip()
+        nums.append(str(int(p)))
+    if not nums:
+        return ""
+    while len(nums) < 3:
+        nums.append("0")
+    return ".".join(nums)
+
+
+def _format_terminal_token(tenv):
+    if tenv.get("TERM_PROGRAM"):
+        prog = tenv["TERM_PROGRAM"]
+        ver = tenv.get("TERM_PROGRAM_VERSION")
+        return f"{prog}/{ver}" if ver else prog
+    if tenv.get("VTE_VERSION"):
+        return f"VTE/{tenv['VTE_VERSION']}"
+    if tenv.get("KONSOLE_VERSION"):
+        return f"Konsole/{tenv['KONSOLE_VERSION']}"
+    if tenv.get("KITTY_WINDOW_ID"):
+        return "kitty"
+    if tenv.get("TERM") == "alacritty":
+        return "Alacritty"
+    return tenv.get("TERM", "xterm-256color")
+
+
+def _parse_os_release_text(text):
+    import re
+    name, ver = "Linux", ""
+    for raw in text.splitlines():
+        if "=" not in raw:
+            continue
+        k, v = raw.split("=", 1)
+        v = v.strip().strip('"').strip("'")
+        if k.strip() == "NAME" and v:
+            if v.endswith(" GNU/Linux"):
+                v = v[:-len(" GNU/Linux")]
+            name = re.sub(r"[^A-Za-z0-9._ -]", "", v).strip() or "Linux"
+        elif k.strip() == "VERSION_ID" and v:
+            ver = _format_os_semver(re.sub(r"[^A-Za-z0-9._-]", "", v).strip())
+    return name, ver
+
+
+def _slot_user_agent(os_release_text=None, arch=None, tenv=None):
     import platform
     import re
     name, ver = "Linux", ""
-    for candidate in ("/usr/lib/os-release", "/etc/os-release"):
-        try:
-            for raw in Path(candidate).read_text(encoding="utf-8", errors="ignore").splitlines():
-                if "=" not in raw:
-                    continue
-                k, v = raw.split("=", 1)
-                v = v.strip().strip('"').strip("'")
-                if k.strip() == "NAME" and v:
-                    name = re.sub(r"[^A-Za-z0-9._ -]", "", v).strip() or "Linux"
-                elif k.strip() == "VERSION_ID" and v:
-                    ver = re.sub(r"[^A-Za-z0-9._-]", "", v).strip()
-            break
-        except OSError:
-            continue
-    os_label = f"{name} {ver}".strip()
-    arch = re.sub(r"[^A-Za-z0-9_.-]", "", platform.machine() or "x86_64") or "x86_64"
-    tenv = _terminal_env()
-    if "TERM_PROGRAM" in tenv:
-        term = f"{tenv['TERM_PROGRAM']}/{tenv.get('TERM_PROGRAM_VERSION', '1.0')}"
+    if os_release_text is not None:
+        name, ver = _parse_os_release_text(os_release_text)
     else:
-        term = tenv.get("TERM", "xterm-256color")
+        for candidate in ("/usr/lib/os-release", "/etc/os-release"):
+            try:
+                name, ver = _parse_os_release_text(
+                    Path(candidate).read_text(encoding="utf-8", errors="ignore")
+                )
+                break
+            except OSError:
+                continue
+    os_label = f"{name} {ver}".strip()
+    if arch is None:
+        arch = platform.machine() or "x86_64"
+    arch = re.sub(r"[^A-Za-z0-9_.-]", "", arch) or "x86_64"
+    term = _format_terminal_token(_terminal_env() if tenv is None else tenv)
     return f"codex_cli_rs/{APP_VERSION} ({os_label}; {arch}) {term} (codex_cli_rs; {APP_VERSION})"
+
+
+def _safe_app_user_agent(raw):
+    if (
+        isinstance(raw, str)
+        and raw
+        and len(raw) <= 256
+        and raw.isascii()
+        and raw.isprintable()
+        and raw.startswith(f"codex_cli_rs/{APP_VERSION} (")
+        and "vm2api" not in raw.lower()
+        and "unknown" not in raw.lower()
+    ):
+        return raw
+    return _slot_user_agent()
 
 
 def _allowed_base_url(raw):
@@ -348,9 +427,7 @@ def run_account_op():
                 body.pop("response_format", None)
         body.pop("stream", None)
 
-    ua = spec.get("user_agent")
-    if not isinstance(ua, str) or not ua.strip() or not ua.isascii() or not ua.isprintable():
-        ua = _slot_user_agent()
+    ua = _safe_app_user_agent(spec.get("user_agent"))
 
     timeout_sec = min(max(float(spec.get("timeout_sec") or 240.0), 5.0), 300.0)
     payload_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

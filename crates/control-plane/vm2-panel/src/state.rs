@@ -37,6 +37,7 @@ pub struct PanelInner {
     pub sessions: SessionService,
     pub two_factor: TwoFactorService,
     pub users: Arc<dyn UserStore>,
+    pub settings: Arc<dyn SettingsStore>,
     pub login_guard: LoginGuard,
     pub rate_limiter: RateLimiter,
     pub lifecycle: Lifecycle,
@@ -337,8 +338,9 @@ impl PanelStateBuilder {
                 cfg.admin.username.clone(),
             )
             .with_prefixes(prefixes),
-            two_factor: TwoFactorService::new(self.settings, db_secret),
+            two_factor: TwoFactorService::new(Arc::clone(&self.settings), db_secret),
             users: self.users,
+            settings: self.settings,
             login_guard: LoginGuard::new(),
             rate_limiter: RateLimiter::new(cfg.rate_capacity, cfg.rate_refill_per_sec, None),
             lifecycle: Lifecycle::new(),

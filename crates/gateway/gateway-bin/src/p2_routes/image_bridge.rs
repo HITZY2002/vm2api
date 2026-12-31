@@ -1,5 +1,3 @@
-//! Remote image URL materialization and Chat/Responses image-model bridge pure helpers.
-
 use crate::proxy::{current_time_ms, localized_error_response};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -22,7 +20,11 @@ fn is_non_inline_remote_image_uri(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+    {
         return false;
     }
     if gateway_ir::is_sediment_uri_str(trimmed) {
@@ -93,8 +95,6 @@ async fn materialize_image_entry(
     Ok(0)
 }
 
-/// Materializes remote `http(s):` image URLs inside `/v1/images/{generations,edits}` request
-/// bodies (`image`, `images`, `mask`), reusing `media_materialize`'s SSRF & 20 MiB guards.
 pub(crate) async fn materialize_images_request_body(
     body: &mut Value,
     opts: &gateway_upstream::RemoteImageMaterializeOptions,
@@ -267,7 +267,6 @@ fn read_image_bridge_user_content(content: Option<&Value>) -> (Vec<String>, Vec<
     (texts, images)
 }
 
-/// 1:1 port of `imagesRequestFromTurn` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
 pub(crate) fn images_request_from_turn(
     proto: WireProtocol,
     body: &Value,
@@ -484,7 +483,6 @@ fn image_bridge_chat_content(
         .join("\n\n")
 }
 
-/// 1:1 port of `imageModelAnswer` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
 pub(crate) fn render_image_model_answer(
     proto: WireProtocol,
     payload: &Value,
@@ -586,7 +584,6 @@ pub(crate) fn render_image_model_answer(
         return Ok(ImageBridgeRendered::Sse(sse));
     }
 
-    // OpenAI Responses rendering
     let items: Vec<Value> =
         rows.iter()
             .map(|row| {
@@ -698,4 +695,14 @@ fn image_bridge_preserves_cache_evidence_without_inventing_hits() {
         assert_eq!(result["cached_tokens"], 20);
         assert_eq!(result["cached_tokens_details"], u["cached_tokens_details"]);
     }
+}
+
+#[test]
+fn image_bridge_uri_utf8_multibyte_does_not_panic() {
+    assert!(!is_non_inline_remote_image_uri("图片地址"));
+    assert!(!is_non_inline_remote_image_uri("data:image/png;base64,abc"));
+    assert!(!is_non_inline_remote_image_uri(
+        "DATA:image/jpeg;base64,abc"
+    ));
+    assert!(is_non_inline_remote_image_uri("https://example.com/a.png"));
 }
