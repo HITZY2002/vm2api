@@ -2697,6 +2697,7 @@ pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
         matches!(
             code.trim().to_ascii_lowercase().as_str(),
             "cooldown_fast_fail"
+                | "gemini_model_quota_exhausted"
                 | "gemini_pool_overloaded"
                 | "gemini_no_account"
                 | "pool_exhausted"
@@ -4835,7 +4836,9 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
     ) -> Result<Option<String>, RiskError> {
-        if input.is_auto_mode_classifier {
+        if input.is_auto_mode_classifier
+            || trailing_user_turn_is_tool_output_or_low_signal(input.inbound_json)
+        {
             return Ok(None);
         }
         let model = input

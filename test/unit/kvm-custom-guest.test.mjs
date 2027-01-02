@@ -213,7 +213,6 @@ unixTest(
     assert.equal(fs.existsSync(slotKey), true, 'ensure_key must generate per-slot id_ed25519 for kin-guest-exec')
     assert.equal(fs.existsSync(slotPub), true, 'ensure_key must generate per-slot id_ed25519.pub')
 
-    // Inspect offline slot-state.ext4 layout when debugfs is installed on the host.
     const dbg = spawnSync('debugfs', ['-R', 'ls -l /home', plan.state_disk], { encoding: 'utf8' })
     if (dbg.status === 0) {
       assert.match(dbg.stdout, /\.claude\b/)
@@ -227,7 +226,6 @@ unixTest(
       assert.equal(authKeys.trim(), fs.readFileSync(slotPub, 'utf8').trim())
     }
 
-    // Second boot with existing slot-state.ext4 must ALSO scrub KIN_AGENT_TOKEN before spawning QEMU/virtiofsd.
     const planReuse = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -266,7 +264,6 @@ unixTest(
     assert.match(plan.socat_kernel.join(' '), /VSOCK-CONNECT:1042:7070/)
     assert.match(plan.socat_agent.join(' '), /VSOCK-CONNECT:1042:7071/)
 
-    // Hardware profile with 16 GiB RAM / 12 vCPU must be clamped to host slot ceiling, dropping its 16 GiB SMBIOS Type 17.
     const bigHw = path.join(tmp, 'big-hardware.json')
     fs.writeFileSync(
       bigHw,
@@ -340,7 +337,6 @@ unixTest('kin-kvm-entry legacy mode stays 100% backward compatible while support
   const plan = runEntryDryRun(tmp, {
     KIN_KVM_MODE: 'legacy',
     KIN_KVM_APPLY_HW_PLAN: '0',
-    // Above the 4096M pruning line the OEM Type 17 DIMMs pass through unchanged.
     KIN_KVM_MEMORY_MB: '8192',
   })
 
@@ -473,9 +469,6 @@ test('Dockerfile, kin-guest-init, and build-custom-debian13-os.sh align with Pha
   assert.match(buildScript, /etc\/resolv\.conf/)
   assert.match(buildScript, /etc\/hosts/)
 
-  // Stage a synthetic EROFS rootfs containing kin-guest-init + kin-slot-agent + kin-kernel-relay + sshd_config.kin
-  // + /usr/local/bin/{claude,kin-oauth-auth} symlinks + managed-settings.json + /etc/hosts placeholder
-  // and verify tools/os-image/verify-os-image-secrets.mjs passes with 0 violations.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-erofs-secret-gate-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const rootfs = path.join(tmp, 'rootfs')
@@ -522,7 +515,6 @@ unixTest(
     fs.mkdirSync(fakeBin, { recursive: true })
     fs.writeFileSync(path.join(runKin, 'kernel.json'), '{"rev":1}\n')
 
-    // Pass-through setpriv shim so unprivileged test can run supervise_crag_once directly under /bin/sh.
     const fakeSetpriv = path.join(fakeBin, 'setpriv')
     fs.writeFileSync(
       fakeSetpriv,
@@ -532,7 +524,6 @@ unixTest(
     const stubCrag = path.join(cragDir, 'crag-v2')
     fs.writeFileSync(stubCrag, '#!/bin/sh\ntrap "exit 0" TERM\nwhile :; do sleep 1; done\n', { mode: 0o755 })
 
-    // Extract function definitions from kin-guest-init (everything before trap/main execution).
     const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
     const markerIdx = initSrc.indexOf('\ntrap shutdown_guest ')
     assert.ok(markerIdx > 0, 'kin-guest-init missing main trap marker')
@@ -599,7 +590,6 @@ unixTest(
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-state-expand-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
-    // 1. Seed a legacy 32 MiB slot-state.ext4 via KIN_KVM_STATE_MB=32.
     const boot32 = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -623,7 +613,6 @@ unixTest(
     )
     assert.equal(writeCred.status, 0, `debugfs write failed:\n${writeCred.stderr}`)
 
-    // 2. Boot with default 1 GiB (KIN_KVM_DISK_GB=1, KIN_KVM_STATE_MB unset) -> auto-expands 32 MiB -> 1 GiB.
     const boot1g = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -642,7 +631,6 @@ unixTest(
     const fsck1g = spawnSync('e2fsck', ['-fn', boot1g.state_disk], { encoding: 'utf8', env: envPath })
     assert.equal(fsck1g.status, 0, `e2fsck -fn after 1G expand failed:\n${fsck1g.stdout}\n${fsck1g.stderr}`)
 
-    // 3. Boot with 2 GiB (max tier) -> auto-expands 1 GiB -> 2 GiB and preserves credentials.
     const boot2g = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -661,7 +649,6 @@ unixTest(
     const fsck2g = spawnSync('e2fsck', ['-fn', boot2g.state_disk], { encoding: 'utf8', env: envPath })
     assert.equal(fsck2g.status, 0, `e2fsck -fn after 2G expand failed:\n${fsck2g.stdout}\n${fsck2g.stderr}`)
 
-    // 4. Boot with smaller target (1 GiB) -> never shrinks existing 2 GiB state disk.
     const bootNoShrink = runEntryDryRun(tmp, {
       KIN_KVM_MODE: 'custom-erofs',
       KIN_KVM_STORE_MODE: 'auto',
@@ -724,9 +711,9 @@ unixTest('state disk boot retries a marked resize without truncating and blocks 
 })
 
 unixTest(
-  'retired macOS persona: kin-kvm-entry scrubs leftover state disk files and kin-guest-init never mounts persona paths',
+  'OS-aligned macOS persona: Linux scrubs leftover state disk files, macOS syncs persona tree, and kin-guest-init gates UTS to Linux',
   (t) => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-persona-scrub-'))
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-persona-sync-'))
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
     const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
     const realDbg = execFileSync('/bin/sh', ['-c', 'command -v debugfs'], { encoding: 'utf8', env: envPath }).trim()
@@ -734,7 +721,6 @@ unixTest(
     const img = path.join(tmp, 'slot-state.ext4')
     execFileSync('mke2fs', ['-q', '-F', '-t', 'ext4', img, '16M'], { env: envPath, stdio: 'ignore' })
 
-    // Seed leftover macOS persona artifacts on an existing reused state.img.
     const seedFile = path.join(tmp, 'seed')
     fs.writeFileSync(seedFile, '{"macos_product_version":"15.8.2"}\n')
     const cmds = path.join(tmp, 'cmds')
@@ -755,8 +741,11 @@ unixTest(
     const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
     const functions = [
       'debugfs_path_exists',
+      'debugfs_ensure_dir',
+      'debugfs_replace_file',
       'debugfs_list_dir',
       'debugfs_prune_files',
+      'debugfs_verify_dir_manifest',
       'debugfs_remove_file',
       'sync_state_ext4_macos_persona',
     ]
@@ -768,11 +757,17 @@ unixTest(
       .join('\n')
 
     const fp = path.join(tmp, 'fingerprint')
-    fs.mkdirSync(fp, { recursive: true })
-    // Even if a stale macos_persona.json remains on the host, boot scrubs state.img instead of syncing it.
-    fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+    fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona'), { recursive: true })
+    fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}\n')
+    fs.writeFileSync(path.join(fp, 'SystemVersion.plist'), '<plist/>\n')
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'sw_vers'), '#!/bin/sh\necho 15.8.2\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'bin', 'ioreg'), '#!/bin/sh\necho IOPlatformUUID\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'kin-persona', 'persona_volume.py'), '# lib\n')
+
     const syncDir = fs.mkdtempSync(path.join(tmp, 'sync-'))
-    const r = spawnSync(
+    // 1. Linux slot scrubs leftover macOS persona files from state.img.
+    const rLinux = spawnSync(
       'bash',
       [
         '-eu',
@@ -781,10 +776,17 @@ unixTest(
       ],
       {
         encoding: 'utf8',
-        env: { ...envPath, REAL_DBG: realDbg, SYNC_DIR: syncDir, STATE_IMG: img, KIN_KVM_FINGERPRINT_DIR: fp },
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: img,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'linux',
+        },
       },
     )
-    assert.equal(r.status, 0, r.stderr)
+    assert.equal(rLinux.status, 0, rLinux.stderr)
     const exists = (p) =>
       /^Inode:\s+\d+/m.test(
         execFileSync(realDbg, ['-R', `stat ${p}`, img], {
@@ -809,7 +811,31 @@ unixTest(
     assert.deepEqual(ls('/persona-bin'), [])
     assert.deepEqual(ls('/persona-lib'), [])
 
-    // Fail closed when debugfs cannot inspect /persona-bin on a corrupt disk.
+    const rMac = spawnSync(
+      'bash',
+      [
+        '-eu',
+        '-c',
+        `${functions}\ndie() { echo "FATAL: $*" >&2; exit 1; }\nlog() { :; }\nsync_state_ext4_macos_persona "$REAL_DBG" "$SYNC_DIR"`,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: img,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'macos',
+        },
+      },
+    )
+    assert.equal(rMac.status, 0, rMac.stderr)
+    assert.equal(exists('/etc-override/macos_persona.json'), true)
+    assert.equal(exists('/etc-override/SystemVersion.plist'), true)
+    assert.deepEqual(ls('/persona-bin'), ['ioreg', 'sw_vers'])
+    assert.deepEqual(ls('/persona-lib'), ['persona_volume.py'])
+
     const garbage = path.join(tmp, 'garbage.ext4')
     fs.writeFileSync(garbage, Buffer.alloc(64 * 1024, 0x5a))
     const bad = spawnSync(
@@ -821,17 +847,60 @@ unixTest(
       ],
       {
         encoding: 'utf8',
-        env: { ...envPath, REAL_DBG: realDbg, SYNC_DIR: syncDir, STATE_IMG: garbage, KIN_KVM_FINGERPRINT_DIR: fp },
+        env: {
+          ...envPath,
+          REAL_DBG: realDbg,
+          SYNC_DIR: syncDir,
+          STATE_IMG: garbage,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          KIN_TARGET_GUEST_OS: 'linux',
+        },
       },
     )
     assert.notEqual(bad.status, 0)
     assert.match(bad.stderr, /debugfs ls \/persona-bin failed/)
 
-    // kin-guest-init has no macOS persona projection or /Users / /Library / /System mounts.
     const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
-    assert.doesNotMatch(initSrc, /apply_macos_persona|PERSONA_PATH|kin-persona|macos_persona/)
+    assert.match(initSrc, /apply_macos_persona/)
+    assert.match(initSrc, /\/usr\/sbin\/ioreg/)
+    assert.match(initSrc, /KIN_TARGET_GUEST_OS:-linux.*=.*linux/)
   },
 )
+
+unixTest('load-hw-plan.sh substitutes sibling smbios-type3.bin for type=3 and rejects file= in args', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-smbios-type3-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const binPath = path.join(tmp, 'smbios-type3.bin')
+  fs.writeFileSync(binPath, Buffer.from([3, 21, 0, 3, 1, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0, 0]))
+  const goodArgs = path.join(tmp, 'good.args')
+  fs.writeFileSync(goodArgs, SAMPLE_SMBIOS_ARGS)
+  const badArgs = path.join(tmp, 'bad.args')
+  fs.writeFileSync(badArgs, ['-uuid', SAMPLE_UUID, '-smbios', 'file=../etc/passwd', ''].join('\n'))
+
+  const out = execFileSync(
+    '/bin/bash',
+    [
+      '-ceu',
+      `
+      source "$1"
+      load_smbios_args "$2"
+      printf '%s\\n' "\${FP_SMBIOS[@]}"
+      if load_smbios_args "$3" 2>/dev/null; then
+        echo "expected file= in args to be rejected" >&2
+        exit 1
+      fi
+      `,
+      '--',
+      LOAD_HW_PLAN,
+      goodArgs,
+      badArgs,
+    ],
+    { encoding: 'utf8' },
+  )
+  const realBinPath = fs.realpathSync(binPath)
+  assert.match(out, new RegExp(`file=${realBinPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.doesNotMatch(out, /^type=3,/m)
+})
 
 unixTest('kin-guest-init configure_locale keeps only a compiled KIN_LANG and pins LC_ALL to it', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-locale-'))
@@ -844,7 +913,6 @@ unixTest('kin-guest-init configure_locale keeps only a compiled KIN_LANG and pin
       return match[0]
     })
     .join('\n')
-  // A guest whose `locale -a` lists only C, C.utf8, POSIX and en_US.utf8.
   const bin = path.join(tmp, 'bin')
   fs.mkdirSync(bin)
   fs.writeFileSync(path.join(bin, 'locale'), '#!/bin/sh\nprintf "C\\nC.utf8\\nPOSIX\\nen_US.utf8\\n"\n', {

@@ -1187,7 +1187,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             s.load_topology_cluster_node_ids(),
         );
         PgTopologyReads {
-            openai_degraded_res: openai_degraded_res.map_err(|e| e.to_string()),
+            openai_degraded_res: openai_degraded_res.map(|opt| opt.map(|t| t.degraded)).map_err(|e| e.to_string()),
             pools_res: pools_res.map_err(|e| e.to_string()),
             accounts_res: accounts_res.map_err(|e| e.to_string()),
             endpoints_res: endpoints_res.map_err(|e| e.to_string()),
@@ -2173,6 +2173,7 @@ impl RustTopologyController {
 
         let input = TopologyInput {
             vms,
+            openai_recovery_warmup: Default::default(),
             codex_runtime,
             live_reset_7d_ms,
             api_endpoints,
@@ -8466,7 +8467,7 @@ mod tests {
                 store.plugins().upsert_slot_state(&state).await.map_err(|e| e.to_string())?
                     .publish(store.cache().as_ref());
                 let loaded = gw.scheduler_store.load_topology_openai_degraded().await.map_err(|e| e.to_string())?;
-                if loaded.as_ref().and_then(|m| m.get(&record.vm_id)) != Some(&restricted)
+                if loaded.as_ref().and_then(|m| m.degraded.get(&record.vm_id)) != Some(&restricted)
                     || !ctrl.sync_topology("resync_wake").await || tier() != Some((1, Some(true))) {
                     return Err("plugin verdict lost during topology reload".into());
                 }
@@ -8483,7 +8484,7 @@ mod tests {
             crate::cp_wire::plugins::commit_degraded_decision(&store, &recovered, Some(&current), &update).await?;
             if published.get() != Some(&("vm-codex-pg18".into(), false))
                 || gw.scheduler_store.load_topology_openai_degraded().await
-                    .map_err(|e| e.to_string())? != Some(std::collections::HashMap::new())
+                    .map_err(|e| e.to_string())?.map(|t| t.degraded) != Some(std::collections::HashMap::new())
             {
                 return Err("explicit plugin recovery must commit and push recovery immediately".into());
             }

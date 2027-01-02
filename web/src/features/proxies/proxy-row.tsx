@@ -1,8 +1,13 @@
-import { type ComponentProps, type ReactNode, useRef, useState } from 'react'
+import {
+  type ComponentProps,
+  type ReactNode,
+  memo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from '@tanstack/react-router'
 import type { ProxyPoolRow } from '@/types/panel-proxy'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
-// 与 vendor-icons.tsx 同一套深导入：Mono 版是 currentColor，能压在品牌色底上。
 import AnthropicMark from '@lobehub/icons/es/Anthropic/components/Mono'
 import {
   Activity,
@@ -20,6 +25,7 @@ import {
 } from 'lucide-react'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -39,7 +45,11 @@ import { geminiSeatsOf, type GeminiSeats } from '../import/gemini-operations'
 import { anthropicBadgeView } from './proxy-anthropic'
 import { codexIds } from './proxy-batch-model'
 import { ProxyBindPicker } from './proxy-bind-picker'
-import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
+import {
+  canBindGemini,
+  geminiReferences,
+  proxyTakesGemini,
+} from './proxy-gemini-seats'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
 import {
@@ -47,13 +57,14 @@ import {
   localProxyExitText,
   localProxyFitsNode,
   localProxyProbeText,
-  proxyBindLimit,
   proxyBindable,
   proxyBoundIds,
   proxyHealthKey,
   proxyHostText,
   proxyIsInvalid,
   proxyIsLocal,
+  vmSeatsOf,
+  vmUsedSeats,
 } from './proxy-sort'
 import {
   proxyFieldClass,
@@ -63,7 +74,13 @@ import {
 } from './proxy-tone'
 import { VM_DRAG_TYPE, VmChip } from './vm-chip'
 
-/** 测通 / 测 Anthropic / 测地理 / 启停 / 绑定只有管理员能调；不给对应回调就不显示入口。 */
+function canBindSlot(proxy: ProxyPoolRow, vm: Vm) {
+  return (
+    localProxyFitsNode(proxy, vm.node_id ?? null) &&
+    proxyBindable(proxy, isCodexVm(vm) ? 'codex' : 'claude')
+  )
+}
+
 export type ProxyRowActions = {
   onProbe?: (id: string) => void
   onAnthropicProbe?: (id: string) => void
@@ -77,32 +94,21 @@ export type ProxyRowActions = {
   onVmDragChange: (vmId: string) => void
 }
 
-/** 各类进行中的请求落在哪一行，用于行内转圈而不是整表禁用。 */
 export type ProxyRowPending = {
   probe: string
   anthropic: string
   geo: string
   copy: string
   toggle: string
-  /** 绑定 / 解绑会重载槽位，进行中时全表的绑定入口一起锁住，避免同一槽位并发换绑。 */
   binding: boolean
 }
 
-/**
- * 表头与每一行共用的列模板。列表容器宽于 `@3xl` 才对齐成表格；更窄时行退回
- * 两行的卡片排布，表头隐藏、改用工具条里的排序下拉。
- * Anthropic 列在 `@3xl`–`@5xl` 之间只留 36px 放图标（含偏慢三角）（读数在悬停提示与 aria-label 里），
- * 宽于 `@5xl` 才放开 80px 显示读数；徽章文字的显隐用 `ANTHROPIC_TEXT_CLS` 与之对齐。
- * 表头和每一行是各自独立的网格：最后的操作列必须是定宽（行里是测通 + 菜单两个 28px 按钮），
- * 写成 `auto` 时表头那格是 0 宽、行里约 56px，fr 列分到的宽度不同，整行内容就比表头往左错开。
- */
 export const PROXY_ROW_GRID =
   '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_210px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_210px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 export const PROXY_ROW_GRID_SELECT =
   '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_210px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_210px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
-/** 行内最多铺几片槽位，再多折成「+N」，展开后看全。 */
 const INLINE_CHIPS = 2
 
 function blockedReasonText(proxy: VmProxySnap): string {
@@ -148,11 +154,7 @@ function TooltipActionButton({
   )
 }
 
-/**
- * 一条代理一行：只放找节点时要扫的东西（名称、地区、状态、延迟、槽位绑定、绑了谁），
- * 单行约 40px。地址细节、错误、地理全文、全部操作在点名称展开的详情里。
- */
-export function ProxyRow({
+export const ProxyRow = memo(function ProxyRow({
   gemini,
   proxy,
   vms,
@@ -165,7 +167,9 @@ export function ProxyRow({
   actions,
   selected,
   onToggleSelect,
-  deferRender = false,
+  rowRef,
+  dataIndex,
+  rowIndex,
 }: {
   proxy: ProxyPoolRow
   vms: Vm[]
@@ -173,14 +177,15 @@ export function ProxyRow({
   ownerOf: Map<string, VmProxySnap>
   poolLimit: number
   hover: ProxyHover
-  /** 正在被拖动的槽位 id，空串表示没有拖动。 */
   dragVm: string
   pending: ProxyRowPending
   actions: ProxyRowActions
   selected?: boolean
   onToggleSelect?: (id: string, shiftKey?: boolean) => void
   gemini?: GeminiSeats | null
-  deferRender?: boolean
+  rowRef?: (el: HTMLLIElement | null) => void
+  dataIndex?: number
+  rowIndex?: number
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -190,23 +195,26 @@ export function ProxyRow({
   const ids = proxyBoundIds(proxy)
   const codex = proxy.bound_codex_count ?? codexIds(proxy, vmById).size
   const claude = proxy.bound_claude_count ?? Math.max(0, ids.length - codex)
-  const env = gemini && geminiSeatsOf(id, gemini)
-  const limit = proxyBindLimit(proxy, poolLimit)
+  const env = geminiSeatsOf(proxy, gemini)
+  const { used, limit, free: remaining } = vmSeatsOf(proxy, poolLimit)
   const health = proxyHealthKey(proxy)
   const dead = proxyIsInvalid(proxy) && !proxy.blocked_reason
   const local = proxyIsLocal(proxy)
   const bindable = proxyBindable(proxy)
-  const free = Math.max(0, limit - ids.length)
+  const free = remaining ?? 0
+  const dragTarget = vmById.get(dragVm)
+  const vmReason =
+    !local && !bindable ? proxy.eligibility?.claude?.reason : null
+  const geminiReason =
+    local || gemini === undefined ? null : proxy.eligibility?.gemini?.reason
   const error =
     proxy.last_error && !proxy.blocked_reason ? proxy.last_error : ''
-  // 本地代理只接它所在 VPS 上的槽位。
   const accepts =
     !!onBind &&
-    !!dragVm &&
-    bindable &&
+    !!dragTarget &&
+    canBindSlot(proxy, dragTarget) &&
     free > 0 &&
     !ids.includes(dragVm) &&
-    localProxyFitsNode(proxy, vmById.get(dragVm)?.node_id ?? null) &&
     !pending.binding
   const alreadyHere = !!dragVm && ids.includes(dragVm)
   const detailId = `proxy-detail-${id}`
@@ -225,8 +233,10 @@ export function ProxyRow({
 
   return (
     <li
+      ref={rowRef}
       id={`proxy-row-${id}`}
       role='none'
+      data-index={dataIndex}
       data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
@@ -243,15 +253,14 @@ export function ProxyRow({
       }}
       onDrop={(e) => {
         setOver(false)
+        actions.onVmDragChange('')
         const vmId = e.dataTransfer.getData(VM_DRAG_TYPE)
-        if (!accepts || !vmId || !onBind) return
+        if (!accepts || vmId !== dragVm || !onBind) return
         e.preventDefault()
         onBind(id, vmId)
       }}
       className={cn(
         'scroll-mt-24 transition-[background-color,opacity,box-shadow] duration-200',
-        deferRender &&
-          '[contain-intrinsic-size:auto_48px] [content-visibility:auto]',
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
@@ -267,6 +276,7 @@ export function ProxyRow({
     >
       <div
         role='row'
+        aria-rowindex={rowIndex}
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 pointer-coarse:min-h-12 pointer-coarse:py-2.5',
           selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
@@ -385,28 +395,38 @@ export function ProxyRow({
             Claude <b>{claude}</b> · Codex <b>{codex}</b>
           </span>
           <span
-            aria-label={`Claude 和 Codex 共用 ${ids.length} / ${limit}`}
+            aria-label={`Claude 和 Codex 共用 ${used ?? '名额未知'} / ${limit}`}
             className='text-end whitespace-nowrap text-muted-foreground'
           >
-            {ids.length}/{limit} · {bindable ? `余 ${free}` : '不可绑'}
+            {used == null
+              ? '名额未知'
+              : `${used}/${limit} · ${vmReason || (bindable ? `余 ${free}` : '不可绑')}`}
           </span>
           <span>
             Gemini{' '}
-            {env && (proxyTakesGemini(proxy) || env.used > 0) ? (
+            {env?.used != null && (proxyTakesGemini(proxy) || env.used > 0) ? (
               <b>{env.used}</b>
             ) : null}
           </span>
-          <span className='text-end whitespace-nowrap text-muted-foreground'>
-            {!proxyTakesGemini(proxy)
+          <span
+            className='truncate text-end text-muted-foreground'
+            title={geminiReason || undefined}
+          >
+            {local
               ? '不支持'
-              : !env
-                ? '占用未知'
-                : `${env.used}/${env.limit} · ${bindable && proxy.status !== 'fail' ? `余 ${env.free}` : '不可绑'}`}
+              : env?.used === null
+                ? gemini === undefined
+                  ? '未安装'
+                  : '名额未知'
+                : geminiReason ||
+                  (!proxyTakesGemini(proxy)
+                    ? '不支持'
+                    : !env
+                      ? '占用未知'
+                      : `${env.used}/${env.limit} · ${canBindGemini(proxy) ? `余 ${env.free}` : '不可绑'}`)}
           </span>
         </div>
 
-        {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。
-            手机上不铺槽位，绑了谁和绑定入口都在展开的详情里。 */}
         <div
           role='cell'
           className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1.5 max-md:hidden @3xl/plist:min-w-0 pointer-coarse:gap-5 pointer-coarse:pe-2'
@@ -451,7 +471,7 @@ export function ProxyRow({
           ) : onBind && bindable && free > 0 ? (
             <ProxyBindPicker
               compact
-              vms={vms}
+              vms={vms.filter((v) => canBindSlot(proxy, v))}
               boundHere={ids}
               ownerOf={ownerOf}
               free={free}
@@ -460,7 +480,14 @@ export function ProxyRow({
             />
           ) : !ids.length ? (
             <span className='truncate text-xs text-muted-foreground'>
-              {!bindable ? (health === 'off' ? '已禁用' : '已失效') : '无空位'}
+              {vmReason ||
+                (used === null
+                  ? '名额未知'
+                  : !bindable
+                    ? health === 'off'
+                      ? '已禁用'
+                      : '已失效'
+                    : '无空位')}
             </span>
           ) : null}
         </div>
@@ -521,7 +548,7 @@ export function ProxyRow({
       ) : null}
     </li>
   )
-}
+})
 
 function ProxyMenuItems({
   proxy,
@@ -655,10 +682,6 @@ function RowMenu({
   )
 }
 
-/**
- * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 槽位绑定读数。
- * 导出只为让测试在不点开行的情况下直接渲染它。
- */
 export function ProxyDetail({
   id,
   proxy,
@@ -676,7 +699,7 @@ export function ProxyDetail({
   actions,
 }: {
   id: string
-  proxy: VmProxySnap
+  proxy: ProxyPoolRow
   gemini?: GeminiSeats | null
   vms: Vm[]
   vmById: Map<string, Vm>
@@ -691,15 +714,13 @@ export function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
+  const reason = !local && !bindable ? proxy.eligibility?.claude?.reason : null
   const environments = geminiReferences(pxId, gemini)
   const inactive = new Set(gemini?.inactive.get(pxId))
   const { onBind, onUnbind, onGeo, onAnthropicProbe } = actions
   const geo = proxy.geo
   const anthropic = anthropicBadgeView(proxy)
-  // 本地代理一台 VPS 一条：绑定入口只列这台机器上的槽位。
-  const pickable = local
-    ? vms.filter((vm) => localProxyFitsNode(proxy, vm.node_id ?? null))
-    : vms
+  const pickable = vms.filter((v) => canBindSlot(proxy, v))
   const chip = (vmId: string) => (
     <VmChip
       key={vmId}
@@ -825,11 +846,14 @@ export function ProxyDetail({
               />
             ) : (
               <p className='text-muted-foreground'>
-                {!bindable
-                  ? proxyHealthKey(proxy) === 'off'
-                    ? '已禁用，不接新槽位'
-                    : '已失效，不接新槽位'
-                  : '已满，不接新槽位；把槽位拖到别的代理行可以换绑'}
+                {reason ||
+                  (vmUsedSeats(proxy) === null
+                    ? '名额未知'
+                    : !bindable
+                      ? proxyHealthKey(proxy) === 'off'
+                        ? '已禁用，不接新槽位'
+                        : '已失效，不接新槽位'
+                      : '已满，不接新槽位；把槽位拖到别的代理行可以换绑')}
               </p>
             )}
           </div>
@@ -944,7 +968,6 @@ function DetailField({
   )
 }
 
-/** 地区：国家代码 · 城市，一行。时区、ISP 在悬停提示和展开详情里。 */
 export function GeoText({
   proxy,
   local = false,
@@ -981,10 +1004,8 @@ export function GeoText({
   )
 }
 
-/** 与 PROXY_ROW_GRID 的 36px / 80px 两档对齐：表格排布且容器不足 `@5xl` 时只留图标。 */
 export const ANTHROPIC_TEXT_CLS = '@3xl/plist:@max-5xl/plist:sr-only'
 
-/** 只有被策略屏蔽的行（如 IPv6 已关闭）不能检测；节点本机行经节点出口照常检测。 */
 function anthropicCheckable(proxy: VmProxySnap): boolean {
   return !proxy.blocked_reason
 }
@@ -996,11 +1017,6 @@ const ANTHROPIC_TONE = {
   unsupported: 'bg-muted/60 text-muted-foreground',
 } as const
 
-/**
- * 到 api.anthropic.com 的检测结果：Anthropic 图标 + 延迟。纯信息，和左边那个
- * 「到代理本身」的延迟分开看。四种状态靠文字区分（—、NNms、失败），不只靠颜色；
- * 偏慢另加三角标记。检测中保留上一次的读数，把图标换成转圈。
- */
 function AnthropicBadge({
   proxy,
   pending,
@@ -1036,11 +1052,6 @@ function AnthropicBadge({
   )
 }
 
-/**
- * 表头里的 Anthropic 单元格。窄档（36px）只留图标，文字降级为读屏专用；
- * 但 `sr-only` 是绝对定位，直接挂在网格子项上会让这个单元格退出网格流，
- * 后面的表头整体左移一格。所以外层始终是占位的网格子项，只降级里面的文字。
- */
 export function AnthropicHeader({ label }: { label: string }) {
   return (
     <span data-anthropic-head className='inline-flex items-center'>

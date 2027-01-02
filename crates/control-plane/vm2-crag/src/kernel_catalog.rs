@@ -1,12 +1,3 @@
-//! Kernel package catalogue (P8): `describeKernelCatalog` (admin/kernel-catalog.mjs:661-739) with
-//! `publicProduct` (:613), `selectedReleaseInfo` (:645), `releaseInfo` (:606), `elfFile` (:595),
-//! `verifiedPackage` (:571), `releasePayload` (:1208), `cragReleasePin` (:1220), `geminiReleasePin`
-//! (:1234), and the wrap-cli payload locations it reads (`wrapCliTemplateDir` :1732,
-//! `describeKernelPayload` :1816, `configuredKernelPath` :1783, `hasCustomKernelOverride` :1776).
-//! The table of pinned CRAG releases (`CRAG_PINNED_RELEASES`) is generated from the Node array.
-//!
-//! Read-only: this module never writes the cache (pull / select / install stay with the installer).
-
 use crate::package::{DigestCache, PackageEnv, VerifyOpts, verify_crag_v2_tree};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +5,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// One entry of `CRAG_PINNED_RELEASES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedRelease {
     pub tag: &'static str,
@@ -24,12 +14,29 @@ pub struct PinnedRelease {
     pub sha256: &'static str,
 }
 
-/// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
+    PinnedRelease {
+        tag: "payload-2027.01.02-crag-6.0.50",
+        label: Some(
+            "6.0.50（推荐）保留调用方指定的思考展示方式，未指定时遵循面板设置（建议先升级网关至 2.0.298，绑定 CC 2.1.354）",
+        ),
+        size: 174717983,
+        manifest_sha256: "19c4c1da2f2a691aa3143a451a12dc0bf48763478764943673b041fe5d72a5ab",
+        sha256: "16fa68b30358f69e66ee802a1bbe20bbc343166c91e17b05a90310f532e113fd",
+    },
+    PinnedRelease {
+        tag: "payload-2027.01.01-crag-6.0.49",
+        label: Some(
+            "6.0.49 对齐三系统 OS 环境特征（os.cpus/platform/release/路径/User-Agent 与 1P 遥测），支持 slot-machine-profile SSOT 与合成/用户真机库（需配套升级网关，绑定 CC 2.1.354）",
+        ),
+        size: 174716533,
+        manifest_sha256: "5bf3abfdbda4fc8d899964db72ed4e982cdd81cee54f11628ae186a4b7565d3a",
+        sha256: "7f1f33df628be9edb1157aa5365c454d36b8da2a4dba3ca2525df1df99f2d7f7",
+    },
     PinnedRelease {
         tag: "payload-2026.12.28-crag-6.0.48",
         label: Some(
-            "6.0.48（推荐）对齐交互式 1P 遥测与一方副端点放行、修复 tools/sandy-plover 与统一 OAuth 传输栈（需配套升级网关，绑定 CC 2.1.354）",
+            "6.0.48 对齐交互式 1P 遥测与一方副端点放行、修复 tools/sandy-plover 与统一 OAuth 传输栈（需配套升级网关，绑定 CC 2.1.354）",
         ),
         size: 174679119,
         manifest_sha256: "8301f456db98b67f46be9723ff1ab9cc870c8396a5a62d7c029f34e33d14308e",
@@ -786,13 +793,10 @@ pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     },
 ];
 
-/// Paths and env the catalogue reads.
 #[derive(Clone, Debug)]
 pub struct CatalogEnv {
     pub package: PackageEnv,
-    /// `KIN_WRAP_CLI_ROOT`.
     pub wrap_cli_root: String,
-    /// `KIN_KERNEL_BIN`.
     pub kernel_bin: String,
 }
 
@@ -804,7 +808,6 @@ fn is_file(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.is_file())
 }
 
-/// `jsonFile(file, max)`: lstat regular file ≤ max, JSON.
 fn json_file(file: &Path, max: u64) -> Option<Value> {
     let st = fs::symlink_metadata(file).ok()?;
     if !st.is_file() || st.len() > max {
@@ -813,7 +816,6 @@ fn json_file(file: &Path, max: u64) -> Option<Value> {
     crate::js::parse(&fs::read_to_string(file).ok()?)
 }
 
-/// `isReleaseTag(value)`: `/^v\d+\.\d+\.\d+$/` (trimmed).
 pub fn is_release_tag(v: &str) -> bool {
     let t = trim(v);
     t.strip_prefix('v').is_some_and(|r| {
@@ -840,7 +842,6 @@ fn semver3(v: &str) -> bool {
             .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `isCragPayloadTag(tag)`.
 pub fn is_crag_payload_tag(tag: &str) -> bool {
     let Some(rest) = tag.strip_prefix("payload-") else {
         return false;
@@ -854,7 +855,6 @@ pub fn is_crag_payload_tag(tag: &str) -> bool {
     semver3(v.strip_suffix("-legacy").unwrap_or(v))
 }
 
-/// `geminiPayloadVersion(tag)` (`''` when not a Gemini payload tag).
 pub fn gemini_payload_version(tag: &str) -> String {
     let Some(rest) = tag.strip_prefix("payload-") else {
         return String::new();
@@ -877,7 +877,6 @@ pub fn gemini_payload_version(tag: &str) -> String {
     }
 }
 
-/// The catalogue cannot read its cache selection (`kernel_cache_invalid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheInvalid;
 
@@ -886,7 +885,6 @@ impl CatalogEnv {
         &self.package.project_root
     }
 
-    /// `releasePayload(projectRoot)`: `deploy/payload.json` (missing → `None`; unreadable → `Err`).
     fn release_payload(&self) -> Result<Option<Value>, CacheInvalid> {
         let f = self.root().join("deploy/payload.json");
         match fs::symlink_metadata(&f) {
@@ -896,7 +894,6 @@ impl CatalogEnv {
         }
     }
 
-    /// `cragReleasePin(projectRoot)`.
     pub fn crag_release_pin(&self) -> Value {
         let Ok(doc) = self.release_payload() else {
             return Value::Null;
@@ -923,7 +920,6 @@ impl CatalogEnv {
         Value::Object(o)
     }
 
-    /// `geminiReleasePin(projectRoot)`.
     pub fn gemini_release_pin(&self) -> Value {
         let Ok(doc) = self.release_payload() else {
             return Value::Null;
@@ -943,7 +939,6 @@ impl CatalogEnv {
         json!({ "tag": tag, "version": version })
     }
 
-    /// `hasCustomKernelOverride(projectRoot)`.
     fn has_custom_kernel_override(&self) -> bool {
         let k = trim(&self.kernel_bin);
         !k.is_empty()
@@ -951,7 +946,6 @@ impl CatalogEnv {
                 != crate::fsx::resolve(&self.root().join("bin").join("kin-kernel"))
     }
 
-    /// `cachedPackageRoot(<root>/share/wrap-cli-releases, 'amd64')`.
     fn wrap_cached(&self) -> Result<Option<PathBuf>, CacheInvalid> {
         crate::package::cached_package_root_pub(
             &self.root().join("share/wrap-cli-releases"),
@@ -960,7 +954,6 @@ impl CatalogEnv {
         .map_err(|_| CacheInvalid)
     }
 
-    /// `wrapCliTemplateDir(projectRoot)` (`Err` = `kernel_cache_invalid`).
     pub fn wrap_cli_template_dir(&self) -> Result<PathBuf, CacheInvalid> {
         let env = trim(&self.wrap_cli_root);
         if !env.is_empty() {
@@ -975,7 +968,6 @@ impl CatalogEnv {
         Ok(self.root().join("share").join("wrap-cli"))
     }
 
-    /// `configuredKernelPath(projectRoot)`.
     fn configured_kernel_path(&self) -> Result<Option<PathBuf>, CacheInvalid> {
         if !self.has_custom_kernel_override() && trim(&self.wrap_cli_root).is_empty() {
             if let Some(c) = self.wrap_cached()? {
@@ -993,7 +985,6 @@ impl CatalogEnv {
         Ok(is_file(&bundled).then_some(bundled))
     }
 
-    /// `describeKernelPayload(projectRoot).path`.
     fn kernel_payload_path(&self, dir: &Path) -> Result<Option<PathBuf>, CacheInvalid> {
         if let Some(c) = self.configured_kernel_path()? {
             return Ok(Some(c));
@@ -1007,7 +998,6 @@ impl CatalogEnv {
         Ok(None)
     }
 
-    /// `selectedReleaseInfo(projectRoot, 'crag', root, arch)`.
     fn selected_release_info(&self, root: &Path, arch: &str) -> Map<String, Value> {
         let base = self.root().join("share/crag/kernels/v2");
         let Some(p) = json_file(&base.join(format!("current-{arch}.json")), 4096) else {
@@ -1032,7 +1022,6 @@ impl CatalogEnv {
         o
     }
 
-    /// `describeKernelCatalog(projectRoot)` → `[cli-node, crag]`.
     pub fn describe(&self, digests: &DigestCache) -> Value {
         self.describe_for_slot(digests, None)
     }
@@ -1178,7 +1167,6 @@ impl CatalogEnv {
     }
 }
 
-/// `elfFile(file)`: executable regular file with a Linux amd64 ELF64 LE header.
 fn elf_file(file: &Path) -> bool {
     let Ok(st) = fs::symlink_metadata(file) else {
         return false;
@@ -1194,7 +1182,6 @@ fn elf_file(file: &Path) -> bool {
         && u16::from_le_bytes([b[18], b[19]]) == 62
 }
 
-/// `publicProduct(id, ready, meta, code)`.
 pub fn public_product(id: &str, ready: bool, meta: &Value, code: Option<&str>) -> Value {
     let s = |k: &str| meta.get(k).and_then(Value::as_str);
     let mut o = Map::new();
@@ -1262,7 +1249,6 @@ pub fn public_product(id: &str, ready: bool, meta: &Value, code: Option<&str>) -
 mod tests {
     use super::*;
 
-    /// A mistyped pin only surfaces when an operator pulls the kernel in production.
     #[test]
     fn payload_crag_pin_matches_the_catalogue() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deploy/payload.json");

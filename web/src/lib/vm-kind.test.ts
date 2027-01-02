@@ -24,6 +24,40 @@ import {
 } from '@/lib/vm-kind'
 import { parseSlotCode, parseVmNum, vmIdOf } from '@/lib/vm-name'
 
+it('编号和序号成对读取，兼容 297、非数字 ID 和 Gemini', () => {
+  const old: Vm = { id: 'vm-70', slot_code: 'vm-a-19', slot_seq: 19 }
+  const aligned: Vm = {
+    ...old,
+    display_slot_code: 'vm-a-70',
+    display_slot_seq: 70,
+  }
+  const pair = (vm: Vm) => [slotCodeOf(vm), slotSeqOf(vm)]
+  expect(pair(aligned)).toEqual(['vm-a-70', 70])
+  expect(pair(old)).toEqual(['vm-a-19', 19])
+  expect(pair({ ...aligned, display_slot_seq: undefined })).toEqual([
+    'vm-a-19',
+    19,
+  ])
+  expect(pair({ ...old, id: 'vm-t227b' })).toEqual(['vm-a-19', 19])
+  expect(pair({ id: 'gemini:abc', slot_code: 'g-04', slot_seq: 4 })).toEqual([
+    'g-04',
+    4,
+  ])
+  const codex = {
+    platform: 'openai',
+    display_slot_code: 'vm-c-01',
+    display_slot_seq: 1,
+  }
+  expect(
+    [
+      { ...codex, id: 'vm-codex-01' },
+      { ...codex, id: 'vm-01' },
+    ]
+      .sort(compareSlotOrder)
+      .map((v) => v.id)
+  ).toEqual(['vm-01', 'vm-codex-01'])
+})
+
 describe('vmKindOf', () => {
   it('defaults unmarked slots to Claude', () => {
     expect(vmKindOf({ id: 'vm-01', inference_engine: 'rust' })).toBe('claude')
@@ -94,7 +128,6 @@ describe('kindFromModel / slotAccountLabel', () => {
   })
 
   it('prefers email first, then custom name, then slot code, then id', () => {
-    // 邮箱优先展示，避免不同账号靠编号/前缀撞名
     expect(
       slotDisplayTitle({
         id: 'vm-01',
@@ -103,7 +136,6 @@ describe('kindFromModel / slotAccountLabel', () => {
         email: '12345678@gmail21321.com',
       })
     ).toBe('12345678@gmail21321.com')
-    // Gemini 多来源邮箱兜底（top-level / account.email / account.principal_email / computer_profile）
     expect(
       slotDisplayTitle({
         id: 'gem-01',
@@ -127,7 +159,6 @@ describe('kindFromModel / slotAccountLabel', () => {
       })
     ).toBe('cp@gmail.com')
     expect(slotRawEmail({})).toBe('')
-    // 无邮箱时退回自定义名称 → 槽位编号 → ID
     expect(slotDisplayTitle({ id: 'vm-01', name: 'Claude 01' })).toBe(
       'Claude 01'
     )
@@ -169,7 +200,6 @@ describe('kindFromModel / slotAccountLabel', () => {
     expect(
       slotCustomName({ id: 'vm-01', slot_code: 'vm-a-01', name: '主力槽' })
     ).toBe('主力槽')
-    // 历史槽位升级后 vm.name === vm.slot_code 或旧纯数字/vm-NN 均不算自定义备注
     for (const auto of [
       'vm-a-01',
       'vm-c-01',
@@ -204,7 +234,6 @@ describe('kindFromModel / slotAccountLabel', () => {
         email: 'pro@example.com',
       })
     ).toBe('主号-Pro')
-    // #2987: 显式保存与非自动槽位 ID 相同的自定义名称（如 `gpt-demo`）在列表与标题中必须保留，不得被当成自动编号隐藏
     expect(
       slotCustomName({
         id: 'gpt-demo',

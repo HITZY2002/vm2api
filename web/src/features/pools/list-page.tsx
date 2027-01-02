@@ -319,7 +319,6 @@ export function PoolsListPage() {
         error={poolsQ.error}
         skeleton={<TableSkeleton rows={6} columns={5} />}
       >
-        {/* 概览 KPI 条 */}
         <section
           aria-label='分组池总览'
           className='mb-4 grid gap-3 max-md:grid-cols-2 sm:grid-cols-2 lg:grid-cols-4'
@@ -378,7 +377,6 @@ export function PoolsListPage() {
           </div>
         </section>
 
-        {/* 三主池二态汇总条 */}
         <section
           aria-label='三主池二态汇总'
           className='mb-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground'
@@ -416,7 +414,6 @@ export function PoolsListPage() {
           })}
         </section>
 
-        {/* 多维筛选条 */}
         <section
           aria-label='分组池筛选'
           className='mb-4 flex flex-col gap-3 rounded-xl border bg-card/60 p-3'
@@ -560,7 +557,6 @@ export function PoolsListPage() {
           </div>
         </section>
 
-        {/* 分组池卡片网格 */}
         {filtered.length === 0 ? (
           <EmptyState
             reason={
@@ -665,7 +661,6 @@ export function PoolsListPage() {
                   </CardHeader>
 
                   <CardContent className='space-y-3 px-4'>
-                    {/* 并发水位条 */}
                     <div className='space-y-1'>
                       <div className='flex items-center justify-between text-xs'>
                         <span className='inline-flex items-center gap-1 text-muted-foreground'>
@@ -692,7 +687,6 @@ export function PoolsListPage() {
                       />
                     </div>
 
-                    {/* 成员健康 / 粘性命中 / 溢出 / Key 绑定 */}
                     <div className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/25 p-2.5 text-xs'>
                       <div>
                         <div className='text-[11px] text-muted-foreground'>
@@ -763,9 +757,11 @@ export function PoolsListPage() {
                               ? '填充'
                               : pool.intra_tier_strategy === 'cache_first'
                                 ? '缓存优先'
-                                : pool.intra_tier_strategy === 'ordered'
-                                  ? '顺序'
-                                  : '平衡'}{' '}
+                                : pool.intra_tier_strategy === 'quota_balanced'
+                                  ? '按剩余额度平衡'
+                                  : pool.intra_tier_strategy === 'ordered'
+                                    ? '顺序'
+                                    : '平衡'}{' '}
                           · {fmtRatePct(metrics.spillRate)}{' '}
                           {pool.session_overflow_policy === 'spill_immediately'
                             ? '满了就换'

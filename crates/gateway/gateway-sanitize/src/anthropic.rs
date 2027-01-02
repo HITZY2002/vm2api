@@ -339,6 +339,16 @@ pub enum ThinkingSignaturePolicy {
     StripAll,
 }
 
+impl ThinkingSignaturePolicy {
+    pub fn preserves_signatures(self, draft: &AttemptDraft, replace_active: bool) -> bool {
+        match self {
+            Self::PreserveAll => true,
+            Self::StripAll => replace_active && draft_has_anthropic_thinking_signature(draft),
+            Self::PreserveTargetAccountOnly => draft_has_anthropic_thinking_signature(draft),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
     /// Defaults to false so third-party brand scrubbing only runs when explicitly opted in.
@@ -2509,6 +2519,67 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
     }
 }
 
+pub(crate) fn record_project_slug_prefixes(draft: &mut AttemptDraft) {
+    use crate::home_path_unify::cc_project_slug;
+    use gateway_ir::HomePathBindingKind;
+
+    fn slot_spellings(native: &str) -> impl Iterator<Item = String> {
+        let path = native.replace('\\', "/");
+        let lower = (path.as_bytes().get(1) == Some(&b':')
+            && path.as_bytes()[0].is_ascii_uppercase())
+        .then(|| {
+            let mut lower = path.clone();
+            lower[..1].make_ascii_lowercase();
+            lower
+        });
+        std::iter::once(path).chain(lower)
+    }
+
+    let Some(state) = &draft.home_path_result else {
+        return;
+    };
+    let primary = state
+        .bindings
+        .iter()
+        .find(|b| b.kind == HomePathBindingKind::Home && b.slot_native == state.target_slot_home);
+    let windows = state.target_slot_home.contains('\\');
+    let mut register = |slot: String, client: &str| {
+        if windows {
+            for sep in [r"\", r"\\", r"\\\\", r"\\\\\\\\"] {
+                draft
+                    .id_map
+                    .record_project_slug_prefix(slot.replace('/', sep), client.to_owned());
+            }
+        }
+        draft
+            .id_map
+            .record_project_slug_prefix(slot, client.to_owned());
+    };
+    for binding in &state.bindings {
+        let client = format!(
+            ".claude/projects/{}",
+            cc_project_slug(&binding.client_native)
+        );
+        for spelling in slot_spellings(&binding.slot_native) {
+            let slot = format!(".claude/projects/{}", cc_project_slug(&spelling));
+            let own = (binding.kind == HomePathBindingKind::Home
+                && binding.slot_native != state.target_slot_home)
+                .then_some(binding);
+            for root in primary.into_iter().chain(own) {
+                let target = if root.client_uses_backslash {
+                    format!(r"{}\{}", root.client_native, client.replace('/', "\\"))
+                } else {
+                    format!("{}/{}", root.client_native, client)
+                };
+                for home in slot_spellings(&root.slot_native) {
+                    register(format!("{home}/{slot}"), &target);
+                }
+            }
+            register(slot, &client);
+        }
+    }
+}
+
 fn crag_memory_dirs(
     cwd: &str,
     target_os: gateway_ir::CwdOsFamily,
@@ -3693,15 +3764,7 @@ impl AnthropicPreSanitizer {
         if apply_signature_pool && replace_active {
             Self::replace_thinking_signatures_in_draft(draft, ctx, &cfg.thinking_signature_pool);
         }
-        draft.preserve_thinking_signatures = match sig_policy {
-            ThinkingSignaturePolicy::PreserveAll => true,
-            ThinkingSignaturePolicy::StripAll => {
-                replace_active && draft_has_anthropic_thinking_signature(draft)
-            }
-            ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
-                draft_has_anthropic_thinking_signature(draft)
-            }
-        };
+        draft.preserve_thinking_signatures = sig_policy.preserves_signatures(draft, replace_active);
         // Run before API-Direct exemption and boundary mapping so advisor pairing compares client-domain `srvtoolu_*` ids.
         strip_unreplayable_advisor_history(draft, ctx);
 
@@ -3719,7 +3782,9 @@ impl AnthropicPreSanitizer {
         }
 
         // Capture inbound cwd before purification or scrubbing can alter `# Environment`.
-        draft.detected_caller_cwd = detect_caller_cwd(draft);
+        if draft.detected_caller_cwd.is_none() {
+            draft.detected_caller_cwd = detect_caller_cwd(draft);
+        }
 
         // Official CC passthrough still requires session purification on switch, purified follow-up, or retry.
         let run_session_purify = ctx.slot_switched
@@ -3890,6 +3955,7 @@ impl AnthropicPreSanitizer {
         let mut open_loop_stripped_turns: HashSet<u32> = HashSet::new();
         let mut open_loop_surviving_thinking_turns: HashSet<u32> = HashSet::new();
         let old_items = std::mem::take(draft.items_mut());
+        let base_turn = old_items.first().map_or(0, |item| item.turn_index);
         let old_len = old_items.len();
         let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
 
@@ -4000,7 +4066,7 @@ impl AnthropicPreSanitizer {
         }
 
         *draft.items_mut() = kept;
-        remap_draft_after_item_removal(draft, &old_to_new_last);
+        remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 
         if open_loop_thinking_broken && !matches!(draft.params().thinking, ThinkingMode::Disabled) {
             draft.params_mut().thinking = ThinkingMode::Disabled;
@@ -4194,6 +4260,7 @@ impl AnthropicPreSanitizer {
         });
         if need_drop_items {
             let old_items = std::mem::take(draft.items_mut());
+            let base_turn = old_items.first().map_or(0, |item| item.turn_index);
             let old_len = old_items.len();
             let mut old_to_new_last = vec![None; old_len];
             let mut kept_items = Vec::with_capacity(old_len);
@@ -4212,7 +4279,7 @@ impl AnthropicPreSanitizer {
                 }
             }
             *draft.items_mut() = kept_items;
-            remap_draft_after_item_removal(draft, &old_to_new_last);
+            remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
         }
     }
 
@@ -4744,6 +4811,9 @@ impl AnthropicPreSanitizer {
                     .id_map
                     .record_reverse_path_alias(alias, client_mem.clone());
             }
+        }
+        if ctx.home_path_unify {
+            record_project_slug_prefixes(draft);
         }
         draft.outbound_caller_cwd = outbound_cwd;
         draft.caller_cwd_resolved = true;
@@ -5657,6 +5727,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         return;
     };
     let old_items = std::mem::take(draft.items_mut());
+    let base_turn = old_items.first().map_or(0, |item| item.turn_index);
     let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_items.len()];
     let mut kept: Vec<FlatItem> = Vec::with_capacity(old_items.len());
     for (idx, item) in old_items.into_iter().enumerate() {
@@ -5667,7 +5738,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         kept.push(item);
     }
     *draft.items_mut() = kept;
-    remap_draft_after_item_removal(draft, &old_to_new_last);
+    remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 }
 
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
@@ -5697,8 +5768,12 @@ fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
         .unwrap_or(items.len())
 }
 
-fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[Option<usize>]) {
-    let mut current_turn = 0u32;
+fn remap_draft_after_item_removal(
+    draft: &mut AttemptDraft,
+    old_to_new_last: &[Option<usize>],
+    base_turn: u32,
+) {
+    let mut current_turn = base_turn;
     let mut prev_role: Option<FlatRole> = None;
     for item in draft.items_mut() {
         if let Some(prev) = prev_role {

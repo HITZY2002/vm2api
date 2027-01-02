@@ -21,7 +21,7 @@ import {
   strippedSummary,
 } from './custom-spec-model'
 
-async function downloadTemplate(kind: 'pc') {
+async function downloadTemplate(kind: 'linux' | 'macos' | 'windows') {
   try {
     const res = await panelFetch(
       `/api/panel/computer-databases/template?kind=${kind}`
@@ -38,7 +38,6 @@ async function downloadTemplate(kind: 'pc') {
   }
 }
 
-/** 后端拒收（密钥、超限、格式错）时给出带路径的说明；从不回显原文。 */
 export function rejectionText(error: unknown): string {
   if (!isApiError(error)) return (error as Error)?.message || '校验失败'
   const details = error.details as { path?: unknown } | undefined
@@ -59,7 +58,9 @@ export function ReportView({ report }: { report: ComputerDatabaseReport }) {
         有效模板 <strong>{report.entries}</strong> / {report.total} 条
         <span className='text-muted-foreground'>
           {' '}
-          · PC {report.distribution.pc}
+          · Linux {report.distribution.linux ?? report.distribution.pc} · macOS{' '}
+          {report.distribution.macos} · Windows{' '}
+          {report.distribution.windows ?? 0}
         </span>
       </p>
       {stripped ? (
@@ -90,7 +91,6 @@ export function ReportView({ report }: { report: ComputerDatabaseReport }) {
   )
 }
 
-/** 「校验并预览」：干跑按所选导入方式判定（满库选「按系统替换」不会被当成追加误禁）。 */
 export function validateDatabaseImport(req: {
   content: string
   mode: DatabaseImportMode
@@ -236,7 +236,7 @@ export default function DatabaseImport({
           id='computer-db-content'
           className='h-40 font-mono text-xs'
           spellCheck={false}
-          placeholder='pc_dmi_profiles.json 格式，或每行一条的 JSONL'
+          placeholder='Linux / macOS / Windows 真机库 JSON 格式，或每行一条的 JSONL'
           value={content}
           {...errProps}
           onChange={(e) => {
@@ -255,9 +255,25 @@ export default function DatabaseImport({
           type='button'
           size='sm'
           variant='ghost'
-          onClick={() => void downloadTemplate('pc')}
+          onClick={() => void downloadTemplate('linux')}
         >
-          下载 PC 样例
+          下载 Linux 样例
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          onClick={() => void downloadTemplate('macos')}
+        >
+          下载 macOS 样例
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          onClick={() => void downloadTemplate('windows')}
+        >
+          下载 Windows 样例
         </Button>
       </div>
 

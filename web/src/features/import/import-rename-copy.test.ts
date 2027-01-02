@@ -291,6 +291,22 @@ describe('Stateless v2 and Gemini package facts & progress', () => {
 describe('Account-first unified import model (OAuth auto-fill & manual config)', () => {
   const NOW = Date.parse('2026-12-30T10:00:00Z')
 
+  it('Codex 授权后改选代理必须重新认证', () => {
+    const filled = applyAuthExchangeToForm(INITIAL_ACCOUNT_IMPORT_FORM, {
+      draft_id: 'draft_codex',
+      expires_at: NOW + 60000,
+      platform: 'openai',
+      credential_kind: 'codex',
+      profile: { proxy_id: 'px-a' },
+    })
+    const changed = validateAccountImportForm(
+      { ...filled, entryMode: 'oauth', proxyId: 'px-b' },
+      NOW
+    )
+    expect(changed.ok).toBe(false)
+    if (!changed.ok) expect(changed.error).toContain('重新')
+  })
+
   it('auto-fills empty form fields from OAuth exchange while preserving operator edits', () => {
     const preset = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
@@ -312,17 +328,14 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
         auth_scheme: 'authorization_bearer',
       },
     })
-    // Operator's manually entered name and concurrency are preserved
     expect(filled.name).toBe('custom-operator-name')
     expect(filled.maxConcurrency).toBe('8')
-    // Unset fields are auto-filled from non-secret OAuth metadata
     expect(filled.subscriptionExpiresAt).toBe('2027-01-30')
     expect(filled.proxyId).toBe('px-jp-01')
     expect(filled.authScheme).toBe('authorization_bearer')
     expect(filled.manualEmail).toBe('edward@example.com')
     expect(filled.draft?.draft_id).toBe('draft_abc123')
 
-    // When name is empty, suggested_name is applied
     const emptyFilled = applyAuthExchangeToForm(INITIAL_ACCOUNT_IMPORT_FORM, {
       draft_id: 'draft_def456',
       expires_at: NOW + 15 * 60_000,
@@ -339,12 +352,10 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
   })
 
   it('validates draft expiry, active hours, guardrails, and manual JSON upfront', () => {
-    // Missing OAuth draft in oauth mode
     expect(validateAccountImportForm(INITIAL_ACCOUNT_IMPORT_FORM, NOW).ok).toBe(
       false
     )
 
-    // Expired draft rejected
     const expired = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       draft: {
@@ -360,7 +371,6 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       error: 'OAuth 授权草稿已过期，请重新生成链接并认证',
     })
 
-    // Invalid active hours (same start & end)
     const badHours = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       entryMode: 'manual' as const,
@@ -371,7 +381,6 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
     }
     expect(validateAccountImportForm(badHours, NOW).ok).toBe(false)
 
-    // Invalid Codex auth.json syntax
     const badJson = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       platform: 'openai' as const,
@@ -381,7 +390,6 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
     }
     expect(validateAccountImportForm(badJson, NOW).ok).toBe(false)
 
-    // Out-of-range concurrency
     const badConc = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       entryMode: 'manual' as const,
@@ -458,7 +466,6 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       },
     })
 
-    // Out-of-range quota gate (< 30% rejected upfront to match backend 0.3..=1.0)
     const lowGate = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       entryMode: 'manual' as const,
@@ -470,7 +477,6 @@ describe('Account-first unified import model (OAuth auto-fill & manual config)',
       error: '5H 配额闸门 必须在 30 到 100 之间',
     })
 
-    // Manual Codex auth.json targeting existing slot with explicit proxy rebind
     const manualCodex = {
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       platform: 'openai' as const,

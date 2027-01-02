@@ -4,12 +4,7 @@ import { ChevronRight, GripVertical, Layers, Server } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import {
-  slotCodeOf,
-  slotDisplayTitle,
-  slotListName,
-  slotListTip,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotListTip } from '@/lib/vm-kind'
 import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -19,6 +14,7 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { PoolMembershipSummary } from './pool-membership-summary'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { useTreeDrag } from './use-tree-drag'
 import { PlatformMark } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -68,7 +64,6 @@ import './vm-tree.css'
 
 const STATES = Object.keys(VM_STATES) as VmListState[]
 
-/** 方格里的额度：一行一个窗口，7D 是带时间线的七日条。 */
 function TileQuota({
   vm,
   now,
@@ -122,7 +117,6 @@ function TileQuota({
   )
 }
 
-/** 详细方格的下半部分：健康、今日用量、占位和操作。 */
 function TileDetail({ vm, onOpen }: { vm: Vm; onOpen: OpenSlot }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
@@ -170,7 +164,6 @@ type TileProps = {
   open: boolean
   selected: boolean
   onOpen: OpenSlot
-  /** 传了就是批量勾选状态，点方格也是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
   group: string
   poolNames?: readonly string[]
@@ -178,7 +171,6 @@ type TileProps = {
   drop?: TreeMove['side']
 }
 
-/** 一台 VM 一个方格：底色和标记是状态，条的颜色是用量。 */
 const Tile = memo(function Tile({
   vm,
   now,
@@ -196,7 +188,6 @@ const Tile = memo(function Tile({
   const poolView = poolNames !== undefined
   const state = vmListState(vm)
   const code = slotCodeOf(vm)
-  const name = slotListName(vm)
   const degraded = openAiDegradedState(vm)
   const reason = [
     degraded && degradationOnly(vm) && !vm.warmup
@@ -233,7 +224,6 @@ const Tile = memo(function Tile({
       }
       onClick={(e) => {
         const target = e.target as Element
-        // 菜单挂在 body 上，但 React 事件仍会冒泡到这里。
         if (!e.currentTarget.contains(target)) return
         if (target.closest('button, a, input, label, [role="button"]')) return
         if (onToggle) onToggle(vm.id, !poolView && e.shiftKey)
@@ -275,7 +265,7 @@ const Tile = memo(function Tile({
           }
           onClick={() => onOpen(vm)}
         >
-          {name}
+          <SlotListLabel vm={vm} />
         </button>
         {poolNames && poolNames.length > 1 ? (
           <span
@@ -308,7 +298,6 @@ const Tile = memo(function Tile({
   )
 })
 
-/** 分支头：名称、状态构成和这一支的合计。 */
 function BranchHead({
   branch,
   now,
@@ -396,7 +385,6 @@ function BranchHead({
   )
 }
 
-/** 方格树：机器、厂牌或分组池 → 状态 → 一台一格。分支可收起、可拖动，按池分组时只拖动分支。 */
 export function VmTree({
   tree,
   groupBy,
@@ -411,7 +399,6 @@ export function VmTree({
 }: {
   tree: TreeBranch[]
   groupBy: TreeGroupBy
-  /** 详细运维：方格放大，写全健康、用量和操作。 */
   detail: boolean
   showSlotCode: boolean
   collapsed: readonly string[]
@@ -432,7 +419,6 @@ export function VmTree({
   const dropOf = (kind: TreeMove['kind'], id: string) =>
     drag?.kind === kind && drag.drop?.to === id ? drag.drop.side : undefined
 
-  /** 方向键在方格间移动；加 Alt 就是挪位置。 */
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     const target = e.target as HTMLElement
     const tile = target.hasAttribute('data-vm-open')
@@ -471,7 +457,6 @@ export function VmTree({
       side: step > 0 ? 'after' : 'before',
     })
     setSaid(`已移到第 ${at + step + 1} 位，共 ${peers.length} 个`)
-    // 换位置时浏览器可能丢掉焦点，放回原来的按钮。
     requestAnimationFrame(() => target.focus())
   }
 
@@ -525,7 +510,10 @@ export function VmTree({
               : branch.groups.map((group) => {
                   const key = groupKey(branch, group)
                   const shut = collapsed.includes(key)
-                  const label = VM_STATES[group.state].label
+                  const label =
+                    group.state === 'all'
+                      ? '全部'
+                      : VM_STATES[group.state].label
                   const picked = selection
                     ? group.vms.filter((vm) => selection.selectedIds.has(vm.id))
                         .length
@@ -539,7 +527,11 @@ export function VmTree({
                             checked={
                               all ? true : picked ? 'indeterminate' : false
                             }
-                            aria-label={`选择${branch.label}的${label}组`}
+                            aria-label={
+                              group.state === 'all'
+                                ? `全选${branch.label}的槽位`
+                                : `选择${branch.label}的${label}组`
+                            }
                             onCheckedChange={() =>
                               selection.onToggleMany?.(
                                 group.vms.map((vm) => vm.id),
@@ -555,7 +547,9 @@ export function VmTree({
                             onClick={() => onCollapse(key)}
                           >
                             <ChevronRight aria-hidden className='chev' />
-                            <StateMark state={group.state} />
+                            {group.state !== 'all' && (
+                              <StateMark state={group.state} />
+                            )}
                             {label} <b>{group.vms.length}</b>
                           </button>
                         </h3>

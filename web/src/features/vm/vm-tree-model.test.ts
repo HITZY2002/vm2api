@@ -30,7 +30,7 @@ const VMS: Vm[] = [
 const PREFS = parseTreePrefs(null)
 
 describe('方格树', () => {
-  it('按机器分支，本机在前，其余按名称里的数字排；状态是第二层', () => {
+  it('按机器分支，本机在前，其余按名称里的数字排，默认不按状态拆分', () => {
     const tree = buildTree(VMS, PREFS, false)
     expect(tree.map((branch) => [branch.label, branch.hint])).toEqual([
       ['本机', null],
@@ -39,11 +39,7 @@ describe('方格树', () => {
     ])
     expect(
       tree[0].groups.map((group) => [group.state, group.vms.map((vm) => vm.id)])
-    ).toEqual([
-      ['normal', ['a2', 'a3']],
-      ['unavailable', ['a4']],
-    ])
-    // 需关注置顶和列表一致。
+    ).toEqual([['all', ['a2', 'a3', 'a4']]])
     expect(treeIds(buildTree(VMS, PREFS, true)).slice(0, 3)).toEqual([
       'a4',
       'a2',
@@ -140,7 +136,6 @@ describe('方格树', () => {
     const stats = poolMembershipStats(tree)
     expect(stats).toMatchObject({ members: 4, unique: 3, shared: 1 })
     expect(stats.names.get('shared')).toEqual(['池 A', '池 B', '池 C'])
-    // 手机全景保留未命中的方格，但不计入统计。
     expect(poolMembershipStats(tree, new Set(['shared']))).toMatchObject({
       members: 3,
       unique: 1,
@@ -163,7 +158,7 @@ describe('方格树', () => {
     expect(treeIds(tree, ['node:n2'])).toEqual(['a2', 'a3', 'a4', 'c1'])
     expect(
       treeIds(tree, [groupKey(tree[0], tree[0].groups[0]), 'node:n2'])
-    ).toEqual(['a4', 'c1'])
+    ).toEqual(['c1'])
   })
 
   it('拖动方格后顺序存得下来，筛选着拖也不丢看不见的槽', () => {
@@ -182,21 +177,18 @@ describe('方格树', () => {
       'a2',
       'a4',
     ])
-    // 换回别的排序时，拖出来的顺序先不用，但还留着。
     expect(
       treeIds(buildTree(VMS, { ...saved, manual: false }, false)).slice(0, 2)
     ).toEqual(['a2', 'a3'])
-    // 有槽暂时没加载出来时接着拖，它们存过的先后还在。
     const partial = applyTreeMove(
       buildTree(VMS.slice(0, 2), saved, false),
       saved,
       { kind: 'tile', from: 'a1', to: 'a2', side: 'before' }
     )
     expect(partial.order).toEqual(['a1', 'a2', 'a3', 'a4', 'c1'])
-    // 之后新建的槽排在后面。
     expect(
       treeIds(buildTree([slot('new'), ...VMS], saved, false)).slice(0, 3)
-    ).toEqual(['a3', 'a2', 'new'])
+    ).toEqual(['a3', 'a2', 'a4'])
   })
 
   it('拖动分支只改分支顺序，另一种分法存下的顺序不受影响', () => {

@@ -35,7 +35,6 @@ function readInitialOpen(defaultOpen?: boolean): boolean {
   }
 }
 
-/** 会话时长：首末次请求完成的间隔（hub 的 `Xm Ys` 口径）。 */
 function formatSpan(ms: number): string {
   if (!(ms > 0)) return '-'
   if (ms < 1000) return `${ms}ms`
@@ -43,7 +42,6 @@ function formatSpan(ms: number): string {
   return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1000)}s`
 }
 
-/** 解析会话当前进行中状态与并发数（兼容蛇形与驼峰字段）。 */
 export function sessionInflightState(session: ActiveSession): {
   inProgress: boolean
   inflightCount: number
@@ -58,10 +56,6 @@ export function sessionInflightState(session: ActiveSession): {
   return { inProgress, inflightCount }
 }
 
-/**
- * 一次性会话排到真实会话之后，两组内部保持后端顺序（进行中优先、再按最近时间）。
- * 后端只按时间排，统计页实时面板直接用那个顺序；降级只在这个列表里做。
- */
 export function conversationsFirst(sessions: ActiveSession[]): ActiveSession[] {
   return [
     ...sessions.filter((s) => !s.oneOff),
@@ -81,8 +75,13 @@ function SessionListItem({
     !inProgress && session.lastStatus != null && session.lastStatus >= 400
   const StatusIcon = inProgress ? Loader2 : failed ? XCircle : CheckCircle
   const slotCode =
-    session.vmCode || session.vmName || session.vmId || session.providerName
+    session.displayVmCode ||
+    session.vmCode ||
+    session.vmName ||
+    session.vmId ||
+    session.providerName
       ? slotCodeFromLog({
+          displayVmCode: session.displayVmCode,
           vmCode: session.vmCode,
           vmId: session.vmId,
           vmName: session.vmName,
@@ -141,6 +140,9 @@ function SessionListItem({
                 title={
                   [
                     slotCode,
+                    session.vmCode && session.vmCode !== slotCode
+                      ? `原号 ${session.vmCode}`
+                      : null,
                     session.vmEmail || session.providerName,
                     session.vmId,
                   ]
@@ -204,10 +206,6 @@ function SessionListItem({
   )
 }
 
-/**
- * 近 5 分钟有请求（含进行中请求）的活跃会话列表。
- * 轮询行为严格尊重页面自动刷新开关；点击会话条目按该会话筛选日志。
- */
 export const ActiveSessionsList = memo(function ActiveSessionsList({
   maxHeight = '200px',
   autoRefreshEnabled = true,
@@ -240,7 +238,7 @@ export const ActiveSessionsList = memo(function ActiveSessionsList({
     try {
       localStorage.setItem(LS_OPEN, next ? '1' : '0')
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }
 

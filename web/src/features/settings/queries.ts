@@ -43,6 +43,15 @@ export type ReleaseStatus = {
   target?: string
   command?: string
   message?: string
+  maintenance?: {
+    mode: 'off' | 'manual' | 'upgrade'
+    lease_expired?: boolean
+    in_flight: number
+    busy_slots: string[]
+    timed_out: boolean
+    message: string
+    bluegreen?: boolean
+  }
   upgrade?: {
     state: 'running' | 'succeeded' | 'failed'
     target: string
@@ -64,7 +73,6 @@ export function routingQueryOptions() {
   })
 }
 
-/** 显示账号上限和调度状态的查询，按前缀刷新。 */
 export const ACCOUNT_KEYS = [
   ['panel', 'vms'],
   ['panel', 'vm'],
@@ -239,7 +247,6 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string

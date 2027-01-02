@@ -18,6 +18,7 @@ import {
   normalizePromptMaskMode,
   normalizePromptMaskOverride,
   normalizeProviderScope,
+  normalizeServiceTierPolicy,
   normalizeThinkingSignatureReplaceMode,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
@@ -155,6 +156,10 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
         : normalizeThinkingSignatureReplaceMode(
             raw.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      provider_scope === 'openai'
+        ? normalizeServiceTierPolicy(raw.service_tier_policy)
+        : 'follow_client',
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
@@ -207,7 +212,6 @@ export async function listSchedulerPools(
     const rawList = Array.isArray(res) ? res : (res?.pools ?? res?.items ?? [])
     return rawList.map(normalizePool)
   } catch (err) {
-    // 单一来源：不回退旧 /api/panel/vm-pools，交给 QueryGate 显示明确错误。
     if (isApiError(err) && err.status === 404) {
       err.message = POOLS_BACKEND_NOT_READY
       throw err
@@ -237,7 +241,6 @@ export async function getSchedulerPool(
   return normalizePool(payload || { id })
 }
 
-/** 老账号要转入零注入时后端先返回 409；用户确认后带上确认标记重发一次。 */
 async function savePool<T>(
   path: string,
   method: string,
@@ -421,10 +424,6 @@ export async function deleteSchedulerSticky(params: {
 export type SchedulerStreamStatus =
   'connecting' | 'connected' | 'reconnecting' | 'unavailable' | 'paused'
 
-/**
- * 订阅 `/api/panel/scheduler/events` SSE 实时路由流，支持 `epoch:seq` 游标续传
- * 与 `409 snapshot_required` 越窗自动重置游标。
- */
 export function startSchedulerEventsStream(options: {
   poolId?: string
   initialCursor?: string
@@ -501,12 +500,12 @@ export function startSchedulerEventsStream(options: {
               nextCursor
             )
           } catch {
-            // 忽略单帧 JSON 损坏，维持长连接
+            // ignore
           }
         }
       }
     } catch {
-      // 网络中断或 abort
+      // ignore
     } finally {
       if (!options.signal.aborted && !fatal) {
         options.onStatus?.('reconnecting')

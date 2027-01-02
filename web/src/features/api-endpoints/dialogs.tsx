@@ -26,7 +26,6 @@ import {
   parseKeys,
   protocolOf,
   PROTOCOLS,
-  selectableProxies,
   type TestResult,
 } from './channel-model'
 import { FAILS, sentence } from './failures'
@@ -52,7 +51,6 @@ function Shell({
   title: string
   desc?: string
   wide?: boolean
-  /** 正在写入时不让关，免得不知道写到哪了。 */
   busy?: boolean
   onClose: () => void
   children: ReactNode
@@ -85,7 +83,6 @@ function Warning({ children }: { children: ReactNode }) {
   )
 }
 
-/** 一次粘贴多把，逐把添加。中途失败时框里只留下还没加上的。 */
 export function AddKeysDialog({
   ep,
   proxies,
@@ -94,7 +91,6 @@ export function AddKeysDialog({
 }: {
   ep: ApiEndpoint
   proxies: VmProxySnap[] | undefined
-  /** 每次真的加上了几把就通知一次，包括中途失败。 */
   onDone: (added: number, dropped: string, finished: boolean) => void
   onClose: () => void
 }) {
@@ -178,7 +174,6 @@ export function AddKeysDialog({
             id='add-proxy'
             disabled={busy}
             current={keyProxy({ proxy_id: proxyId }, proxies)}
-            proxies={selectableProxies(proxies)}
             onChange={setProxyId}
           />
         </Field>
@@ -373,7 +368,6 @@ export function ClientConfigDialog({
     (callers.find((k) => k.revealable) ?? callers[0]).id
   )
   const caller = callers.find((k) => k.id === id) ?? callers[0]
-  // 原文只在这个窗口开着时留着，关掉就清。
   const secret = useQuery({
     queryKey: ['panel', 'api-keys', caller.id, 'client-config'],
     queryFn: () => revealCaller(caller.id),

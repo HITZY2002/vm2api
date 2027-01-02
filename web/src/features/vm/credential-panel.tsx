@@ -52,7 +52,6 @@ type Link = {
   authUrl: string
   expiresAt: number
   proxyHint: string
-  /** 生成这条链接时的「类型+方式」签名，用于判断当前面板能否复用它。 */
   sig: string
 }
 
@@ -126,7 +125,6 @@ export function CredentialPanel({
   showConvert = true,
 }: {
   vm: Vm
-  /** 凭证落盘后回调，交由调用方决定跳转 / 追踪初装。 */
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
   showConvert?: boolean
 }) {
@@ -161,7 +159,6 @@ function ClaudeCredentialPanel({
   const [method, setMethod] = useState<ImportMethod>(() =>
     defaultImportMethod(defaultImportKind())
   )
-  // 跟随**面板选中的凭证类型**，不是槽位当前的类型。
   const [authScheme, setAuthScheme] = useState<AuthScheme>(() =>
     defaultAuthScheme(defaultImportKind())
   )
@@ -214,8 +211,7 @@ function ClaudeCredentialPanel({
       }>(`/api/panel/vms/${encodeURIComponent(vmId)}/oauth/generate-auth-url`, {
         method: 'POST',
         body: JSON.stringify({
-          // 必须发下划线风格的 setup_token —— 发 claude_setup_token 会被静默
-          // 降级成 CAI PKCE 流程且不报错。
+          // 必须发 setup_token；发 claude_setup_token 会被后端静默降级为 CAI PKCE。
           flavor: oauthFlavorFor(kind, activeMethod),
           force,
         }),
@@ -276,7 +272,6 @@ function ClaudeCredentialPanel({
           body.scope = 'inference'
         }
         const value = sessionKey.trim()
-        // 前缀决定分支：sk-ant-sid 走 cookie 换票，否则按 access token 落盘
         if (SESSION_KEY_PREFIX.test(value)) body.session_key = value
         else body.access_token = value
       }
@@ -286,7 +281,6 @@ function ClaudeCredentialPanel({
       })
     },
     onSuccess: async (d) => {
-      // 明文凭证提交后立即丢弃，不回显
       setApiKey('')
       setSessionKey('')
       await invalidate()

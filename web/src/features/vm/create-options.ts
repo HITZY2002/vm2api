@@ -1,4 +1,7 @@
-import type { ComputerOsOption } from '@/types/panel-routing'
+import type {
+  ComputerArchOption,
+  ComputerOsOption,
+} from '@/types/panel-routing'
 
 export const KERNELS = [
   {
@@ -46,14 +49,9 @@ export function kernelProfile(id?: string | null): KernelProfile | null {
   return { id: raw, name: raw, base: '', size: '', feats: ['历史镜像'] }
 }
 
-/**
- * 「自动选区」的哨兵值。不能直接用空串：Radix `Select` 把 `value === ''` 当作
- * 「未选中」并渲染 placeholder，空串选项永远无法在 trigger 上显示出文案。
- * 提交时由调用方映射回 `undefined`。
- */
+// Radix Select treats value === '' as unselected; map this sentinel back to undefined on submit.
 export const VM_REGION_AUTO = 'auto'
 
-/** 创建槽位「环境」区的区域标签。只是写进槽位的地区标签，不影响出口。 */
 export const VM_REGIONS: [string, string][] = [
   [VM_REGION_AUTO, '自动'],
   ['us-west', '美西'],
@@ -64,17 +62,9 @@ export const VM_REGIONS: [string, string][] = [
   ['ap-southeast', '亚太东南'],
 ]
 
-/**
- * 「自定义」的哨兵值，与 `VM_REGION_AUTO` 同理：Radix `Select` 不接受空串选项。
- * 选中它时由调用方渲染输入框，提交的是输入框里的 IANA 名称。
- * 不能写成某个真实时区，否则自定义输入被清空时会静默提交这个时区。
- */
+// Sentinel for custom timezone; must not be '' (Radix Select) or a real IANA zone.
 export const VM_TIMEZONE_CUSTOM = '__custom__'
 
-/**
- * 环境时区预设。后端只校验 IANA 可解析（`validTimezone()`），不限美国区，
- * 所以这里是覆盖常见出口地区的快捷入口，真正的兜底是「自定义」。
- */
 export const VM_TIMEZONES: [string, string][] = [
   ['America/Los_Angeles', '洛杉矶 PT'],
   ['America/Denver', '丹佛 MT'],
@@ -99,18 +89,10 @@ export const VM_TIMEZONES: [string, string][] = [
   [VM_TIMEZONE_CUSTOM, '自定义…'],
 ]
 
-/** 预设里是否已有这个时区（决定下拉该选预设项还是「自定义」）。 */
 export function isPresetTimezone(value: string): boolean {
   return VM_TIMEZONES.some(([id]) => id === value && id !== VM_TIMEZONE_CUSTOM)
 }
 
-/**
- * 计算 `TimezonePicker` 下拉值与自定义输入框显隐状态：
- * - 用户显式选「自定义…」或在自定义输入框内编辑后（`custom === true`），
- *   即使当前 `value` 仍是预设（如默认值 `'UTC'`）或暂时清空，也保持自定义模式；
- * - 未显式进入自定义模式但外部 `value` 是非预设 IANA 名称时，自动展开自定义输入；
- * - 切回任意预设项时调用方重置 `custom = false`，自定义输入框随即收起。
- */
 export function resolveTimezonePickerState(
   value: string,
   custom: boolean
@@ -121,24 +103,33 @@ export function resolveTimezonePickerState(
   return { selectValue, showCustom }
 }
 
-/** 槽位计算机系统选项（3-OS 模拟已下线，仅保留 Linux）。 */
 export const VM_COMPUTER_OS_OPTIONS: [ComputerOsOption, string][] = [
   ['linux', 'Linux (PC)'],
+  ['macos', 'macOS'],
+  ['windows', 'Windows (PC)'],
 ]
 
-const LEGACY_COMPUTER_OS_LABELS: Record<string, string> = {
+/** macOS 架构选项（默认随机在 Intel x64 与 Apple Silicon 之间抽取）。 */
+export const VM_COMPUTER_ARCH_OPTIONS: [ComputerArchOption, string][] = [
+  ['any', '随机（Intel x64 / Apple Silicon）'],
+  ['arm64', 'Apple Silicon (arm64)'],
+  ['x64', 'Intel (x64)'],
+]
+
+const COMPUTER_OS_LABELS: Record<string, string> = {
   linux: 'Linux (PC)',
-  macos: 'macOS（已停用）',
-  darwin: 'macOS（已停用）',
-  windows: 'Windows（已停用）',
-  win32: 'Windows（已停用）',
+  macos: 'macOS',
+  darwin: 'macOS',
+  windows: 'Windows (PC)',
+  win32: 'Windows (PC)',
+  auto: '自动',
 }
 
 export function computerOsLabel(value: string | undefined): string {
   const key = String(value || '')
     .trim()
     .toLowerCase()
-  return LEGACY_COMPUTER_OS_LABELS[key] ?? VM_COMPUTER_OS_OPTIONS[0][1]
+  return COMPUTER_OS_LABELS[key] ?? VM_COMPUTER_OS_OPTIONS[0][1]
 }
 
 export const VM_LOCALES: [string, string][] = [
@@ -148,7 +139,6 @@ export const VM_LOCALES: [string, string][] = [
   ['C.UTF-8', 'C'],
 ]
 
-/** 创建槽位「之后」的 5 档，决定 start / auto_allocate_proxy / activate 三个布尔。 */
 export const VM_CREATE_AFTER: [string, string][] = [
   ['idle', '仅创建'],
   ['start', '开机'],

@@ -799,7 +799,13 @@ impl SchedulerEngine {
     fn hydrate_penalties(&self, active_penalties: &[NodePenaltyDto], now: u64) -> usize {
         let mut penalties_loaded = 0usize;
         for p in active_penalties {
-            if self.health_tracker.uses_gemini_model_test(&p.node_key) {
+            if self.health_tracker.uses_gemini_model_test(&p.node_key)
+                && (p.permanent
+                    || p.reason != "quota_exhausted"
+                    || p.model_scope.is_empty()
+                    || p.model_scope == "*"
+                    || p.model_scope.starts_with("group:"))
+            {
                 continue;
             }
             if !p.permanent && p.cooldown_until_ms <= now {
@@ -1215,7 +1221,11 @@ impl SchedulerEngine {
             };
 
             let stale_auth_dead;
-            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now) {
+            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now)
+                || (source == TelemetrySource::DataPlane
+                    && (upd.schedulable.is_some() || upd.unschedulable_reason.is_some())
+                    && self.identity_drift_locked(&upd.node_key))
+            {
                 let mut clone = upd.clone();
                 clone.schedulable = None;
                 clone.unschedulable_reason = None;

@@ -250,10 +250,9 @@ pub struct GeminiPanel {
     inventory_observer: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
     inventory_cpu: Arc<tokio::sync::Semaphore>,
-    /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
-    pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
-    /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
-    pub(crate) auto_reservations: Mutex<(Vec<String>, Vec<String>)>,
+    seat_selection: tokio::sync::Mutex<()>,
+    proxy_inventory: Arc<proxy::ProxyInventory>,
+    pending_seats: Mutex<Vec<Arc<proxy::PendingSeat>>>,
     /// `panelTestRuns`.
     pub(crate) test_runs: Arc<crate::testchat::TestRuns>,
     /// `resolvedUsageProbeMonitor` (set by [`GeminiPanel::attach_usage_probe`]).
@@ -276,8 +275,14 @@ impl GeminiPanel {
         self.test_runs.set_leader(leader)
     }
 
-    pub fn new(deps: GeminiPanelDeps) -> Self {
+    pub fn host_api(&self) -> Arc<dyn HostApi> {
+        Arc::clone(&self.deps.host)
+    }
+
+    pub fn new(mut deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
+        let proxy_inventory = Arc::new(proxy::ProxyInventory::new(deps.host.clone()));
+        deps.host = proxy_inventory.clone();
         Self {
             deps,
             last_good: LastGoodInventory::new(),
@@ -286,8 +291,9 @@ impl GeminiPanel {
             inventory_observer: Default::default(),
             inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
-            pending_seats: Mutex::new(HashMap::new()),
-            auto_reservations: Mutex::new((Vec::new(), Vec::new())),
+            seat_selection: tokio::sync::Mutex::new(()),
+            proxy_inventory,
+            pending_seats: Mutex::new(Vec::new()),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
             proxy_discovery_inflight: Mutex::new(std::collections::HashSet::new()),

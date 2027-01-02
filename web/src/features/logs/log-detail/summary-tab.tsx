@@ -305,7 +305,6 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
   return items
 }
 
-// 观察放行会在原裁决上追加原因。投递前拦截则只写错误码和终态。
 function foreignSessionVerdict(row: UsageLogRow) {
   const codes = [row.errorCode, row.finalState]
   if (codes.includes('session_verification_unavailable')) {
@@ -751,11 +750,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '上游账号触发额度上限或安全闸门，请查看槽位额度并等待重置，或增配账号分流。',
@@ -766,11 +761,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看槽位额度', ...vmTarget })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '账号或分组池触发速率或会话限制，处于冷却窗口内，可稍后重试或查看槽位状态。',
@@ -781,11 +772,7 @@ function resolveFailureGuidance(
     const actions: FailureAction[] = []
     if (canOpenVm) actions.push({ label: '查看虚拟机状态', to: '/vm' })
     if (canImportAccount) {
-      actions.push({
-        label: '导入新账号',
-        to: '/import',
-        search: { tab: 'account' },
-      })
+      actions.push({ label: '导入新账号', to: '/import' })
     }
     return {
       hint: '当前没有可调度的空闲账号（可能已满载、限流或未开启调度）。',
@@ -829,7 +816,6 @@ function resolveFailureGuidance(
   return null
 }
 
-/** 「概览」：hub SummaryTab 的各区块，按 vm2api 实有字段取舍。 */
 export function SummaryTab({
   row,
   scrollToRedirect,
@@ -850,7 +836,11 @@ export function SummaryTab({
   const committedFailure = isCommittedFailure(row.statusCode, row.finalState)
   const success = !committedFailure && isSuccessStatus(row.statusCode)
   const slotCode =
-    row.vmCode || row.vmId || row.vmName || row.providerChain?.length
+    row.displayVmCode ||
+    row.vmCode ||
+    row.vmId ||
+    row.vmName ||
+    row.providerChain?.length
       ? finalProviderName(row)
       : null
   const clientSession = clientSessionLabel(row)
@@ -888,6 +878,7 @@ export function SummaryTab({
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
+      key !== 'service_tier_trace' &&
       !(cooldown && COOLDOWN_DETAIL_KEYS.has(key)) &&
       !(
         key === 'gemini_lineage_telemetry' &&
@@ -1144,6 +1135,13 @@ export function SummaryTab({
                   )}
                 </span>
               ) : null}
+              {row.displayVmCode === slotCode &&
+                row.vmCode &&
+                row.vmCode !== slotCode && (
+                  <span>
+                    原号 {row.vmCode} · {row.vmId}
+                  </span>
+                )}
               {slotEmail && slotEmail !== slotCode ? (
                 <span
                   className='max-w-full min-w-0 break-all sm:truncate'
@@ -1551,6 +1549,66 @@ export function SummaryTab({
                 {formatCurrency(totalCost, 8)}
               </span>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {row.serviceTierTrace ? (
+        <div className='space-y-2'>
+          <SectionTitle icon={Settings2} color='text-amber-600'>
+            推理速度档位核对
+          </SectionTitle>
+          <div className='space-y-1.5 rounded-lg border bg-card p-3 text-xs'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>分组池策略</span>
+              <Badge variant='outline' className='font-mono text-[11px]'>
+                {row.serviceTierTrace.policy === 'force_fast'
+                  ? '强制 Fast (force_fast)'
+                  : row.serviceTierTrace.policy === 'force_standard'
+                    ? '强制 Standard (force_standard)'
+                    : '跟随客户端 (follow_client)'}
+              </Badge>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>客户端原始档位</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.client === 'fast_alias'
+                  ? 'Fast (-fast 别名)'
+                  : row.serviceTierTrace.client || '未指定'}
+              </span>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>网关实际出站</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.outbound || 'standard'}
+              </span>
+            </div>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-muted-foreground'>上游档位回显</span>
+              <span className='font-mono'>
+                {row.serviceTierTrace.upstreamUnknown
+                  ? '未知'
+                  : row.serviceTierTrace.upstreamFallback
+                    ? `${row.serviceTierTrace.upstream}（上游回显回落）`
+                    : row.serviceTierTrace.upstream}
+              </span>
+            </div>
+            {row.serviceTierTrace.fallbackReason ? (
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <span className='text-muted-foreground'>回退原因</span>
+                <span className='font-mono text-amber-700 dark:text-amber-300'>
+                  {row.serviceTierTrace.fallbackReason === 'model_unsupported'
+                    ? '模型不支持 Fast (model_unsupported)'
+                    : row.serviceTierTrace.fallbackReason ===
+                        'endpoint_unsupported'
+                      ? '端点不支持 Fast (endpoint_unsupported)'
+                      : row.serviceTierTrace.fallbackReason ===
+                          'account_unsupported'
+                        ? '账号不支持 Fast (account_unsupported)'
+                        : row.serviceTierTrace.fallbackReason}
+                </span>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

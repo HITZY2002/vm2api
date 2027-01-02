@@ -61,10 +61,10 @@ describe('normalizeVmConfig', () => {
       },
     })
     expect(normalizeVmConfig({ default_computer_os: 'win32' })).toMatchObject({
-      default_computer_os: 'linux',
+      default_computer_os: 'windows',
     })
     expect(normalizeVmConfig({ default_computer_os: 'Darwin' })).toMatchObject({
-      default_computer_os: 'linux',
+      default_computer_os: 'macos',
     })
     expect(normalizeVmConfig({ default_computer_os: 'auto' })).toMatchObject({
       default_computer_os: 'linux',
@@ -110,12 +110,11 @@ describe('vmConfigFieldErrors', () => {
       vmConfigFieldErrors({ default_runtime: 'xen' }).default_runtime
     ).toBeTruthy()
     expect(vmConfigFieldErrors({ default_computer_os: 'linux' })).toEqual({})
-    expect(
-      vmConfigFieldErrors({ default_computer_os: 'macos' }).default_computer_os
-    ).toBe('仅支持 linux')
+    expect(vmConfigFieldErrors({ default_computer_os: 'macos' })).toEqual({})
+    expect(vmConfigFieldErrors({ default_computer_os: 'windows' })).toEqual({})
     expect(
       vmConfigFieldErrors({ default_computer_os: 'beos' }).default_computer_os
-    ).toBe('仅支持 linux')
+    ).toBe('须为 linux、macos、windows 或 auto')
     expect(vmConfigFieldErrors({ mac_oui: 'zz:zz:zz' }).mac_oui).toBeTruthy()
   })
 })
@@ -263,7 +262,6 @@ describe('memory raise', () => {
   })
 
   it('drops a stale target after a successful raise', () => {
-    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到最小可提档 3g。
     const after = memoryRaiseOptions('2g')
     expect(memoryRaiseTarget('2g', after)).toBe('3g')
     expect(memoryRaiseTarget(null, after)).toBe('3g')

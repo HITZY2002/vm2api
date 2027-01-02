@@ -12,7 +12,7 @@ import {
   keyUsable,
   modelEntries,
   parseKeys,
-  selectableProxies,
+  channelProxyChoices,
   type StatusContext,
 } from './channel-model'
 import { classifyFailure, rowReason, sentence } from './failures'
@@ -77,12 +77,26 @@ describe('每把密钥的代理', () => {
     expect(keyProxy({ proxy_id: 'px-gone' }, proxies).kind).toBe('gone')
     expect(keyProxy({ proxy_id: 'px-off' }, proxies).kind).toBe('off')
     expect(keyProxy({ proxy_id: 'px-a' }, undefined).kind).toBe('unknown')
-    // 探测没通的只是标一下，仍然能走、能选。
     expect(keyProxy({ proxy_id: 'px-probed-out' }, proxies).kind).toBe('proxy')
-    expect(selectableProxies(proxies).map((p) => [p.id, p.dead])).toEqual([
+    const choices = channelProxyChoices(proxies)
+    expect(
+      choices
+        .filter((p) => !p.reason)
+        .map((p) => [p.id, p.row.status === 'dead'])
+    ).toEqual([
       ['px-a', true],
       ['px-probed-out', true],
     ])
+    expect(choices.find((p) => p.id === 'px-off')?.reason).toBe('已停用')
+    expect(choices.some((p) => p.id === 'px-local')).toBe(false)
+  })
+
+  it('渠道走专属出口不受槽位名额影响', () => {
+    const [choice] = channelProxyChoices([
+      { id: 'full', bind_limit: 1, bound_vm_ids: ['vm'] },
+    ])
+    expect(choice.remaining).toBeNull()
+    expect(choice.reason).toBeUndefined()
   })
 })
 
@@ -106,7 +120,6 @@ describe('状态', () => {
       id: 'allbad',
       group: 'fix',
     })
-    // 池还没读到时不能说「还没接完」。
     expect(channelHealth(ep([{}]), ctx(), {}).id).toBe('untested')
     expect(channelHealth(ep([{}]), ctx(), { hasCallers: false }).id).toBe(
       'nokey'

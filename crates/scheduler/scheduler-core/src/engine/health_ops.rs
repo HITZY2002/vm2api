@@ -82,6 +82,11 @@ impl SchedulerEngine {
             return (!health.available()).then_some(health.status);
         }
         let reason = match verdict.credential {
+            credential_health::CredentialState::NeedsUserAction { .. }
+                if verdict.has_identity_drift() =>
+            {
+                "identity_drift"
+            }
             credential_health::CredentialState::NeedsUserAction { action } => {
                 user_action_unschedulable_reason(action)
             }
@@ -93,7 +98,44 @@ impl SchedulerEngine {
         Some(reason)
     }
 
-    /// Lock order: read `health_tracker` before locking `NodeMutable::inner`; leaves Off/Shadow/SuspectedBan untouched.
+    fn clear_identity_drift_lock(&self, node_key: &str) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if !st.permanent_unschedulable
+                && st.dataplane_locked_unschedulable
+                && st.unschedulable_reason.as_deref() == Some("identity_drift")
+            {
+                st.clear_credential_lock();
+                st.sync_fast(&rt.fast);
+            }
+        }
+    }
+
+    pub fn clear_identity_drift_after_reauth(&self, node_key: NodeKey) {
+        let guard = self.health_tracker.lock_codex(&node_key);
+        let now = self.now_ms();
+        if !self
+            .health_tracker
+            .verdict_for(&node_key, now)
+            .is_some_and(|v| v.has_identity_drift())
+        {
+            return;
+        }
+        let req = HealthCredentialReplacedRequest {
+            node_key,
+            ..Default::default()
+        };
+        if self
+            .health_tracker
+            .credential_replaced_request(&req, &self.delta_ring, now)
+            .cleared
+        {
+            self.clear_identity_drift_lock(&req.node_key);
+            drop(guard);
+            self.try_handoff_for_node(&req.node_key);
+        }
+    }
+
     pub(super) fn replay_enforced_health_verdict(
         &self,
         node_key: &str,
@@ -104,6 +146,7 @@ impl SchedulerEngine {
         if !self.health_tracker.uses_gemini_model_test(node_key)
             && policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce
         {
+            self.clear_identity_drift_lock(node_key);
             return None;
         }
         let _guard = self.health_tracker.lock_codex(node_key);
@@ -263,6 +306,25 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        if lease.node_type == NodeType::GeminiEnv
+            && failure.http_status == 429
+            && failure.error_class == ErrorClass::QuotaExhausted
+            && failure.error_signature.as_deref() == Some(health::GEMINI_MODEL_QUOTA_EXHAUSTED)
+            && failure.retry_after_sec.is_some_and(|delay| delay > 0)
+        {
+            health::apply_gemini_host_scoped_cooldown(
+                lease,
+                failure,
+                failure.error_class,
+                Some(snap),
+                &self.nodes,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+            self.persistence_wake.notify_one();
+            return FailureVerdict::Recorded;
+        }
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
             let _guard = self.health_tracker.lock_codex(&lease.node_key);
             let eff_class = health::infer_error_class(failure);
@@ -669,10 +731,7 @@ impl SchedulerEngine {
                             ErrorClass::PermanentBan | ErrorClass::AuthError
                         ) =>
                     {
-                        self.apply_credential_lock(
-                            &lease.node_key,
-                            user_action_unschedulable_reason(action),
-                        );
+                        self.apply_health_verdict_to_node(&lease.node_key, v);
                         self.events.emit(
                             SchedulerEventKind::NodeCooldown,
                             Some(lease.resolved_pool_id.clone()),
@@ -852,6 +911,14 @@ impl SchedulerEngine {
         }
         for nk in &due {
             self.resolve_transient_ban(nk, now);
+            if let Some(rt) = self.nodes.get(nk) {
+                let mut st = rt.inner.lock();
+                if st.recovery_warmup_until_ms > 0 && st.recovery_warmup_until_ms <= now {
+                    st.recovery_warmup_max_concurrency = None;
+                    st.recovery_warmup_until_ms = 0;
+                    st.sync_fast(&rt.fast);
+                }
+            }
             self.try_handoff_for_node(nk);
             self.schedule_node_wakeup_if_needed(nk, now);
         }
@@ -913,7 +980,9 @@ impl SchedulerEngine {
         grant: &scheduler_proto::CodexGrant,
     ) -> UnrestResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
-        if !self.health_tracker.accepts(&req.node_key, grant) {
+        if !self.health_tracker.accepts(&req.node_key, grant)
+            || (!req.credential_replaced && self.identity_drift_locked(&req.node_key))
+        {
             return UnrestResponse {
                 ok: false,
                 node_key: req.node_key,
@@ -966,5 +1035,13 @@ impl SchedulerEngine {
         drop(guard);
         self.try_handoff_for_node(&req.node_key);
         resp
+    }
+
+    pub fn identity_drift_locked(&self, node_key: &str) -> bool {
+        self.nodes.get(node_key).is_some_and(|rt| {
+            let st = rt.inner.lock();
+            st.dataplane_locked_unschedulable
+                && st.unschedulable_reason.as_deref() == Some("identity_drift")
+        })
     }
 }

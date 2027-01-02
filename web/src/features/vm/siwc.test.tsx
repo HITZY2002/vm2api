@@ -24,6 +24,7 @@ import { CodexBatch, ProxyCell } from '@/features/import/codex-batch'
 import { NewSlotRow, SiwcBatch } from '@/features/import/siwc-batch'
 import {
   removeSiwcLeftovers,
+  regenerateSiwcLinks,
   retrySiwcNewRow,
   setSiwcRowProxyChoice,
   startSiwcCreateBatch,
@@ -268,6 +269,8 @@ describe('批量提交', () => {
     expect(html).toContain('未绑出口')
     expect(html).toContain('从零新建槽并生成链接')
     expect(html).toContain('建槽并生成链接')
+    expect(html).toContain('代理和规格')
+    expect(html).toContain('上线验证')
     expect(html.match(/>生成链接</g)).toHaveLength(1)
     for (const name of ['已上号', '有凭证', 'Claude 槽'])
       expect(html).not.toContain(name)
@@ -280,7 +283,6 @@ describe('SIWC 槽的标识', () => {
     expect(vmHasAccount(empty)).toBe(false)
     expect(slotUnboundLabel({ siwc: signedIn.siwc })).toBe('未绑定邮箱')
     expect(availabilityStateOf(signedIn)).toBe('unavailable')
-    // 后端判定字段再乐观，也不能显示成可用。
     expect(
       availabilityStateOf({ ...signedIn, availability_state: 'available' })
     ).toBe('unavailable')
@@ -331,6 +333,174 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
     useSiwcBatch.setState({ newRows: [], existingRows: {} })
   })
 
+  it('刷新后新槽和已有槽都保留原绑定，回调前重新核对', async () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+      removeItem: (key: string) => saved.delete(key),
+    })
+    const { useAuthStore } = await import('@/stores/auth-store')
+    useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const newLink = { ...link(1, Date.now() + 60000), proxyId: 'px-a' }
+    const existing = { ...link(2, Date.now() + 60000), proxyId: 'px-b' }
+    useSiwcBatch.setState({
+      newRows: [
+        {
+          key: 'a',
+          label: 'a',
+          status: 'waiting',
+          message: '',
+          vmId: newLink.vmId,
+          proxyChoice: 'px-a',
+          proxyId: 'px-a',
+          proxyLabel: 'A',
+          proxySource: 'manual',
+          link: newLink,
+        },
+      ],
+      existingRows: { [existing.vmId]: { link: existing } },
+    })
+    expect([...saved.values()].join('')).not.toMatch(
+      /https:|panel-test|authUrl|"code"|"url"/
+    )
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ token: 'panel-test', user: 'operator' })
+    const restored = await import('@/features/import/siwc-batch-store')
+    const { hasPendingBatches } =
+      await import('@/features/auth/pending-batches')
+    expect(hasPendingBatches()).toBe(true)
+    const sent: string[] = []
+    let rebound = false
+    vi.mocked(api).mockImplementation(async (path) => {
+      const slot = path.includes(`/${existing.vmId}`) ? existing : newLink
+      if (path.includes('?refresh=1'))
+        return {
+          vm: { id: slot.vmId, proxy_id: rebound ? 'px-a' : slot.proxyId },
+        }
+      if (path.endsWith('/generate-auth-url'))
+        return {
+          auth_url: slot.authUrl,
+          proxy_id: slot.proxyId,
+          session_id: slot.sessionId,
+          state: slot.state,
+          expires_at: slot.expiresAt,
+        }
+      if (path.endsWith('/oauth/exchange-code')) sent.push(path)
+      return {}
+    })
+    expect(restored.allSiwcLinks(restored.useSiwcBatch.getState())).toEqual([])
+    await restored.reconcileSiwcBatch()
+    expect(restored.allSiwcLinks(restored.useSiwcBatch.getState())).toEqual(
+      [newLink, existing].map((link) => ({ ...link, authUrl: '' }))
+    )
+    expect(hasPendingBatches()).toBe(true)
+    rebound = true
+    const result = await restored.submitAllSiwcCallbacks(
+      new QueryClient(),
+      [callback(existing.state), callback(newLink.state)].join('\n'),
+      Date.now()
+    )
+    expect(result).toMatchObject({ done: 1, failed: 1 })
+    expect(sent).toEqual([`/api/panel/vms/${newLink.vmId}/oauth/exchange-code`])
+    expect(
+      restored.useSiwcBatch.getState().existingRows[existing.vmId].error
+    ).toContain('重新生成')
+    expect(hasPendingBatches()).toBe(false)
+    restored.useSiwcBatch.setState({ existingRows: {} })
+    expect(hasPendingBatches()).toBe(false)
+    auth.useAuthStore.setState({ token: '', user: '' })
+    useAuthStore.setState({ token: '', user: '' })
+    expect(saved.size).toBe(0)
+  })
+
+  it('新建和已有空槽失败行刷新后仍可重试，核对时保护，核对后允许换版', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
+    const saved = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => saved.get(k) ?? null,
+      setItem: (k: string, v: string) => saved.set(k, v),
+      removeItem: (k: string) => saved.delete(k),
+    })
+    vi.resetModules()
+    const auth = await import('@/stores/auth-store')
+    auth.useAuthStore.setState({ user: 'sample', token: 'sample' })
+    const store = await import('@/features/import/siwc-batch-store')
+    const guard = await import('@/features/auth/pending-batches')
+    const row = {
+      key: 's',
+      label: 's',
+      status: 'failed',
+      message: 'error',
+      vmId: 'sample-1',
+      proxyId: 'px',
+      proxyChoice: 'px',
+      proxySource: 'manual',
+      proxyLabel: 'a',
+    } as const
+    store.useSiwcBatch.setState({
+      newRows: [row],
+      existingRows: { 'sample-2': { error: 'error', proxyId: 'px' } },
+    })
+    expect(guard.hasPendingBatches()).toBe(false)
+    vi.resetModules()
+    ;(await import('@/stores/auth-store')).useAuthStore.setState({
+      user: 'sample',
+      token: 'sample',
+    })
+    const restored = await import('@/features/import/siwc-batch-store')
+    const { hasPendingBatches } =
+      await import('@/features/auth/pending-batches')
+    vi.mocked(api).mockImplementation(async (path) => ({
+      vm: { id: path.split('/')[4].split('?')[0], proxy_id: 'px' },
+    }))
+    const checking = restored.reconcileSiwcBatch()
+    expect(hasPendingBatches()).toBe(true)
+    await checking
+    expect(hasPendingBatches()).toBe(false)
+    expect(restored.useSiwcBatch.getState().newRows[0].status).toBe('failed')
+    expect(
+      restored.useSiwcBatch.getState().existingRows['sample-2'].error
+    ).toBeTruthy()
+    vi.unstubAllGlobals()
+  })
+
+  it('已有槽批量重发仅处理过期或没有地址的待登录行', async () => {
+    const slots = [
+      link(1, Date.now() + 60000),
+      link(2, 1),
+      link(3, Date.now() + 60000),
+    ]
+    useSiwcBatch.setState({
+      existingRows: Object.fromEntries(
+        slots.map((l, i) => [
+          l.vmId,
+          { link: { ...l, proxyId: 'px', authUrl: i === 2 ? '' : l.authUrl } },
+        ])
+      ),
+    })
+    const sent: string[] = []
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path.includes('?refresh=1'))
+        return { vm: { id: path.split('/')[4].split('?')[0], proxy_id: 'px' } }
+      sent.push(path)
+      return {
+        auth_url: 'https://example.test/new',
+        proxy_id: 'px',
+        session_id: 'sample',
+        state: 'sample',
+        expires_at: Date.now() + 60000,
+      }
+    })
+    await regenerateSiwcLinks(new QueryClient(), 'sample')
+    expect(sent.sort()).toEqual(
+      slots
+        .slice(1)
+        .map((l) => `/api/panel/vms/${l.vmId}/oauth/generate-auth-url`)
+    )
+  })
+
   it('从零新建多槽：随机分散代理、单槽满额不影响其他槽、重试不重复建槽', async () => {
     const client = new QueryClient()
     let created = 0
@@ -340,6 +510,9 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       'px-b': [],
     }
     const deleted: string[] = []
+    const exchanges: string[] = []
+    const binding = (id: string) =>
+      Object.keys(bound).find((pid) => bound[pid].includes(id))
     vi.mocked(api).mockImplementation(async (path, opts = {}) => {
       const method = opts.method ?? 'GET'
       const body = opts.body ? JSON.parse(String(opts.body)) : undefined
@@ -400,6 +573,7 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
         const id = String(path).split('/')[4]
         return {
           auth_url: `https://auth.example.invalid/${id}`,
+          proxy_id: binding(id),
           session_id: `sess-${id}`,
           state: `st-${id}`,
           expires_at: NOW + 600_000,
@@ -407,6 +581,7 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       }
       if (String(path).endsWith('/oauth/exchange-code')) {
         const id = String(path).split('/')[4]
+        exchanges.push(id)
         return { vm: { id, siwc: { email: `${id}@example.invalid` } } }
       }
       if (method === 'DELETE') {
@@ -415,7 +590,15 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
         return {}
       }
       if (String(path).includes('?refresh=1')) {
-        return { vm: { has_token: false, has_refresh: false } }
+        const id = String(path).split('/')[4].split('?')[0]
+        return {
+          vm: {
+            id,
+            proxy_id: binding(id),
+            has_token: false,
+            has_refresh: false,
+          },
+        }
       }
       return {}
     })
@@ -443,24 +626,31 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
       new Set(['px-a', 'px-b'])
     )
 
-    // 未改选直接重试：沿用 px-full。
     await retrySiwcNewRow(client, after[0], 'vm2api')
     expect(useSiwcBatch.getState().newRows[0]).toMatchObject({
       status: 'failed',
       proxyId: 'px-full',
     })
 
-    // 改选 px-a 后重试成功建槽并生成链接。
     setSiwcRowProxyChoice(after[0].key, 'px-a')
     await retrySiwcNewRow(client, useSiwcBatch.getState().newRows[0], 'vm2api')
     const retried = useSiwcBatch.getState().newRows[0]
     expect(retried.status).toBe('waiting')
     expect(retried.vmId).toBe('vm-new-3')
 
-    // 提交回调给其中一台，再清理剩余空槽：已上号的不删，未上号的删掉。
     const cb = `http://127.0.0.1:1455/auth/callback?code=c1&state=${after[1].link!.state}&client_id=app_1`
     await submitAllSiwcCallbacks(client, cb, NOW)
     expect(useSiwcBatch.getState().newRows[1].status).toBe('done')
+    const old = after[2].proxyId!
+    const next = old === 'px-a' ? 'px-b' : 'px-a'
+    bound[old] = bound[old].filter((id) => id !== after[2].vmId)
+    bound[next].push(after[2].vmId!)
+    await submitAllSiwcCallbacks(client, callback(after[2].link!.state), NOW)
+    expect(exchanges).toEqual([after[1].vmId])
+    expect(useSiwcBatch.getState().newRows[2]).toMatchObject({
+      status: 'failed',
+      link: undefined,
+    })
     await removeSiwcLeftovers(client)
     expect(deleted).toContain(after[2].vmId)
     expect(deleted).toContain(retried.vmId)
@@ -542,7 +732,6 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
     expect(singleHtml).not.toContain('撤回同意')
     expect(singleHtml).not.toContain('重新阅读')
 
-    // 状态栏为纯只读入口，不含撤回同意按钮。
     const barHtml = render(<SiwcTermsStatusBar state={olderAccepted} />)
     expect(barHtml).toContain('查看风险提示')
     expect(barHtml).not.toContain('撤回同意')
@@ -569,12 +758,12 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
     expect(api).not.toHaveBeenCalled()
   })
 
-  it('槽已建好但代理随后坏掉时，不能直接换代理并明确提示先清理空槽再重试；清理后才允许换代理', () => {
+  it('单行确认清理空槽后才允许换代理', () => {
     const proxyState: BatchProxyOptionsState = {
       isLoading: false,
       isError: false,
       pool: { proxies: [], poolLimit: 5, degradedPoolIds: new Set<string>() },
-      selectable: [],
+      selection: { choices: [], actions: [], options: [] },
       randomEligible: [],
       randomSeats: 0,
       labelOpts: {},
@@ -596,7 +785,7 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
         proxyState={proxyState}
       />
     )
-    expect(codexWithSlot).toContain('先清理空槽')
+    expect(codexWithSlot).toContain('换代理重试')
     expect(codexWithSlot).not.toContain('更改 账号 1 的代理')
 
     const codexWithoutSlot = render(
@@ -615,7 +804,7 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
         proxyState={proxyState}
       />
     )
-    expect(codexWithoutSlot).not.toContain('先清理空槽')
+    expect(codexWithoutSlot).not.toContain('换代理重试')
     expect(codexWithoutSlot).toContain('更改 账号 1 的代理')
 
     const siwcWithSlot = render(
@@ -636,7 +825,7 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
         onRetry={() => {}}
       />
     )
-    expect(siwcWithSlot).toContain('先清理空槽')
+    expect(siwcWithSlot).toContain('换代理重试')
     expect(siwcWithSlot).not.toContain('更改 新建槽位 1 的代理')
 
     const siwcWithoutSlot = render(
@@ -656,7 +845,7 @@ describe('SIWC 一次性风险提示门禁与接口对接', () => {
         onRetry={() => {}}
       />
     )
-    expect(siwcWithoutSlot).not.toContain('先清理空槽')
+    expect(siwcWithoutSlot).not.toContain('换代理重试')
     expect(siwcWithoutSlot).toContain('更改 新建槽位 1 的代理')
   })
 })

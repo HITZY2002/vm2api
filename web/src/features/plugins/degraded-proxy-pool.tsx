@@ -1,12 +1,12 @@
-import { memo, useCallback, useDeferredValue, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { AlertTriangle, Import, ListChecks, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -14,8 +14,8 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
@@ -27,11 +27,8 @@ import {
 } from '@/features/proxies/proxy-batch-model'
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import { ProxySchemeToggle } from '@/features/proxies/proxy-scheme-toggle'
-import {
-  proxyBindLimit,
-  proxyBoundIds,
-  proxyLabel,
-} from '@/features/proxies/proxy-sort'
+import { ProxyMenu, ProxySheetContent } from '@/features/proxies/proxy-select'
+import { vmSeatsOf, proxyLabel } from '@/features/proxies/proxy-sort'
 import {
   proxyFieldClass,
   proxyLatencyTone,
@@ -54,13 +51,13 @@ import {
   leavesNoneToAssign,
   poolBindLimit,
   poolErrorText,
-  searchPoolChoices,
+  degradedPoolChoices,
   setAllChecked,
 } from './degraded-pool'
 
-/** 状态、延迟、已绑/上限，名单和选择框共用。 */
 function ProxyFacts({ proxy, limit }: { proxy: VmProxySnap; limit: number }) {
   const tone = proxyStatusTone(proxy)
+  const usage = vmSeatsOf(proxy, limit)
   return (
     <span className='flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs tabular-nums'>
       <StatusMark
@@ -70,40 +67,11 @@ function ProxyFacts({ proxy, limit }: { proxy: VmProxySnap; limit: number }) {
         {proxy.latency_ms != null ? `${proxy.latency_ms}ms` : '—'}
       </span>
       <span className='text-muted-foreground'>
-        已绑 {proxyBoundIds(proxy).length}/{proxyBindLimit(proxy, limit)}
+        {usage.used === null ? '名额未知' : `已绑 ${usage.used}/${usage.limit}`}
       </span>
     </span>
   )
 }
-
-const ChoiceRow = memo(function ChoiceRow({
-  proxy,
-  limit,
-  checked,
-  onToggle,
-}: {
-  proxy: VmProxySnap
-  limit: number
-  checked: boolean
-  onToggle: (proxy: VmProxySnap, checked: boolean) => void
-}) {
-  return (
-    <li>
-      <label className='flex min-h-11 cursor-pointer items-center gap-3 px-3 py-2 hover:bg-muted/50'>
-        <Checkbox
-          checked={checked}
-          onCheckedChange={(next) => onToggle(proxy, next === true)}
-        />
-        <span className='flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-3'>
-          <span className='field-host min-w-0 text-xs break-all'>
-            {proxyLabel(proxy)}
-          </span>
-          <ProxyFacts proxy={proxy} limit={limit} />
-        </span>
-      </label>
-    </li>
-  )
-})
 
 function PickerForm({
   proxies,
@@ -118,63 +86,28 @@ function PickerForm({
   saving: boolean
   onSave: (change: DegradedPoolChange) => void
 }) {
-  // 打开时的名单；保存只提交相对它的增减。
   const [initial] = useState(() => new Set(listed))
   const [selected, setSelected] = useState<ReadonlySet<string>>(initial)
-  const [search, setSearch] = useState('')
-  const query = useDeferredValue(search)
-  const rows = useMemo(
-    () => searchPoolChoices(proxies, query),
-    [proxies, query]
+  const choices = useMemo(
+    () => degradedPoolChoices(proxies, limit),
+    [proxies, limit]
   )
-  const allChecked =
-    rows.length > 0 && rows.every((p) => selected.has(p.id || ''))
-  const toggle = useCallback((proxy: VmProxySnap, checked: boolean) => {
-    setSelected((cur) => setAllChecked(cur, [proxy], checked))
-  }, [])
   const { add, remove } = degradedPoolChange(initial, selected, proxies)
   const noneLeft = leavesNoneToAssign(proxies, initial, selected, limit)
 
   return (
     <>
-      <div className='flex flex-col gap-2 sm:flex-row sm:items-center'>
-        <Input
-          type='search'
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder='搜索地址或名称'
-          aria-label='搜索代理节点'
-        />
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          disabled={rows.length === 0 || query !== search}
-          onClick={() =>
-            setSelected((cur) => setAllChecked(cur, rows, !allChecked))
-          }
-        >
-          {allChecked ? '取消' : '勾选'}全部 {rows.length} 个
-          {query.trim() ? '搜索结果' : '节点'}
-        </Button>
-      </div>
-      {rows.length ? (
-        <ul className='max-h-[50dvh] divide-y overflow-y-auto overscroll-contain rounded-lg border'>
-          {rows.map((proxy) => (
-            <ChoiceRow
-              key={proxy.id}
-              proxy={proxy}
-              limit={limit}
-              checked={selected.has(proxy.id || '')}
-              onToggle={toggle}
-            />
-          ))}
-        </ul>
-      ) : (
-        <p className='rounded-lg border px-3 py-6 text-center text-sm text-muted-foreground'>
-          {query.trim() ? '没有匹配的节点。' : '代理池里还没有可选的节点。'}
-        </p>
-      )}
+      <ProxyMenu
+        choices={choices}
+        multiple={{
+          selected,
+          onToggleAll: (rows, checked) =>
+            setSelected((cur) => setAllChecked(cur, rows, checked)),
+        }}
+        onChange={(id) =>
+          setSelected((cur) => setAllChecked(cur, [{ id }], !cur.has(id)))
+        }
+      />
       {noneLeft ? (
         <p
           role='alert'
@@ -187,13 +120,13 @@ function PickerForm({
           保存后，名单外没有能自动分配的代理节点。新账号会分不到代理，或只能用本地代理。
         </p>
       ) : null}
-      <DialogFooter className='items-center'>
+      <DialogFooter className='shrink-0 flex-row items-center justify-between gap-2 p-3 sm:justify-between'>
         <span className='text-xs text-muted-foreground tabular-nums'>
           新加入 {add.length} 个，移除 {remove.length} 个
         </span>
         <Button
           type='button'
-          size='sm'
+          className='min-h-11'
           loading={saving}
           disabled={saving || add.length + remove.length === 0}
           onClick={() => onSave({ add, remove })}
@@ -211,7 +144,6 @@ function ImportForm({
   onImport,
 }: {
   importing: boolean
-  /** 上次导入里无法识别的行数。 */
   failed: number
   onImport: (text: string, scheme: ProxyScheme) => void
 }) {
@@ -269,13 +201,12 @@ function ImportForm({
   )
 }
 
-/** 降级检测的专属代理池：改动即时保存，不跟随下方的「保存配置」。 */
 export function DegradedProxyPool() {
+  const mobile = useIsMobile()
   const pool = useQuery(proxiesQueryOptions())
   const qc = useQueryClient()
   const refresh = useRefreshProxies()
   const [dialog, setDialog] = useState<'pick' | 'import' | null>(null)
-  // 每批导入各探测各的；探测期间可以继续改名单或再导入。
   const [probes, setProbes] = useState<ReadonlyMap<symbol, ProxyBatchProgress>>(
     new Map()
   )
@@ -340,6 +271,17 @@ export function DegradedProxyPool() {
   const total = (key: 'completed' | 'total') =>
     running.reduce((sum, p) => sum + p[key], 0)
 
+  const picker = (
+    <PickerForm
+      proxies={pool.data?.proxies ?? []}
+      listed={degradedPoolIds(pool.data)}
+      limit={limit}
+      saving={change.isPending}
+      onSave={(v) => change.mutate(v)}
+    />
+  )
+  const description =
+    '本地代理不能加入名单。自动切换只会使用连通且有空位的节点。'
   return (
     <section
       aria-labelledby='degraded-pool-title'
@@ -355,16 +297,38 @@ export function DegradedProxyPool() {
           </p>
         </div>
         <div className='flex shrink-0 flex-wrap gap-2'>
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={!pool.data || busy}
-            onClick={() => setDialog('pick')}
+          <Dialog
+            open={dialog === 'pick'}
+            onOpenChange={(open) => setDialog(open ? 'pick' : null)}
           >
-            <ListChecks aria-hidden='true' />
-            从代理池选择
-          </Button>
+            <DialogTrigger asChild>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={!pool.data || busy}
+              >
+                <ListChecks aria-hidden='true' />
+                从代理池选择
+              </Button>
+            </DialogTrigger>
+            {mobile ? (
+              <ProxySheetContent open={dialog === 'pick'} label='从代理池选择'>
+                <p className='px-4 pt-2 text-xs text-muted-foreground'>
+                  {description}
+                </p>
+                {picker}
+              </ProxySheetContent>
+            ) : (
+              <DialogContent className='gap-0 p-3 sm:max-w-xl'>
+                <DialogHeader className='px-3 pt-3'>
+                  <DialogTitle>从代理池选择</DialogTitle>
+                  <DialogDescription>{description}</DialogDescription>
+                </DialogHeader>
+                {picker}
+              </DialogContent>
+            )}
+          </Dialog>
           <Button
             type='button'
             size='sm'
@@ -476,26 +440,6 @@ export function DegradedProxyPool() {
         </p>
       ) : null}
 
-      <Dialog
-        open={dialog === 'pick'}
-        onOpenChange={(open) => setDialog(open ? 'pick' : null)}
-      >
-        <DialogContent className='sm:max-w-2xl'>
-          <DialogHeader>
-            <DialogTitle>从代理池选择</DialogTitle>
-            <DialogDescription>
-              勾选达到降级阈值后可以换到的节点。本地代理不能选。
-            </DialogDescription>
-          </DialogHeader>
-          <PickerForm
-            proxies={pool.data?.proxies ?? []}
-            listed={degradedPoolIds(pool.data)}
-            limit={limit}
-            saving={change.isPending}
-            onSave={(v) => change.mutate(v)}
-          />
-        </DialogContent>
-      </Dialog>
       <Dialog
         open={dialog === 'import'}
         onOpenChange={(open) => setDialog(open ? 'import' : null)}

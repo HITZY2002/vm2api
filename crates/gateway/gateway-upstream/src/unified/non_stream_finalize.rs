@@ -1,9 +1,3 @@
-//! Non-streaming response collection and post-lease-release finalization helpers.
-//!
-//! Extracted verbatim from `execute_unified_inner` Step 5 non-streaming paths. Lease commit/release,
-//! sanitizer prefix-cache confirmation, quota-read completion, and all retry/failover error branches
-//! remain directly inside `execute_unified_inner`.
-
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
     ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
@@ -172,7 +166,6 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) upstream_model: &'a str,
     pub(super) target_channel: TargetChannel,
     pub(super) is_official_aux: bool,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
     pub(super) risk_platform: Option<&'static str>,
     pub(super) attempt_outbound_epoch: &'a str,
     pub(super) effective_pre_session_id: &'a Option<CompactString>,
@@ -217,7 +210,6 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) is_official_aux: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) is_gemini_compact: bool,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
     pub(super) risk_platform: Option<&'static str>,
     pub(super) session_id: &'a CompactString,
     pub(super) attempt_outbound_epoch: &'a str,
@@ -244,6 +236,9 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) attempt_base_gemini_conv_id: Option<&'a str>,
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
+    pub(super) service_tier_policy: gateway_ir::PoolServiceTierPolicy,
+    pub(super) outbound_service_tier: Option<String>,
+    pub(super) service_tier_trace: Option<super::billing_and_logging::ServiceTierTrace>,
     pub(super) jev_state: &'a Option<String>,
     pub(super) intercept: &'a Option<String>,
     pub(super) started_at: Instant,
@@ -263,8 +258,6 @@ impl FailoverRunner {
         reply_injection: Option<&std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
-        // The response side of `claude-translation`: the native passthrough keeps its raw
-        // Anthropic body, so the segments are appended to the content blocks directly —
         // display copy only, never touching usage or the gateway's records.
         if let Some(reply) = reply_injection
             && let Ok(mut body) = serde_json::from_slice::<Value>(&native.body_bytes)
@@ -343,7 +336,6 @@ impl FailoverRunner {
                 );
             }
         }
-        // Proactively record any `tool_use` IDs emitted by a refused turn.
         let native_stop_str = flat_stop_reason_to_log(&native.stop_reason);
         if stop_reason_denies_tool_continuation(
             native_stop_str.as_deref(),
@@ -375,9 +367,6 @@ impl FailoverRunner {
             }
         }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
-        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        // Structured upstream policy stops (`refusal` / `content_filter`) do feed Safe-JEV's
-        // opt-in async telemetry when Safe-JEV previously passed the request.
         super::refusal::maybe_report_safe_jev_200_policy_stop(
             self.pre_dispatch().as_ref(),
             ctx,
@@ -501,6 +490,9 @@ impl FailoverRunner {
                 error_code: None,
                 error_message: None,
                 upstream_service_tier: native.service_tier.as_deref().map(str::to_owned),
+                service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                outbound_service_tier: None,
+                service_tier_trace: None,
                 log_cfg,
                 outbound_capture: attempt_outbound_capture,
                 response_capture,
@@ -564,6 +556,9 @@ impl FailoverRunner {
             attempt_base_gemini_conv_id,
             effective_cache_ttl,
             effective_fast_mode,
+            service_tier_policy,
+            outbound_service_tier,
+            service_tier_trace,
             jev_state,
             intercept,
             started_at,
@@ -578,7 +573,6 @@ impl FailoverRunner {
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
             && let (Some(sk), Some(mid)) = (facts.session_key.as_deref(), decoder.last_message_id())
         {
-            // Only an upstream Anthropic ID can be sent back as previous_message_id.
             record_session_last_message_id(
                 sk,
                 slot_ctx.account_id.as_str(),
@@ -625,7 +619,6 @@ impl FailoverRunner {
             );
         }
 
-        // Proactively record Claude `tool_use` IDs emitted by a refused turn.
         if matches!(
             target_channel,
             TargetChannel::CcNativeCrag
@@ -672,9 +665,6 @@ impl FailoverRunner {
         }
 
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
-        // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        // Structured upstream policy stops do feed Safe-JEV's opt-in async telemetry (Gemini
-        // `RECITATION` / `LANGUAGE` are filtered out via `decoder.gemini_raw_finish_reason()`).
         let collected_stop_str = flat_stop_reason_to_log(&collected.stop_reason);
         super::refusal::maybe_report_safe_jev_200_policy_stop(
             self.pre_dispatch().as_ref(),
@@ -865,6 +855,9 @@ impl FailoverRunner {
                             .or(up_service_tier)
                             .as_deref()
                             .map(str::to_owned),
+                        service_tier_policy,
+                        outbound_service_tier,
+                        service_tier_trace,
                         log_cfg,
                         outbound_capture: attempt_outbound_capture,
                         response_capture,

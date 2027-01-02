@@ -11,13 +11,13 @@ import type {
   SchedulerPoolDraft,
   SchedulerPoolMember,
   SchedulerPoolMemberInput,
+  ServiceTierPolicy,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
   ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 
-/** PRD v4 §4.2 & §7.3 锁定默认值（D1/D2/D3/D4）。 */
 export const POOL_LOCKED_DEFAULTS = {
   enabled: true,
   exclusive_members: false, // D1: 允许 Anthropic CRAG VM 跨不同 Prompt 池复用（UI 强警告）
@@ -46,6 +46,7 @@ export const POOL_LOCKED_DEFAULTS = {
   jev_profile: 'inherit_global' as JevProfile,
   prompt_mask_mode: 'inherit' as PromptMaskMode,
   thinking_signature_replace_mode: 'inherit' as ThinkingSignatureReplaceMode,
+  service_tier_policy: 'follow_client' as ServiceTierPolicy,
   allowed_models: [] as string[],
 } as const
 
@@ -121,7 +122,6 @@ export const SYSTEM_PROMPT_PRESET_LABELS: Record<SystemPromptPreset, string> = {
   official: 'official（官方提示词 · 仅身份默认）',
 }
 
-/** 规范化分组池官方人设预设：退役的 `official_303` 读时自动归一化为 `official_full`。 */
 export function normalizePoolPromptPreset(raw: unknown): SystemPromptPreset {
   const s = String(raw || '')
     .trim()
@@ -147,16 +147,22 @@ export const CLIENT_SYSTEM_POLICY_LABELS: Record<ClientSystemPolicy, string> = {
 export const INTRA_TIER_STRATEGY_LABELS: Record<IntraTierStrategy, string> = {
   inherit: '跟随全局（inherit · 沿用全局或对应平台默认策略）',
   balanced: '平衡（balanced · 同级按权重平滑分配）',
+  quota_balanced: '按剩余额度平衡（同级优先把新会话分给余量多的账号）',
   fill: '填充（fill · 同级按高权重优先填满）',
   cache_first: '缓存优先（cache_first · 同级复用热缓存）',
   ordered: '固定顺序（ordered）',
   least_inflight_swrr: '平衡（旧 least_inflight_swrr 别名）',
 }
 
+export const INTRA_STRATEGIES = Object.keys(
+  INTRA_TIER_STRATEGY_LABELS
+) as IntraTierStrategy[]
+
 export function normalizeIntraTierStrategy(raw: unknown): IntraTierStrategy {
   if (raw == null) return 'inherit'
   const s = String(raw).trim().toLowerCase()
   if (!s || s === 'inherit') return 'inherit'
+  if (s === 'quota_balanced') return 'quota_balanced'
   if (s === 'fill') return 'fill'
   if (s === 'cache_first' || s === 'cache-first') return 'cache_first'
   if (s === 'ordered') return 'ordered'
@@ -194,6 +200,21 @@ export const THINKING_SIGNATURE_REPLACE_MODE_LABELS: Record<
   inherit: '跟随全局（遵循设置页开关与账号白名单）',
   on: '本池开启（0 注入请求随机替换思考签名）',
   off: '本池关闭（即使全局开启也不替换）',
+}
+
+export const SERVICE_TIER_POLICY_LABELS: Record<ServiceTierPolicy, string> = {
+  follow_client: '跟随客户端（默认）',
+  force_fast: '强制 Fast（priority）',
+  force_standard: '强制 Standard（标准档）',
+}
+
+export function normalizeServiceTierPolicy(raw: unknown): ServiceTierPolicy {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (s === 'force_fast') return 'force_fast'
+  if (s === 'force_standard') return 'force_standard'
+  return 'follow_client'
 }
 
 export function normalizePromptMaskMode(raw: unknown): PromptMaskMode {
@@ -256,7 +277,6 @@ export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text || '').length
 }
 
-/** 规范化 provider_scope，兼容别名 `gemini` -> `google`。 */
 export function normalizeProviderScope(raw: string | undefined): ProviderScope {
   const s = String(raw || '')
     .trim()
@@ -268,7 +288,6 @@ export function normalizeProviderScope(raw: string | undefined): ProviderScope {
   return 'mixed'
 }
 
-/** PRD §4.2: openai / google 分组池不做池级 System Prompt 注入，强制锁定 passthrough。 */
 export function isPromptLockedProvider(
   scope: ProviderScope | string | undefined
 ): boolean {
@@ -323,6 +342,7 @@ export function createDefaultPoolDraft(
     prompt_mask_mode: POOL_LOCKED_DEFAULTS.prompt_mask_mode,
     thinking_signature_replace_mode:
       POOL_LOCKED_DEFAULTS.thinking_signature_replace_mode,
+    service_tier_policy: POOL_LOCKED_DEFAULTS.service_tier_policy,
     allowed_models: [...POOL_LOCKED_DEFAULTS.allowed_models],
   }
   const mergedMode = locked
@@ -350,6 +370,12 @@ export function createDefaultPoolDraft(
             overrides.thinking_signature_replace_mode ??
               base.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      provider_scope === 'openai'
+        ? normalizeServiceTierPolicy(
+            overrides.service_tier_policy ?? base.service_tier_policy
+          )
+        : 'follow_client',
   }
   if (locked) {
     merged.system_prompt_mode = 'passthrough'
@@ -418,6 +444,10 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
         : normalizeThinkingSignatureReplaceMode(
             pool.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      scope === 'openai'
+        ? normalizeServiceTierPolicy(pool.service_tier_policy)
+        : 'follow_client',
     allowed_models: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
@@ -484,7 +514,6 @@ export function validatePoolPromptPolicy(input: {
   return { ok: true, bytes }
 }
 
-/** 构造提交到 POST/PATCH /api/panel/pools 的净化载荷（OpenAI/Google 强锁 passthrough）。 */
 export function buildPoolPayload(
   draft: SchedulerPoolDraft
 ): Record<string, unknown> {
@@ -591,6 +620,10 @@ export function buildPoolPayload(
         : normalizeThinkingSignatureReplaceMode(
             draft.thinking_signature_replace_mode
           ),
+    service_tier_policy:
+      scope === 'openai'
+        ? normalizeServiceTierPolicy(draft.service_tier_policy)
+        : 'follow_client',
     allowed_models: normalizePoolAllowedModelsList(draft.allowed_models),
   }
 }
@@ -604,8 +637,6 @@ function clampInt(
   if (!Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, Math.round(value)))
 }
-
-// ── TTL 单位换算（天 / 时 / 分）────────────────────────────────────────────────
 
 export type TtlUnit = 'minutes' | 'hours' | 'days'
 
@@ -643,7 +674,6 @@ export function secondsToTtlParts(
   return { value: Math.max(1, Math.round(s / 60)), unit: 'minutes' }
 }
 
-/** 人类可读粘性时长：`7 天` / `24 小时` / `1 天 12 小时` / `30 分钟`。 */
 export function formatTtlLabel(seconds: number): string {
   const s = Math.max(0, Math.round(Number(seconds) || 0))
   if (s === 0) return '0 秒'
@@ -663,8 +693,6 @@ export function formatTtlLabel(seconds: number): string {
   }
   return `${Math.round(s / 60)} 分钟`
 }
-
-// ── 成员跨池冲突与 D1 风控判定 ────────────────────────────────────────────────
 
 export type MemberConflictResult =
   | { level: 'ok' }
@@ -694,13 +722,6 @@ export function nodeKeyOf(nodeType: PoolNodeType | string, nodeId: string) {
   return `${nodeType}:${nodeId}`
 }
 
-/**
- * PRD §4.2 & §7.3 D1:
- * - 开启 `exclusive_members`（目标池或其他持有池）→ 硬拦截；
- * - 旧式 Anthropic `cli-node` 跨不同 `system_prompt_mode` 启用池 → 硬拦截；
- * - Anthropic CRAG VM 跨不同 `system_prompt_mode` 启用池 → 允许添加，但给出强风控警告（D1）；
- * - OpenAI (`codex_vm`) / Google (`gemini_env`) 不涉及 Prompt 冲突。
- */
 export function analyzeMemberConflicts(params: {
   targetPool: Pick<
     SchedulerPool,
@@ -764,7 +785,6 @@ export function analyzeMemberConflicts(params: {
     }
   }
 
-  // System Prompt 冲突仅针对 Anthropic VM（claude_vm）
   if (
     candidate.node_type === 'claude_vm' &&
     !isPromptLockedProvider(targetPool.provider_scope)
@@ -811,8 +831,6 @@ export function analyzeMemberConflicts(params: {
 
   return { level: 'ok' }
 }
-
-// ── Fallback 链防环 / 最大深度 3 / 跨 Prompt 校验 ──────────────────────────────
 
 export type FallbackValidation = {
   ok: boolean
@@ -872,7 +890,6 @@ export function validateFallbackPool(params: {
     cur = byId.get(cur)?.fallback_pool_id ?? null
   }
 
-  // Anthropic 跨 Prompt 回落校验
   const involvesAnthropic =
     !isPromptLockedProvider(sourcePool.provider_scope) &&
     !isPromptLockedProvider(target.provider_scope)
@@ -897,8 +914,6 @@ export function validateFallbackPool(params: {
 
   return { ok: true, chain }
 }
-
-// ── Explain 结果中文格式化 ────────────────────────────────────────────────────
 
 const AFFINITY_WHY_LABELS: Record<
   string,
@@ -1047,7 +1062,6 @@ export function formatExplainSummary(
   }
 }
 
-/** 聚合提取池指标（兼容嵌套 metrics 与扁平字段）。 */
 export function poolSummaryMetrics(pool: SchedulerPool) {
   const m = pool.metrics || {}
   const totalMembers =
@@ -1177,7 +1191,6 @@ function clampPoolStickyTtl(
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-/** 从全局 `/api/panel/routing` 的 `sticky` 段提取新建分组池的默认 TTL（开关不拷贝，保持池级缺省）。 */
 export function resolveGlobalStickyPoolDefaults(
   routing: Record<string, unknown> | null | undefined
 ): Pick<SchedulerPoolDraft, 'machine_ttl_seconds' | 'session_ttl_seconds'> {
@@ -1356,7 +1369,6 @@ export function candidateMatchesProviderScope(
   return true
 }
 
-/** 仅在池 ID 切换或当前页签无未保存草稿时，才允许后台轮询刷新覆盖本地编辑态。 */
 export function shouldResetPoolDraft({
   dirty,
   syncedPoolId,

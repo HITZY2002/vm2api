@@ -1,3 +1,4 @@
+import { matchingProxies, orderedProxies } from '@/features/proxies/proxy-choices'
 import {
   QueryClient,
   QueryClientProvider,
@@ -12,11 +13,11 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import {
   changeDegradedPool,
   degradedPoolChange,
+  degradedPoolChoices,
   importProbeTargets,
   importOutcome,
   importToDegradedPool,
   leavesNoneToAssign,
-  searchPoolChoices,
   setAllChecked,
 } from './degraded-pool'
 import { DegradedProxyPool } from './degraded-proxy-pool'
@@ -550,6 +551,9 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     expect(unusable).toContain('aria-label="从名单移除 px-gone"')
   })
 
+  const searchPoolChoices = (rows: typeof proxies, query: string) =>
+    matchingProxies(orderedProxies(degradedPoolChoices(rows, 5)), query)
+
   it('checks every search result at once, and saves and imports into the list', async () => {
     const found = searchPoolChoices(proxies, ' 192.0.2. ')
     expect(found.map((p) => p.id)).toEqual(['px-a', 'px-b'])
@@ -600,7 +604,7 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     ]
     const ids = (search: string) =>
       searchPoolChoices(rows, search).map((p) => p.id)
-    expect(ids('192')).toEqual(['px-a', 'px-b'])
+    expect(ids('192').sort()).toEqual(['px-a', 'px-b', 'px-exit', 'px-port'])
     expect(ids('198.51.100.2')).toEqual(['px-exit'])
     expect(ids('东京')).toEqual(['px-port'])
     expect(ids('192.0.2.1:1080')).toEqual(['px-a'])

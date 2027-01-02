@@ -25,6 +25,11 @@ pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD: u32 = 3;
+/// How long a Codex account whose credential was declared dead stays out of the pool across a
+/// restart. The hard lock lives in this process only, so without a persisted cooldown every
+/// blue/green switch offered all recently dead accounts to live requests again. The penalty is
+/// bound to the credential grant: importing a new credential voids it at once.
+pub const CODEX_DEAD_CREDENTIAL_COOLDOWN_MS: u64 = 1_800_000;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 pub const KERNEL_BUSY_LIGHT_BACKOFF_MS: u64 = 10_000;
@@ -313,11 +318,13 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_observed[0] = p5.is_finite();
         st.quota_5h_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_5h = true;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_observed[1] = p7.is_finite();
         st.quota_7d_fallback_expires_at_ms = None;
         st.dataplane_reported_quota_7d = true;
     }
@@ -358,6 +365,9 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     consider(st.node_cooldown_until_ms);
     consider(st.kernel_full_until_ms());
     consider(st.transient_ban_until_ms);
+    if st.recovery_warmup_max_concurrency.is_some_and(|c| c > 0) {
+        consider(st.recovery_warmup_until_ms);
+    }
     if let Some(tu) = st.temp_unschedulable_until_ms {
         consider(tu);
     }
@@ -1392,6 +1402,8 @@ pub fn apply_failure(
                         .unwrap_or(ladder_ms);
                     let dur_ms = if durable {
                         dur_ms.max(ladder_ms)
+                    } else if codex_dead_credential(lease.node_type, failure) {
+                        dur_ms.max(CODEX_DEAD_CREDENTIAL_COOLDOWN_MS)
                     } else {
                         dur_ms
                     };
@@ -1943,6 +1955,8 @@ pub fn apply_c_class_stepped_backoff(
     Some(dur_ms)
 }
 
+pub const GEMINI_MODEL_QUOTA_EXHAUSTED: &str = "gemini_model_quota_exhausted";
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_gemini_host_scoped_cooldown(
     lease: &ActiveLease,
@@ -1959,8 +1973,10 @@ pub fn apply_gemini_host_scoped_cooldown(
     let is_last_dispatchable = !is_quota
         && !lease.is_probe_one
         && is_last_dispatchable_node_in_pool(lease, snap, nodes, now_ms);
+    let model_quota =
+        is_quota && failure.error_signature.as_deref() == Some(GEMINI_MODEL_QUOTA_EXHAUSTED);
     let raw_scope = resolve_cooldown_scope(lease, failure, true);
-    let scope = if raw_scope.as_str() == "*" {
+    let scope = if model_quota || raw_scope.as_str() == "*" {
         lease.model.clone()
     } else {
         raw_scope
@@ -1978,12 +1994,15 @@ pub fn apply_gemini_host_scoped_cooldown(
         .and_then(effective_rate_limit_reset_ms)
         .filter(|&r| r > now_ms)
         .map(|r| r.saturating_sub(now_ms).max(1_000));
-    let retry_ms = header_reset_ms.or_else(|| {
-        failure
-            .retry_after_sec
-            .filter(|&s| s > 0)
-            .map(|s| s.saturating_mul(1000))
-    });
+    let delay = failure
+        .retry_after_sec
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1000));
+    let retry_ms = if model_quota {
+        delay.or(header_reset_ms)
+    } else {
+        header_reset_ms.or(delay)
+    };
     let ladder = if is_quota {
         NODE_COOLDOWN_LADDER_MS
     } else {
@@ -2033,7 +2052,7 @@ pub fn apply_gemini_host_scoped_cooldown(
                 entry.reason = reason.clone();
             }
         }
-        if is_quota && dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+        if is_quota && (model_quota || dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS) {
             penalty_to_persist = Some(NodePenaltyDto {
                 codex_grant: lease.codex_grant.clone(),
                 node_key: lease.node_key.clone(),
@@ -2101,6 +2120,14 @@ fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> 
                     matches!(code, "upstream_403" | "upstream_403_empty")
                         || credential_health::adapters::gemini::is_auth_rejection(code)
                 })))
+}
+
+/// A Codex 401 the upstream classifier called final (`reauth_required`, a revoked grant). An
+/// expired access token reports `oauth_refresh_required` instead and keeps the short ladder.
+fn codex_dead_credential(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::CodexVm
+        && failure.http_status == 401
+        && failure.error_signature.as_deref() == Some("auth_dead")
 }
 
 fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {

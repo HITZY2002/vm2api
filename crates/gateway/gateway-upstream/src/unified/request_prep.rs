@@ -2211,6 +2211,52 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_native_media_options_runtime_ready.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.native_media_options_runtime_ready));
 
+    let cap_list_has_native_heic_images = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| matches!(s.trim(), "native_heic_images_v1" | "supports_heic_images"))
+        });
+    let native_heic_images = caps_obj
+        .as_ref()
+        .and_then(|c| {
+            c.get("native_heic_images_v1")
+                .or_else(|| c.get("supports_heic_images"))
+        })
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_heic_images_v1")
+                .or_else(|| routing_raw.get("supports_heic_images"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_heic_images.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_heic_images_v1));
+
+    let cap_list_has_native_heic_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_heic_images_runtime_ready")
+        });
+    let native_heic_images_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_heic_images_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_heic_images_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_heic_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_heic_images_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2277,6 +2323,24 @@ pub(super) fn populate_acp_extra_fields(
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert(
             "native_media_options_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+    }
+    if let Some(supported) = native_heic_images {
+        extra.insert("native_heic_images_v1".to_owned(), Value::Bool(supported));
+        extra.insert("supports_heic_images".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_heic_images_v1".to_owned(), Value::Bool(supported));
+        map.insert("supports_heic_images".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_heic_images_runtime_ready {
+        extra.insert(
+            "native_heic_images_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert(
+            "native_heic_images_runtime_ready".to_owned(),
             Value::Bool(ready),
         );
     }
@@ -2540,6 +2604,33 @@ pub(super) fn group_draft_items_by_turn(
         .collect()
 }
 
+fn cached_segment_aligned(hit: &gateway_proto::SegmentRecord, raw_len: usize) -> bool {
+    hit.sanitized
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_none_or(|items| items.len() == raw_len)
+}
+
+fn reusable_turn_count(
+    channel: SanitizerChannel,
+    matched: &gateway_proto::TurnPrefixMatch,
+    raw: &[(u32, Value, Vec<Option<gateway_ir::CacheTtl>>)],
+) -> usize {
+    let count = matched.matched_turn_count.min(raw.len());
+    if channel != SanitizerChannel::ManagedThirdParty {
+        return count;
+    }
+    matched
+        .matched_turns
+        .iter()
+        .zip(raw)
+        .take(count)
+        .take_while(|(hit, (_, _, ttls))| {
+            cached_segment_aligned(hit, ttls.len()) || ttls.iter().all(Option::is_none)
+        })
+        .count()
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn run_sanitizer_with_prefix_cache(
     cache_mutex: &Mutex<gateway_proto::SanitizerPrefixCache>,
@@ -2793,7 +2884,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         {
             *first = compute_segment_digest(&serde_json::json!([system, first]));
         }
-        let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
+        let mut prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,
             &scoped_session,
@@ -2807,6 +2898,12 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                 limits: None,
             },
         )?;
+        if *ch == SanitizerChannel::ManagedThirdParty
+            && let Some(hit) = &prepared.system_hit
+            && !cached_segment_aligned(hit, draft.directives().len())
+        {
+            prepared.system_hit = None;
+        }
         Some((
             *ch,
             raw_sys,
@@ -2876,7 +2973,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         let fast_skip_plan =
             if fast_skip_eligible {
                 let pre_turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
-                let pre_reused = pre_turn_match.matched_turn_count.min(raw_turns.len());
+                let pre_reused = reusable_turn_count(ch, &pre_turn_match, &raw_turns);
                 let pre_frozen_sys: Option<(Vec<SystemDirective>, Vec<usize>)> =
                     if let (Some(raw_s), Some(hit)) =
                         (raw_sys.as_ref(), prepared.system_hit.as_ref())
@@ -2972,7 +3069,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             if pre_frozen_sys.is_some() {
                 draft.directives_mut().clear();
             }
-            if pre_frozen_tools.is_some() {
+            if pre_frozen_tools.is_some() && tool_name_pairs.is_empty() {
                 draft.tools_mut().clear();
             }
             if pre_reused > 0 {
@@ -3069,6 +3166,11 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     slot_ctx,
                     &anthropic_cfg.thinking_signature_pool,
                 );
+            }
+            if pre_reused > 0 {
+                draft.preserve_thinking_signatures = anthropic_cfg
+                    .thinking_signature_policy(slot_ctx)
+                    .preserves_signatures(draft, defer_anthropic_sig_replace);
             }
             return Ok(Some((ch, commit)));
         }
@@ -3183,7 +3285,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     let turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
     let can_lock_turns = san_turns.len() == raw_turns.len();
     let reused = if can_lock_turns {
-        turn_match.matched_turn_count.min(raw_turns.len())
+        reusable_turn_count(ch, &turn_match, &raw_turns)
     } else {
         0
     };

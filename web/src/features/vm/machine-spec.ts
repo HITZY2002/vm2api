@@ -91,10 +91,10 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   disk_gb: 1,
   cpu_model: 'host',
   smbios: {
-    manufacturer: 'Dell Inc.',
-    product: 'OptiPlex 7090',
+    manufacturer: 'Standard PC Systems',
+    product: 'Workstation WS-500',
     version: '1.0',
-    family: 'OptiPlex',
+    family: 'Workstation',
   },
   mac_oui: '52:54:00',
   allow_tcg: false,
@@ -104,10 +104,22 @@ export function isRuntimeType(value: unknown): value is RuntimeType {
   return value === 'host' || value === 'docker' || value === 'kvm'
 }
 
-/** 3-OS 模拟已下线，仅接受 `linux`；非法或历史值返回 null（读取时归一为 `linux`）。 */
 export function normalizeComputerOs(value: unknown): ComputerOsOption | null {
   if (typeof value !== 'string') return null
-  return value.trim().toLowerCase() === 'linux' ? 'linux' : null
+  switch (value.trim().toLowerCase()) {
+    case 'linux':
+      return 'linux'
+    case 'macos':
+    case 'darwin':
+      return 'macos'
+    case 'windows':
+    case 'win32':
+      return 'windows'
+    case 'auto':
+      return 'linux'
+    default:
+      return null
+  }
 }
 
 export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
@@ -171,7 +183,6 @@ function textOf(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback
 }
 
-/** 缺省填默认，非法值回默认。对齐后端 `normalizeVmConfig`。 */
 export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
   const src = asRecord(raw) || {}
   const smbios = asRecord(src.smbios) || {}
@@ -241,7 +252,6 @@ export type VmConfigField =
 
 export type VmConfigFieldErrors = Partial<Record<VmConfigField, string>>
 
-/** 轻量校验，对齐后端 `validateVmConfigPatch`：非法即应被拒绝。 */
 export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   const src = asRecord(raw) || {}
   const errors: VmConfigFieldErrors = {}
@@ -273,7 +283,7 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
     src.default_computer_os != null &&
     normalizeComputerOs(src.default_computer_os) == null
   ) {
-    errors.default_computer_os = '仅支持 linux'
+    errors.default_computer_os = '须为 linux、macos、windows 或 auto'
   }
   if (src.memory != null && !isMemoryOption(src.memory)) {
     errors.memory = `内存须为 ${VM_MEMORY_OPTIONS.join(' / ')}`
@@ -308,7 +318,6 @@ export type CreateMachinePayload = {
   machine?: { memory: string; vcpus?: number; disk_gb?: number }
 }
 
-/** 创建槽位提交体：宿主机 `host` 不发送容器/KVM 规格；容器发送内存；KVM 发送内存 + vCPU + 磁盘。 */
 export function createMachinePayload(input: {
   runtimeType: RuntimeType
   memory: string
@@ -403,7 +412,6 @@ export function kvmAvailabilityFromPreflight(input: {
   return kvmAvailabilityFromCheck(check)
 }
 
-/** 节点 docker 预检可能没有 kvm 项：选项保持可选，真正选 KVM 后再跑带 runtime_type 的预检。 */
 export function kvmAvailabilityFromCheck(
   check: PreflightCheck | undefined
 ): KvmAvailability {
@@ -413,14 +421,12 @@ export function kvmAvailabilityFromCheck(
   return { status: 'disabled', reason: check.message || '宿主无 /dev/kvm' }
 }
 
-/** 可在线提升到的内存档（只升不降）；当前值不在档位里按 512m 算。 */
 export function memoryRaiseOptions(current: string): VmMemoryOption[] {
   const idx = VM_MEMORY_OPTIONS.indexOf(current as VmMemoryOption)
   const base = idx >= 0 ? idx : VM_MEMORY_OPTIONS.indexOf('512m')
   return VM_MEMORY_OPTIONS.filter((_, i) => i > base)
 }
 
-/** 记住的目标已不在可选档里（刚提升过、配置变了）时回落到最小可提档。 */
 export function memoryRaiseTarget(
   picked: string | null | undefined,
   options: readonly VmMemoryOption[]

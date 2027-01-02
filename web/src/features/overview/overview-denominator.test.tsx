@@ -53,6 +53,7 @@ vi.mock('@/components/layout/authenticated-layout', async () => {
 
 const mockQueryState = vi.hoisted(() => ({
   useRealQuery: false,
+  reconciliation: { pending: 0, uncertain: 0, uncertain_ready: 0 },
   role: 'user' as 'admin' | 'super' | 'user',
   geminiEnvironments: [] as Array<Record<string, unknown>>,
   geminiCalls: [] as Array<{ enabled?: boolean; refetchInterval?: unknown }>,
@@ -124,6 +125,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       if (mockQueryState.useRealQuery) {
         return actual.useQuery(options as UseQueryOptions<unknown>)
       }
+      if (key.includes('quota-reconciliation')) {
+        return { data: mockQueryState.reconciliation }
+      }
       if (key.includes('me')) {
         return {
           data: { user: 'u1', role: mockQueryState.role },
@@ -158,6 +162,39 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         error: null,
       }
     },
+  }
+})
+
+it('alerts only administrators to pending and aged uncertain quota holds', () => {
+  mockQueryState.role = 'admin'
+  try {
+    mockQueryState.reconciliation = {
+      pending: 0,
+      uncertain: 3,
+      uncertain_ready: 0,
+    }
+    expect(renderToStaticMarkup(<OverviewPage />)).not.toContain(
+      '请求次数待核对'
+    )
+    mockQueryState.reconciliation.uncertain_ready = 2
+    expect(renderToStaticMarkup(<OverviewPage />)).toContain(
+      '请求次数待核对 2 条'
+    )
+    mockQueryState.reconciliation.pending = 2
+    expect(renderToStaticMarkup(<OverviewPage />)).toContain(
+      '请求次数待核对 4 条'
+    )
+    mockQueryState.role = 'user'
+    expect(renderToStaticMarkup(<OverviewPage />)).not.toContain(
+      '请求次数待核对'
+    )
+  } finally {
+    mockQueryState.reconciliation = {
+      pending: 0,
+      uncertain: 0,
+      uncertain_ready: 0,
+    }
+    mockQueryState.role = 'user'
   }
 })
 
@@ -421,7 +458,6 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(geminiCount).toBe(2)
     })
     await new Promise((resolve) => setTimeout(resolve, 0))
-    // 必须等待 Gemini 盘点请求完成后再提示「已刷新」。
     expect(mockQueryState.toastSuccess).not.toHaveBeenCalled()
 
     resolveSecondGemini(

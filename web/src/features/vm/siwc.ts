@@ -60,9 +60,9 @@ export function isSiwcTermsRequiredError(error: unknown): boolean {
   return error instanceof ApiError && error.code === 'siwc_terms_required'
 }
 
-/** 一台槽的授权链接，10 分钟内有效。 */
 export type SiwcLink = {
   vmId: string
+  proxyId?: string
   sessionId: string
   state: string
   authUrl: string
@@ -71,22 +71,26 @@ export type SiwcLink = {
 
 export async function generateSiwcLink(
   vmId: string,
-  agentName: string
+  agentName: string,
+  proxyId?: string
 ): Promise<SiwcLink> {
   const data = await api<{
     auth_url: string
     session_id: string
     state: string
     expires_at: number
+    proxy_id?: string
   }>(`/api/panel/vms/${encodeURIComponent(vmId)}/oauth/generate-auth-url`, {
     method: 'POST',
     body: JSON.stringify({
       flavor: 'siwc',
       agent_name: agentName.trim() || SIWC_AGENT_NAME,
+      expected_proxy_id: proxyId,
     }),
   })
   return {
     vmId,
+    proxyId: data.proxy_id,
     sessionId: data.session_id,
     state: data.state,
     authUrl: data.auth_url,
@@ -94,7 +98,6 @@ export async function generateSiwcLink(
   }
 }
 
-/** `callbackUrl` 是浏览器地址栏里的完整地址，不能只传授权码。 */
 export function exchangeSiwcCallback(link: SiwcLink, callbackUrl: string) {
   return api<CommitResult>(
     `/api/panel/vms/${encodeURIComponent(link.vmId)}/oauth/exchange-code`,
@@ -102,6 +105,7 @@ export function exchangeSiwcCallback(link: SiwcLink, callbackUrl: string) {
       method: 'POST',
       body: JSON.stringify({
         session_id: link.sessionId,
+        expected_proxy_id: link.proxyId,
         code: callbackUrl.trim(),
         flavor: 'siwc',
       }),
@@ -113,7 +117,6 @@ export type CallbackLine =
   | { text: string; link: SiwcLink; issue?: undefined }
   | { text: string; link?: undefined; issue: string }
 
-/** 把粘贴的回调地址按 `state` 对到各台槽的链接上，每行单独判定，顺序不限。 */
 export function matchSiwcCallbacks(
   text: string,
   links: readonly SiwcLink[],
@@ -145,7 +148,6 @@ function callbackState(line: string): string | null {
   return url.searchParams.get('state')
 }
 
-/** 批量列表里一台槽的状态。 */
 export type SiwcRow = {
   busy?: boolean
   done?: boolean
@@ -156,20 +158,20 @@ export type SiwcRow = {
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error)
 
-/** 每台单独提交，一台失败不影响其他台。返回的 `link` 表示同一个回调地址可以再提交。 */
 export function submitSiwcCallbacks(
   ready: readonly { text: string; link: SiwcLink }[],
-  onRow: (vmId: string, row: SiwcRow) => void
+  onRow: (vmId: string, row: SiwcRow) => void,
+  verify?: (link: SiwcLink) => Promise<void>
 ): Promise<(SiwcRow & { text: string })[]> {
   return Promise.all(
     ready.map(async ({ text, link }) => {
       onRow(link.vmId, { link, busy: true })
       let row: SiwcRow
       try {
+        if (verify) await verify(link)
         await exchangeSiwcCallback(link, text)
         row = { done: true }
       } catch (error) {
-        // 登录服务暂时不可用时授权码还没用掉；其他失败要重新生成链接。
         const reusable =
           error instanceof ApiError && error.code === 'siwc_unavailable'
         row = { link: reusable ? link : undefined, error: errorText(error) }

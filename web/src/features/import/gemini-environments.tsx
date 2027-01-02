@@ -62,10 +62,12 @@ import {
   buildNodePoolsIndex,
   NodePoolBadges,
 } from '@/features/pools/node-pool-badges'
+import { usePendingLogin } from '@/features/auth/pending-login'
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import {
-  geminiProxyChoices,
+  PROXY_RANDOM,
+  geminiProxySelection,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
@@ -98,7 +100,6 @@ import {
   geminiBatchProxyIds,
   geminiInventoryOptions,
   geminiPayloadIssue,
-  geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiOAuthDraft,
@@ -107,7 +108,6 @@ import {
   type GeminiSeats,
   geminiError,
   importGeminiProxyText,
-  isGeminiProxy,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
   syncGeminiEnvironment,
@@ -1278,6 +1278,7 @@ export function GeminiLogin({
   const terminalRef = useRef<LoginTerminalHandle>(null)
   const resource = `${ROOT}/environments/${encodeURIComponent(environmentId)}`
   const canStart = oauthAvailable && proxyReady && !busy
+  usePendingLogin(!loggedIn && canStart && (connected || !!authUrl || submitted))
 
   const handleCopy = async () => {
     if (!authUrl) return
@@ -1361,6 +1362,7 @@ export function GeminiLogin({
         登录并生成链接，遇到无法识别的页面会停下等待你的操作。
       </p>
       <ol
+        role='status'
         aria-label='Google 授权进度'
         data-gemini-login-step={loginStep}
         className='grid grid-cols-2 gap-2 text-xs sm:grid-cols-4'
@@ -1373,9 +1375,8 @@ export function GeminiLogin({
             <li
               key={label}
               className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground/70'}`}
-              aria-current={active ? 'step' : undefined}
             >
-              {step}. {label}
+              {label}
             </li>
           )
         })}
@@ -1396,11 +1397,12 @@ export function GeminiLogin({
           <Label htmlFor={`gemini-auth-url-${environmentId}`}>
             Google 授权链接
           </Label>
-          <Input
+          <Textarea
             id={`gemini-auth-url-${environmentId}`}
             readOnly
             value={authUrl}
-            className='font-mono text-xs'
+            rows={2}
+            className='font-mono text-xs break-all'
             onFocus={(event) => event.currentTarget.select()}
           />
           <div className='flex flex-wrap items-center gap-2'>
@@ -1513,7 +1515,9 @@ export function GeminiLogin({
       </form>
 
       {canStart ? (
-        <div
+        <details>
+        <summary className='cursor-pointer text-xs text-muted-foreground'>查看终端</summary>
+      <div
           aria-label='agy CLI 授权终端'
           className='h-[min(360px,55dvh)] rounded-md border border-border/80 bg-black/95 p-1'
         >
@@ -1564,6 +1568,7 @@ export function GeminiLogin({
             }}
           />
         </div>
+        </details>
       ) : null}
     </div>
   )
@@ -1878,10 +1883,6 @@ export function GeminiEnvironments({
     () => proxies.data?.proxies ?? [],
     [proxies.data?.proxies]
   )
-  const exits = useMemo(
-    () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
-    [proxyPool]
-  )
   // Gemini seats per row (`bind_limit`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
   const seats = useMemo(
@@ -1894,7 +1895,7 @@ export function GeminiEnvironments({
   )
   const busy = useGeminiBusy()
   const now = useNow(60_000, !isImport)
-  const [proxyId, setProxyId] = useState('')
+  const [proxyId, setProxyId] = useState(PROXY_RANDOM)
   const [proxyPasteText, setProxyPasteText] = useState('')
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
   const [accountFile, setAccountFile] = useState<File | null>(null)
@@ -1946,19 +1947,15 @@ export function GeminiEnvironments({
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
       : null
-  const openExits = useMemo(
+  const selection = useMemo(
     () =>
-      exits.filter((proxy) =>
-        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
-      ),
-    [exits, seats, retrySeatEnvId]
+      geminiProxySelection(proxyPool, seats, {
+        envId: retrySeatEnvId,
+        dedicated: proxies.data?.config?.degraded_pool_ids,
+      }),
+    [proxyPool, seats, retrySeatEnvId, proxies.data?.config?.degraded_pool_ids]
   )
-
-  const proxyOptions = geminiProxyChoices(
-    openExits,
-    seats,
-    proxies.data?.config?.degraded_pool_ids
-  )
+  const { openExits, options: proxyOptions } = selection
 
   // Accounts a batch import would skip for want of a free Gemini seat.
   const batchSeatsShort =
@@ -2699,16 +2696,20 @@ export function GeminiEnvironments({
         ) : (
           <div className='space-y-4'>
             <GeminiImportProxy
-              options={proxyOptions}
-              exits={exits}
-              openExits={openExits}
+              selection={selection}
               seats={seats}
               proxyId={proxyId}
               onSelectProxy={handleSelectProxy}
               pasteText={proxyPasteText}
               onPasteTextChange={setProxyPasteText}
               disabled={busy}
-              proxiesError={proxies.isError}
+              status={
+                proxies.isError
+                  ? 'error'
+                  : proxies.isPending
+                    ? 'pending'
+                    : 'success'
+              }
               createdId={createdId}
             />
             <section

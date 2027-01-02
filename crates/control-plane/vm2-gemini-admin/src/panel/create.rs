@@ -1,7 +1,3 @@
-//! `POST /api/panel/gemini/environments` (routes.mjs:4852-5096) and `POST
-//! /environments/:id/import` (:5487-5762): create an environment (OAuth start, imported OAuth
-//! credentials or an API key) and re-import credentials into a replacement environment.
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use super::proxy::{normalize_explicit_geo, normalize_explicit_ip};
@@ -13,13 +9,12 @@ use crate::jsv::{to_js_string, trim, truthy};
 use crate::oauth_import as oi;
 use crate::prefs::{parse_telemetry_enabled, resolve_effective_telemetry};
 use crate::request::PanelRequest;
-use regex::Regex;
 use serde_json::{Map, Value};
+use regex::Regex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-static API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{20,256}$").expect("re"));
+static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{20,256}$").expect("re"));
 
 fn telemetry_mode(v: Option<bool>) -> &'static str {
     match v {
@@ -29,7 +24,6 @@ fn telemetry_mode(v: Option<bool>) -> &'static str {
     }
 }
 
-/// `normalizeExplicitPlatform(raw)`.
 fn explicit_platform(v: Option<&Value>) -> Option<&'static str> {
     match trim(v?.as_str()?).to_lowercase().as_str() {
         "windows" | "win" | "win32" => Some("windows"),
@@ -38,119 +32,84 @@ fn explicit_platform(v: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// Only a single-seat pool requires an unused egress IP.
-pub fn pick_auto_proxy(
+pub(super) fn pick_auto_proxy(
     pool: &dyn crate::collab::ProxyPoolView,
     owner: Option<&str>,
     allow_platform_fallback: bool,
-    used_counts: &[(String, usize)],
-    used_ips: &[String],
+    counts: &HashMap<String, usize>,
+    ips: &mut std::collections::HashSet<String>,
     limit: usize,
 ) -> Option<String> {
+    use vm2_slot::exit::{ProxySeats, ProxyState, public_vm_seats};
     let owner = normalize_owner_id(owner);
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for (pid, n) in used_counts {
-        let k = trim(pid).to_owned();
-        if !k.is_empty() && *n > 0 {
-            *counts.entry(k).or_insert(0) += n;
-        }
-    }
-    let norm_ip = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
-            .map(|s| trim(s).to_lowercase())
-            .unwrap_or_default()
-    };
-    let mut ips: std::collections::HashSet<String> = used_ips
-        .iter()
-        .map(|s| trim(s).to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
     let dedicated = pool.degraded_pool_ids()?;
-    let list_for = |target: Option<&str>| -> Vec<Value> {
-        pool.proxies(target)
-            .into_iter()
-            .filter(|p| {
-                let id = p.get("id").map(to_js_string).unwrap_or_default();
-                if id.is_empty() || dedicated.contains(&id) || !p.get("enabled").is_some_and(truthy)
+    let mut pick = |target: Option<&str>| {
+        let rows = pool.proxies(target);
+        let allowed_host = |host: &str| {
+            crate::envview::is_allowed_proxy_host(host)
+                || (target.is_none()
+                    && matches!(host, "127.0.0.1" | "localhost")
+                    && !crate::envview::loopback_proxy_host().is_empty())
+        };
+        let used = |id: &str| counts.get(id).copied().unwrap_or(0);
+        if limit <= 1 {
+            for row in &rows {
+                if used(row["id"].as_str().unwrap_or_default()) > 0
+                    && let Some(ip) = row_ip(row)
                 {
-                    return false;
-                }
-                if p.get("kind").and_then(Value::as_str) == Some("local")
-                    || id.starts_with("px-local")
-                {
-                    return false;
-                }
-                let status = p.get("status").and_then(Value::as_str);
-                if matches!(status, Some("dead" | "fail"))
-                    || p.get("blocked_reason").is_some_and(truthy)
-                {
-                    return false;
-                }
-                let p_owner = p
-                    .get("owner_user_id")
-                    .filter(|v| truthy(v))
-                    .and_then(|v| normalize_owner_id(Some(&to_js_string(v))));
-                p_owner.as_deref() == target
-            })
-            .collect()
-    };
-    let ip_of = |p: &Value| match p.get("geo_ip").filter(|v| truthy(v)) {
-        Some(v) => norm_ip(Some(v)),
-        None => norm_ip(p.get("geo").and_then(|g| g.get("ip"))),
-    };
-    let id_of = |p: &Value| p.get("id").map(to_js_string).unwrap_or_default();
-    let select = |list: Vec<Value>, ips: &mut std::collections::HashSet<String>| -> Vec<Value> {
-        for p in &list {
-            if counts.get(&id_of(p)).copied().unwrap_or(0) > 0 {
-                let ip = ip_of(p);
-                if !ip.is_empty() {
                     ips.insert(ip);
                 }
             }
         }
-        let gc = |p: &Value| counts.get(&id_of(p)).copied().unwrap_or(0);
-        let ip_used = |p: &Value| {
-            let ip = ip_of(p);
-            !ip.is_empty() && ips.contains(&ip)
-        };
-        let mut filtered: Vec<Value> = list
-            .into_iter()
-            .filter(|p| gc(p) < limit && (limit > 1 || !ip_used(p)))
-            .collect();
-        let score = |p: &Value| match p.get("status").and_then(Value::as_str) {
-            Some("ok") => 0,
-            Some("unknown") => 1,
-            _ => 2,
-        };
-        let vm_count = |p: &Value| match p.get("bound_vm_ids") {
-            Some(Value::Array(a)) => a.len() as f64,
-            _ => crate::jsv::num_or0(p.get("bound_count")),
-        };
-        filtered.sort_by(|a, b| {
-            score(a)
-                .cmp(&score(b))
-                .then_with(|| {
-                    (gc(a) as f64 + vm_count(a))
-                        .partial_cmp(&(gc(b) as f64 + vm_count(b)))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| id_of(a).cmp(&id_of(b)))
-        });
-        filtered
+        rows.iter()
+            .filter_map(|row| {
+                let id = row["id"].as_str()?;
+                let seats = ProxySeats::new(used(id), limit as f64);
+                if !super::valid_id(id)
+                    || normalize_owner_id(row["owner_user_id"].as_str()).as_deref() != target
+                    || row["host"].as_str().is_some_and(|host| !allowed_host(host))
+                    || row["scheme"]
+                        .as_str()
+                        .is_some_and(|s| !matches!(s, "socks5" | "socks5h" | "http"))
+                    || (seats.limit == 1 && row_ip(row).is_some_and(|ip| ips.contains(&ip)))
+                {
+                    return None;
+                }
+                let rank = ProxyState::from_public(row).auto_rank(
+                    seats,
+                    dedicated.iter().any(|d| d == id),
+                    0,
+                    public_vm_seats(row).used,
+                )?;
+                Some((rank, id))
+            })
+            .min()
+            .map(|(_, id)| id.to_owned())
     };
     if let Some(o) = owner.as_deref() {
-        let owned = select(list_for(Some(o)), &mut ips);
-        if let Some(p) = owned.first() {
-            return Some(id_of(p));
-        }
-        if !allow_platform_fallback {
-            return None;
+        let own = pick(Some(o));
+        if own.is_some() || !allow_platform_fallback {
+            return own;
         }
     }
-    select(list_for(None), &mut ips).first().map(id_of)
+    pick(None)
 }
 
-/// `account` for a native identity built from an import.
+pub(super) fn canonical_ip(ip: &str) -> String {
+    let s = trim(ip).trim_matches(['[', ']']);
+    s.parse::<std::net::IpAddr>()
+        .map_or_else(|_| s.to_lowercase(), |addr| addr.to_string())
+}
+
+pub(super) fn row_ip(row: &Value) -> Option<String> {
+    [row.get("geo_ip"), row.pointer("/geo/ip")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(canonical_ip)
+        .find(|ip| !ip.is_empty())
+}
+
 fn identity_account(n: Option<&Value>) -> Value {
     let Some(n) = n else {
         return crate::jsv::empty();
@@ -180,7 +139,6 @@ fn identity_account(n: Option<&Value>) -> Value {
 }
 
 impl GeminiPanel {
-    /// `buildNativeIdentity` for a new environment id; `Ok(None)` when no identity is built.
     fn native_identity(&self, candidate: &str, args: Value) -> Result<Option<Value>, PanelError> {
         let Some(i) = self.deps.identity.as_ref() else {
             return Ok(None);
@@ -194,147 +152,6 @@ impl GeminiPanel {
         i.create(candidate, &args).map(Some)
     }
 
-    /// The automatic proxy pick of the create / package-import routes (routes.mjs:4568-4616 /
-    /// :4903-4941): count the host's environments per proxy (or the scheduler's when the host
-    /// list fails), the in-flight reservations and pending seats, then reserve a free seat.
-    pub(super) async fn reserve_auto_proxy(
-        &self,
-        owner: Option<&str>,
-    ) -> Option<(String, Option<String>)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        let mut ips: Vec<String> = Vec::new();
-        let add = |counts: &mut Vec<(String, usize)>, pid: &str, n: usize| match counts
-            .iter_mut()
-            .find(|(k, _)| k == pid)
-        {
-            Some(slot) => slot.1 += n,
-            None => counts.push((pid.to_owned(), n)),
-        };
-        match self.deps.host.call("list", crate::jsv::empty()).await {
-            Ok(existing) => {
-                for env in existing
-                    .get("environments")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    if env.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
-                        continue;
-                    }
-                    let pid = env
-                        .get("proxy_id")
-                        .and_then(Value::as_str)
-                        .map(trim)
-                        .unwrap_or("");
-                    if !pid.is_empty() {
-                        add(&mut counts, pid, 1);
-                    }
-                    let egress = env.get("computer_profile").and_then(|p| p.get("egress"));
-                    let ip =
-                        normalize_explicit_ip(egress.and_then(|e| e.get("request_ip_address")))
-                            .or_else(|| {
-                                normalize_explicit_ip(egress.and_then(|e| e.get("bound_ip")))
-                            });
-                    if let Some(ip) = ip {
-                        ips.push(ip);
-                    }
-                }
-            }
-            Err(_) => {
-                // Host list failed: count the scheduler's known environments instead.
-                for env in self.deps.scheduler.list_environments() {
-                    if env.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
-                        continue;
-                    }
-                    let pid = env
-                        .get("proxy_id")
-                        .and_then(Value::as_str)
-                        .map(trim)
-                        .unwrap_or("");
-                    if !pid.is_empty() {
-                        add(&mut counts, pid, 1);
-                    }
-                }
-            }
-        }
-        let pool = self.deps.proxy_pool.as_deref()?;
-        let limit = pool
-            .bind_limit_gemini()
-            .unwrap_or(vm2_slot::exit::MAX_VMS_PER_PROXY) as usize;
-        let active = counts.clone();
-        {
-            let auto = self.auto_reservations.lock();
-            for rid in &auto.0 {
-                add(&mut counts, rid, 1);
-            }
-            ips.extend(auto.1.iter().cloned());
-        }
-        for (pid, n) in self.pending_seats.lock().iter() {
-            add(&mut counts, pid, *n);
-        }
-        let picked = pick_auto_proxy(
-            pool,
-            owner,
-            self.deps
-                .supplier_tags
-                .as_ref()
-                .is_none_or(|s| s.allow_platform_proxy_fallback()),
-            &counts,
-            &ips,
-            limit,
-        )?;
-        let reserved_ip = {
-            let find = |list: Vec<Value>| {
-                list.into_iter()
-                    .find(|p| p.get("id").and_then(Value::as_str) == Some(picked.as_str()))
-            };
-            let matched = owner
-                .and_then(|o| find(pool.proxies(Some(o))))
-                .or_else(|| find(pool.proxies(None)));
-            matched.as_ref().and_then(|m| {
-                let v = m
-                    .get("geo_ip")
-                    .filter(|v| truthy(v))
-                    .or_else(|| m.get("geo").and_then(|g| g.get("ip")));
-                normalize_explicit_ip(v)
-            })
-        };
-        // Selection reads the pool without holding reservation locks. A concurrent manual
-        // or automatic create may have claimed the last seat in the meantime.
-        let mut auto = self.auto_reservations.lock();
-        let pending = self.pending_seats.lock();
-        let used = active
-            .iter()
-            .find(|(id, _)| id == &picked)
-            .map_or(0, |(_, n)| *n)
-            + auto.0.iter().filter(|id| *id == &picked).count()
-            + pending.get(&picked).copied().unwrap_or(0);
-        if used >= limit
-            || (limit == 1 && reserved_ip.as_ref().is_some_and(|ip| auto.1.contains(ip)))
-        {
-            return None;
-        }
-        auto.0.push(picked.clone());
-        auto.1.extend(reserved_ip.iter().cloned());
-        Some((picked, reserved_ip))
-    }
-
-    /// Drops an automatic proxy reservation (`finally` of the create / import routes).
-    pub(super) fn release_auto_proxy(&self, id: Option<&str>, ip: Option<&str>) {
-        let mut auto = self.auto_reservations.lock();
-        if let Some(r) = id
-            && let Some(i) = auto.0.iter().position(|x| x == r)
-        {
-            auto.0.remove(i);
-        }
-        if let Some(r) = ip
-            && let Some(i) = auto.1.iter().position(|x| x == r)
-        {
-            auto.1.remove(i);
-        }
-    }
-
-    /// `POST /api/panel/gemini/environments`.
     pub(super) async fn create_environment(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -369,34 +186,14 @@ impl GeminiPanel {
             .map(trim)
             .unwrap_or("")
             .to_owned();
-        let mut reserved_auto: Option<String> = None;
-        let mut reserved_ip: Option<String> = None;
+        let mut auto = None;
         if proxy_id.is_empty() && body.get("auto_allocate_proxy") == Some(&Value::Bool(true)) {
-            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
-                return Ok(fail(
-                    409,
-                    "gemini_no_unique_proxy",
-                    "没有可用的 Gemini 代理名额",
-                ));
-            };
-            proxy_id = picked.clone();
-            reserved_auto = Some(picked);
-            reserved_ip = ip;
+            let hold = self.reserve_auto_proxy(owner.as_deref()).await?;
+            proxy_id.clone_from(&hold.proxy_id);
+            auto = Some(hold);
         }
-        let result = self
-            .create_inner(
-                req,
-                &body,
-                &name,
-                &method,
-                owner.clone(),
-                &proxy_id,
-                reserved_auto.is_some(),
-                &mut reserved_ip,
-            )
-            .await;
-        self.release_auto_proxy(reserved_auto.as_deref(), reserved_ip.as_deref());
-        result
+        self.create_inner(req, &body, &name, &method, owner, &proxy_id, auto)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -408,8 +205,7 @@ impl GeminiPanel {
         method: &str,
         owner: Option<String>,
         proxy_id: &str,
-        auto_reserved: bool,
-        reserved_ip: &mut Option<String>,
+        auto: Option<super::proxy::SeatHold>,
     ) -> Result<PanelAnswer, PanelError> {
         if name.is_empty()
             || crate::jsv::len16(name) > 80
@@ -484,10 +280,9 @@ impl GeminiPanel {
             },
         )?;
         let egress = self.egress_options_for(proxy_id, owner.as_deref());
-        let seat = if auto_reserved {
-            None
-        } else {
-            Some(self.claim_seat(proxy_id, None).await?)
+        let seat = match auto {
+            Some(hold) => hold,
+            None => self.claim_seat(proxy_id, None).await?,
         };
         let explicit_ip = body
             .get("egress_ip")
@@ -498,13 +293,8 @@ impl GeminiPanel {
         let (geo, egress_ip) = self
             .proxy_geo_and_ip(proxy_id, owner.as_deref(), explicit_ip)
             .await;
-        if auto_reserved
-            && reserved_ip.is_none()
-            && let Some(ip) = &egress_ip
-        {
-            *reserved_ip = Some(ip.clone());
-            self.auto_reservations.lock().1.push(ip.clone());
-        }
+        seat.record_ip(egress_ip.as_deref())?;
+        self.check_binding(proxy_id, owner.as_deref(), &url)?;
         let candidate = (self.deps.id_gen)();
         let mut args = Map::new();
         if let Some(p) = explicit_platform(body.get("platform")) {
@@ -577,7 +367,7 @@ impl GeminiPanel {
         }
         let created = self.deps.host.call("create", Value::Object(payload)).await;
         drop(seat);
-        let created = match created {
+        let mut created = match created {
             Ok(c) => {
                 if identity.is_some()
                     && self.deps.identity.as_ref().is_some_and(|i| i.must_build())
@@ -632,9 +422,7 @@ impl GeminiPanel {
                     .map_err(super::patch::prefs_err)?;
             }
         }
-        let source = if method == "api_key" {
-            "gemini_api_key"
-        } else if normalized.is_some() {
+        let source = if normalized.is_some() {
             "gemini_oauth_import"
         } else {
             "gemini_create"
@@ -666,7 +454,6 @@ impl GeminiPanel {
         Ok(ok(view))
     }
 
-    /// `POST /environments/:id/import`.
     pub(super) async fn import_environment(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -680,40 +467,22 @@ impl GeminiPanel {
                 "Request body must be a JSON object",
             ));
         }
-        let method = match body.get("auth_method") {
-            Some(v) if !v.is_null() => to_js_string(v),
-            _ if body.get("api_key").is_some_and(truthy) => "api_key".to_owned(),
-            _ => "oauth".to_owned(),
-        };
-        if !matches!(method.as_str(), "oauth" | "api_key") {
+        if oi::requests_api_key(&body, true) {
+            return Ok(crate::error::host_fail("gemini_api_key_retired"));
+        }
+        if body
+            .get("auth_method")
+            .is_some_and(|v| !v.is_null() && to_js_string(v) != "oauth")
+        {
             return Ok(fail_code(400, "gemini_invalid_environment"));
         }
-        let api_key = body
-            .get("api_key")
-            .and_then(Value::as_str)
-            .map(trim)
-            .unwrap_or("")
-            .to_owned();
-        if (method == "api_key" && !API_KEY.is_match(&api_key))
-            || (method == "oauth" && !crate::jsv::nullish(body.get("api_key")))
-        {
-            return Ok(fail(
-                400,
-                "gemini_invalid_api_key",
-                "请提供有效格式的 Gemini API Key",
-            ));
-        }
-        let normalized = if method == "oauth" {
-            let imported = oi::extract_import_candidate(&body, true).unwrap_or(Value::Null);
-            match oi::normalize_import(
-                &imported,
-                oi::account_index_of(body.get("oauth_account_index")),
-            ) {
-                Some(n) => Some(n),
-                None => return Ok(crate::error::host_fail("gemini_oauth_import_invalid")),
-            }
-        } else {
-            None
+        let imported = oi::extract_import_candidate(&body, true).unwrap_or(Value::Null);
+        let normalized = match oi::normalize_import(
+            &imported,
+            oi::account_index_of(body.get("oauth_account_index")),
+        ) {
+            Some(n) => Some(n),
+            None => return Ok(crate::error::host_fail("gemini_oauth_import_invalid")),
         };
         let requested = body
             .get("proxy_id")
@@ -818,6 +587,9 @@ impl GeminiPanel {
             let (geo, egress_ip) = self
                 .proxy_geo_and_ip(&target, prev_owner.as_deref(), explicit.as_ref())
                 .await;
+            if changed {
+                self.check_binding(&target, prev_owner.as_deref(), &url)?;
+            }
             let candidate = (self.deps.id_gen)();
             let mut args = Map::new();
             if let Some(p) = platform {
@@ -876,10 +648,6 @@ impl GeminiPanel {
                     existing["max_concurrency"].clone(),
                 );
             }
-            if method == "api_key" {
-                payload.insert("auth_method".into(), Value::from("api_key"));
-                payload.insert("api_key".into(), Value::from(api_key.as_str()));
-            }
             if let Some(n) = &normalized {
                 payload.insert("oauth_account".into(), oi::format_for_host(n));
             }
@@ -908,7 +676,7 @@ impl GeminiPanel {
         }
         .await;
         drop(seat);
-        let created = attempt?;
+        let mut created = attempt?;
         let created_id = created.get("id").map(to_js_string).unwrap_or_default();
         let ident = self.deps.slot_sync.slot_identity(id);
         let pick = |k: &str| {
@@ -957,7 +725,7 @@ impl GeminiPanel {
             true,
         );
         if created_id != id {
-            let swap: Result<(), PanelError> = async {
+                let swap: Result<(), PanelError> = async {
                 let mut off = carry.clone();
                 off.insert("schedulable".into(), Value::Bool(false));
                 let _ = self.deps.prefs.patch(&created_id, &off);
@@ -1036,14 +804,7 @@ impl GeminiPanel {
                 "ownerUserId".into(),
                 prev_owner.clone().map_or(Value::Null, Value::from),
             );
-            opts.insert(
-                "loadSource".into(),
-                Value::from(if method == "api_key" {
-                    "gemini_api_key_reimport"
-                } else {
-                    "gemini_oauth_reimport"
-                }),
-            );
+            opts.insert("loadSource".into(), Value::from("gemini_oauth_reimport"));
             opts.insert("actor".into(), Value::from(actor.as_str()));
             self.deps
                 .slot_sync

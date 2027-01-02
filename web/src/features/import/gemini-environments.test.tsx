@@ -5,11 +5,13 @@ import {
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
+import type { AccountImportAuthUrlResponse } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
+import * as loginGuard from '@/features/auth/pending-login'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GOOGLE_AI_PLAN_STATUS_KEY } from '@/features/settings/google-ai-plan-section'
 import { patchGeminiConfig } from '@/features/settings/queries'
@@ -115,6 +117,11 @@ vi.mock('react', async (importOriginal) => {
     },
   }
 })
+
+vi.mock('@/components/ui/popover', async (load) => ({
+  ...(await load<typeof import('@/components/ui/popover')>()),
+  PopoverContent: ({ children }: { children: ReactNode }) => <>{children}</>,
+}))
 
 vi.mock('@/components/ui/input', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/input')>()
@@ -360,9 +367,6 @@ function showGemini(
 }
 
 test('Gemini shows the socket failure without claiming the service is disabled', () => {
-  // 补救手段已从「自己敲 systemctl」改成指向集中运维入口（`GeminiMaintenanceLink`），
-  // 所以这里断言的是那个入口而不是旧的命令文案。两条分支都要钉住：管理员拿到可点的
-  // 链接，普通用户拿到「找管理员」的说明——后者此前没有任何测试覆盖。
   const asAdmin = showGemini(
     false,
     'import',
@@ -418,12 +422,10 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
   })
   expect(sandboxHtml).toContain('宿主机非特权沙箱（bwrap）不可用')
 
-  // 官方 Google AI Plan 账号卡只给管理员，且仍挂在环境详情里。
   const planStatus: Partial<GeminiInventory> = {
     payload_state: 'installed',
     release_activated: true,
   }
-  // 账号卡按需加载：先渲染一次触发下载。
   showGemini(true, 'vm', 'oauth', planStatus, 'admin')
   await vi.dynamicImportSettled()
   expect(showGemini(true, 'vm', 'oauth', planStatus, 'admin')).toContain(
@@ -710,11 +712,21 @@ test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and c
   expect(html).toContain('回填授权码')
   expect(html).toContain('Google 授权进度')
   expect(html).toContain('data-gemini-login-step="2"')
-  expect(html).toContain('aria-current="step"')
+  expect(html).not.toContain('aria-current="step"')
+  expect(html).toMatch(/role="status"[^>]*aria-label="Google 授权进度"/)
   expect(html).toContain('打开链接登录')
-  expect(html).toContain('粘贴回调链接或授权码')
+  expect(html).not.toContain('3. 粘贴回调链接或授权码')
   expect(html).toContain('使用此环境绑定代理的浏览器')
   expect(html).toContain('agy')
+  expect(html).toContain('<details')
+  expect(html).not.toMatch(/<details[^>]* open/)
+  expect(html).toContain('查看终端')
+  expect(html).toMatch(
+    /<textarea[^>]*readonly=""[^>]*>https:\/\/accounts\.google\.com/i
+  )
+  expect(html.indexOf('打开 Google 授权页')).toBeLessThan(
+    html.indexOf('查看终端')
+  )
 })
 
 test('GeminiOperationError renders remediation guidance and maintenance link for host launch failures', () => {
@@ -768,7 +780,6 @@ test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency
   )
   expect(geminiProxyAddress({})).toBeNull()
 
-  // Unlabeled direct IPv4 proxy shows IP:port instead of bare px-xxxx
   expect(
     geminiProxyOptionLabel({
       ...base,
@@ -779,7 +790,6 @@ test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency
     })
   ).toBe('45.67.89.10:1080 · px-4a07ab03')
 
-  // Direct IPv4 with matching geo.ip avoids duplicating IP while showing region and latency
   expect(
     geminiProxyOptionLabel({
       ...base,
@@ -792,7 +802,6 @@ test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency
     })
   ).toBe('45.67.89.10:1080 · US · 82ms · px-4a07ab03')
 
-  // Relay/domain proxy shows both host:port and probed exit IP
   expect(
     geminiProxyOptionLabel({
       ...base,
@@ -807,7 +816,6 @@ test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency
     '美国住宅 · us.relay.example:10800 · 出口 203.0.113.45 · US · 115ms · px-relay'
   )
 
-  // Minimal fallback without host never emits ?:?
   expect(
     geminiProxyOptionLabel({
       ...base,
@@ -979,8 +987,6 @@ test('isGeminiProxy accepts HTTP and domain proxies while rejecting local and IP
       { allowFail: true }
     )
   ).toBe(true)
-  // Tenant proxy ownership mirrors backend routes.mjs (`proxyFor`):
-  // - Platform env rejects tenant proxy; tenant env accepts platform + own tenant proxy, rejects other tenant.
   const tenantProxy = {
     id: 'px-tenant-1',
     enabled: true,
@@ -1323,7 +1329,6 @@ test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keepin
       <GeminiEnvironments environmentId='gemini-win' />
     </QueryClientProvider>
   )
-  // Core account & action controls remain available
   expect(detailHtml).toContain('win@example.test')
   expect(detailHtml).toContain('45.67.89.10:1080')
   expect(detailHtml).toContain('gemini-2.5-pro')
@@ -1331,7 +1336,6 @@ test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keepin
   expect(detailHtml).toContain('基础与调度配置')
   expect(detailHtml).toContain('Win 实测环境')
 
-  // Identity, telemetry, reset, and noisy internal diagnostic rows are removed
   expect(detailHtml).not.toContain('设备指纹与 Clearcut 遥测')
   expect(detailHtml).not.toContain('单账号 Clearcut 遥测')
   expect(detailHtml).not.toContain('遥测生效')
@@ -1499,7 +1503,6 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
       environments: [],
     })
 
-    // 1. Fresh proxy import never sends bind_vm_id
     const fresh = await importGeminiProxyText({
       client,
       text: '203.0.113.10:1080:user:pass',
@@ -1512,7 +1515,6 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
       body: { text: '203.0.113.10:1080:user:pass' },
     })
 
-    // 2. Duplicate proxy looks up existing row in /api/panel/proxies and checks seats
     duplicateMode = true
     const dup = await importGeminiProxyText({
       client,
@@ -1530,9 +1532,6 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
       })
     ).rejects.toThrow('Gemini 环境名额已满')
 
-    // 3. Direct OAuth flow: creates env with default name & telemetry_enabled=null
-    //    and hands back the draft (the login itself runs in the agy CLI terminal),
-    //    reuses it for the same proxy, rebinds when the proxy changes, never double-creates
     let draft: { id: string; proxyId: string } | null = null
     const first = await ensureGeminiOAuthImport({
       client,
@@ -1565,7 +1564,6 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
         (createCall?.body as { name: string }).name.length > 0
     ).toBe(true)
 
-    // Same proxy again -> reuses the draft: no second create, no rebind
     await ensureGeminiOAuthImport({
       client,
       proxy: proxy1,
@@ -1582,7 +1580,6 @@ test('Gemini import helpers generate default names, parse proxy hints, import/de
       )
     ).toHaveLength(1)
 
-    // Retry after switching proxy -> rebinds existing env instead of POST /environments
     const retry = await ensureGeminiOAuthImport({
       client,
       proxy: proxy2,
@@ -1684,7 +1681,6 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(html).toContain('anti-claude-sonnet-4-6')
   expect(html).not.toContain('anti-claude-sonnet-4-6-high')
 
-  // AntigravityUsage per-model quota view folds Google tiered models and reflects exhaustion
   client.setQueryData(['panel', 'gemini-environments'], {
     available: true,
     payload_state: 'installed',
@@ -1761,13 +1757,11 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
 })
 
 test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exact backend contracts', async () => {
-  // 1. OAuth VM view exposes 下载原始 JSON button; API Key view hides it
   const oauthHtml = showGemini(true, 'vm', 'oauth', {}, 'admin')
   expect(oauthHtml).toContain('下载原始 JSON')
   const apiKeyHtml = showGemini(true, 'vm', 'api_key', {}, 'admin')
   expect(apiKeyHtml).not.toContain('下载原始 JSON')
 
-  // 2. GeminiReauthPanel renders both RT/JSON login & OAuth browser tabs
   const reauthHtml = renderToStaticMarkup(
     <GeminiReauthPanel
       environmentId='gemini-one'
@@ -1799,7 +1793,6 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   expect(reauthOauthHtml).toContain('data-gemini-cli-login=""')
   expect(reauthOauthHtml).toContain('gemini-code-gemini-two')
 
-  // 3. Filename helper sanitizes slot code / id cleanly
   expect(buildGeminiCredentialFilename('g-01', 'gemini-abc')).toBe(
     'gemini-g-01-credential.json'
   )
@@ -1807,7 +1800,6 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
     'gemini-abc-credential.json'
   )
 
-  // 4. API helpers target exact backend routes with no-store & mode=refresh_token
   const storage = new Map<string, string>()
   vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
   vi.stubGlobal('document', { cookie: '' })
@@ -1922,7 +1914,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
     deleteBtn?.onClick?.()
     expect(apiSpy).not.toHaveBeenCalled()
 
-    // Empty input -> disabled & Enter/confirm blocked
     const openHtml = renderVmView()
     const dialog =
       geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
@@ -1940,7 +1931,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
       ?.onKeyDown?.(enterEvent())
     expect(apiSpy).not.toHaveBeenCalled()
 
-    // Wrong input -> stays disabled
     geminiHarness.inputs
       .find((i) => i.ariaLabel === '确认 ID')
       ?.onChange?.({ target: { value: 'wrong-env' } })
@@ -1951,7 +1941,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
     wrongDialog?.handleConfirm?.()
     expect(apiSpy).not.toHaveBeenCalled()
 
-    // Cancel / Esc closes and clears input
     wrongDialog?.onOpenChange(false)
     renderVmView()
     expect(
@@ -1960,7 +1949,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
     ).toBe(false)
     expect(apiSpy).not.toHaveBeenCalled()
 
-    // Switch target clears previous input
     renderVmView('gemini-two')
     geminiHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
     renderVmView('gemini-two')
@@ -1968,7 +1956,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
       geminiHarness.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
     ).toBe('')
 
-    // Matching ID enables confirm and calls DELETE via Enter and confirm button
     geminiHarness.inputs
       .find((i) => i.ariaLabel === '确认 ID')
       ?.onChange?.({ target: { value: ' gemini-two ' } })
@@ -1984,7 +1971,6 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
       { method: 'DELETE' }
     )
 
-    // During isLoading, confirm button inside dialog is disabled and ignores re-entry
     geminiHarness.deletePending = 'gemini-two'
     apiSpy.mockClear()
     const pendingHtml = renderVmView('gemini-two')
@@ -2034,7 +2020,6 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
       ...(idx === 0 ? overrides : {}),
     }))
 
-  // 60 accounts with 1 running inference must NOT bombard /api/panel/gemini at 1.5s
   expect(
     geminiInventoryRefetchInterval('success', {
       available: true,
@@ -2050,7 +2035,6 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
     })
   ).toBe(GEMINI_NORMAL_POLL_MS)
 
-  // <=50 accounts with running inference stays at normal 5s polling (not 1.5s)
   expect(
     geminiInventoryRefetchInterval('success', {
       available: true,
@@ -2066,7 +2050,6 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
     })
   ).toBe(GEMINI_NORMAL_POLL_MS)
 
-  // Short-lived interactive auth_state === 'authorizing' keeps 1.5s fast polling
   expect(
     geminiInventoryRefetchInterval('success', {
       available: true,
@@ -2074,7 +2057,6 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
     })
   ).toBe(GEMINI_AUTH_POLL_MS)
 
-  // Unavailable host stops polling unless error is transient
   expect(
     geminiInventoryRefetchInterval('success', {
       available: false,
@@ -2090,6 +2072,110 @@ test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s po
   ).toBe(GEMINI_NORMAL_POLL_MS)
 })
 
+test('Claude starts with the current account and proxy, keeping manual settings separate', async () => {
+  const { AccountImportFlow } = await import('./account-import-flow')
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'proxies'], { proxies: [] })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <AccountImportFlow mode='claude' />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('Claude 导入进度')
+  expect(html).toContain('代理和规格')
+  expect(html).toContain('粘贴添加代理')
+  expect(html).toContain('生成 Claude 授权链接')
+  expect(html).not.toContain('手动输入配置')
+  client.clear()
+})
+
+test('import guards only the active login and releases expired or failed attempts', async () => {
+  const { AccountImportFlow } = await import('./account-import-flow')
+  const { INITIAL_ACCOUNT_IMPORT_FORM } = await import('./account-import-model')
+  const client = new QueryClient()
+  const pending = vi.spyOn(loginGuard, 'usePendingLogin')
+  const render = (values: unknown[], node: ReactNode) => {
+    pending.mockClear()
+    geminiHarness.hooks = { values, cursor: 0 }
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>{node}</QueryClientProvider>
+    )
+    expect(pending).toHaveBeenCalledTimes(1)
+    return pending.mock.calls[0][0]
+  }
+  try {
+    const gemini = (
+      <GeminiLogin environmentId='gemini-one' oauthAvailable proxyReady />
+    )
+    const connected = ['', '', null, null, true]
+    expect(render(connected.slice(), gemini)).toBe(true)
+    expect(render(['https://example.test/login'], gemini)).toBe(true)
+    expect(render([...connected, false, true], gemini)).toBe(false)
+    expect(render([...connected, true], gemini)).toBe(true)
+    expect(render([...connected, false, true], gemini)).toBe(false)
+    const claude = <AccountImportFlow mode='claude' />
+    const session: AccountImportAuthUrlResponse = {
+      auth_url: 'https://example.test/login',
+      platform: 'anthropic',
+      draft_scope_id: 'draft-example',
+      session_id: 'example',
+      expires_at: Date.now() + 60000,
+    }
+    const form = INITIAL_ACCOUNT_IMPORT_FORM
+    expect(render([form], claude)).toBe(false)
+    expect(render([form, session], claude)).toBe(true)
+    expect(
+      render(
+        [form, session],
+        <AccountImportFlow mode='claude' active={false} />
+      )
+    ).toBe(false)
+    const expired = { ...session, expires_at: Date.now() - 1 }
+    expect(render([form, expired], claude)).toBe(false)
+    const draft = { profile: {}, expires_at: Date.now() + 60000 }
+    expect(render([{ ...form, draft }, expired], claude)).toBe(true)
+    expect(
+      render([{ ...form, draft: { ...draft, expires_at: 1 } }, session], claude)
+    ).toBe(false)
+  } finally {
+    pending.mockRestore()
+    geminiHarness.hooks = null
+    client.clear()
+  }
+})
+
+test('ImportPage keeps the member entry limited to package and onboard for admin links', async () => {
+  const { ImportPage } = await import('./index')
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'user' })
+  try {
+    for (const tab of [
+      undefined,
+      'claude',
+      'manual',
+      'account',
+      'codex',
+      'siwc',
+      'gemini',
+    ]) {
+      routerSearch.tab = tab
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('按步骤建槽')
+      expect(html).toContain('导入 JSON 包')
+      expect(html).not.toMatch(
+        /手动配置|Claude 导入进度|ChatGPT 登录|Gemini 宿主环境|高级参数/
+      )
+    }
+  } finally {
+    client.clear()
+    routerSearch.tab = undefined
+  }
+})
+
 test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mount OnboardFlow', async () => {
   const { ImportPage } = await import('./index')
   const client = new QueryClient({
@@ -2103,7 +2189,6 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         q.queryKey[1] === 'dashboard'
     )
   try {
-    // 两个页签都按需加载：先各渲染一次触发下载，之后的渲染才是同步的。
     client.setQueryData(['panel', 'me'], { role: 'admin' })
     client.setQueryData(['panel', 'dashboard'], { vms: [] })
     for (const tab of ['gemini', 'onboard', undefined]) {
@@ -2116,7 +2201,6 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     }
     await vi.dynamicImportSettled()
 
-    // 1) Admin entering /import?tab=gemini: dashboard query is disabled and OnboardFlow is not mounted
     geminiHarness.queries = []
     routerSearch.tab = 'gemini'
     client.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -2136,7 +2220,6 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 2) Cold entry to /import?tab=gemini before me resolves also keeps dashboard disabled
     geminiHarness.queries = []
     const coldClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -2149,7 +2232,6 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 3) Admin default tab lands on account import without eagerly fetching dashboard
     geminiHarness.queries = []
     routerSearch.tab = undefined
     const defaultHtml = renderToStaticMarkup(
@@ -2157,12 +2239,21 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
         <ImportPage />
       </QueryClientProvider>
     )
-    expect(defaultHtml).toContain('账号导入')
-    expect(defaultHtml).toContain('按步骤建槽')
-    expect(defaultHtml).toContain('ChatGPT 批量 (SIWC)')
+    for (const label of [
+      'Claude',
+      'Codex',
+      'Gemini',
+      '更多方式',
+      '按步骤建槽',
+      '手动配置',
+      '高级参数',
+      '导入 JSON 包',
+    ])
+      expect(defaultHtml).toContain(label)
+    expect(defaultHtml).not.toContain('ChatGPT 批量 (SIWC)')
+    expect(defaultHtml).not.toContain('账号来源与目标')
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 4) Visiting onboard tab enables dashboard query and latches sticky forceMount (PR #3416)
     geminiHarness.hooks = { values: [], cursor: 0 }
     geminiHarness.queries = []
     routerSearch.tab = 'onboard'
@@ -2179,14 +2270,13 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
     expect(dashboardQueries()[0]?.enabled).toBe(true)
     expect(firstOnboardHtml).toContain('将要创建')
-    // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
-    geminiHarness.hooks.values[0] = { requested: 'onboard', tab: 'gemini' }
+    geminiHarness.hooks.values[0] = { spec: undefined }
+    routerSearch.tab = 'gemini'
     geminiHarness.queries = []
     const switchedToGeminiHtml = renderSticky()
-    // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders
     expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
     expect(switchedToGeminiHtml).toContain('将要创建')
-    expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
+    expect(switchedToGeminiHtml).toMatch(/<div hidden="">.*将要创建/s)
     expect(dashboardQueries()[0]?.enabled).toBe(true)
   } finally {
     geminiHarness.hooks = null
@@ -2305,7 +2395,6 @@ test('Gemini environment dialog exposes regular reauth and bridges from unconfig
     standalone_environments: [],
   })
 
-  // Direct reauth opens GeminiReauthPanel immediately on agy CLI OAuth mode.
   const directHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <GeminiEnvironments environmentId='gemini-reauth-1' initialReauthOpen />
@@ -2317,7 +2406,6 @@ test('Gemini environment dialog exposes regular reauth and bridges from unconfig
   expect(directHtml).toContain('agy CLI 终端授权')
   expect(directHtml).not.toContain('>Google 授权<')
 
-  // Normal entry exposes both the regular action and the Plan shortcut.
   geminiHarness.hooks = { values: [], cursor: 0 }
   const renderDetail = () => {
     geminiHarness.hooks!.cursor = 0
@@ -2353,7 +2441,6 @@ test('Gemini environment dialog exposes regular reauth and bridges from unconfig
     geminiHarness.hooks = null
   }
 
-  // 3) Clicking header 重新授权 directly from default view opens GeminiReauthPanel
   geminiHarness.hooks = { values: [], cursor: 0 }
   try {
     renderDetail()

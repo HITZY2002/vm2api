@@ -89,7 +89,6 @@ export function onboardingErrorText(step: GeminiOnboardingStep): string {
   return (step.error_code && ERROR_TEXT[step.error_code]) || '该步骤失败'
 }
 
-/** The onboarding state of an environment as the list shows it (`null` = not gated). */
 export function onboardingNotice(
   environment: Pick<GeminiEnvironment, 'onboarding'>
 ): { tone: 'progress' | 'failed'; text: string } | null {
@@ -167,7 +166,6 @@ function allowsFallbackActionUrl(
   )
 }
 
-/** The 4-step list with the failed step's reason and its verification / appeal links. */
 export function GeminiOnboardingSteps({
   onboarding,
   fallbackValidationUrl,
@@ -333,10 +331,6 @@ export function onboardingFailedSyncKey(
 
 export const ONBOARDING_POLL_MS = 1500
 
-/**
- * After a terminal login: polls the onboarding until it completes (then `onDone`) or fails
- * (stays, with retry / restart-terminal actions).
- */
 export function GeminiOnboardingProgress({
   environmentId,
   initial,
@@ -351,7 +345,6 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
-  // 按钮重新渲染成禁用之前，也要拦住连点。
   const retryPending = useRef(false)
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
@@ -398,7 +391,6 @@ export function GeminiOnboardingProgress({
       return { environmentId, generation, runId: polledRunId }
     })
   }, [environmentId, generation, polledRunId])
-  // Legacy hosts omit run_id and reuse started_at across retries.
   const runId =
     attempt?.run_id ||
     (polledRun?.environmentId === environmentId &&
@@ -494,7 +486,6 @@ export function GeminiOnboardingProgress({
   )
 }
 
-/** Presentational half of [`GeminiOnboardingProgress`]. */
 export function GeminiOnboardingPanel({
   onboarding,
   fallbackValidationUrl,
@@ -560,7 +551,6 @@ export function GeminiOnboardingPanel({
   )
 }
 
-/** The list / detail notice of a gated environment with a retry action for a failed one. */
 export function GeminiOnboardingNotice({
   environment,
 }: {

@@ -1,19 +1,4 @@
 #!/bin/sh
-# Minimal PID 1 init for Custom Debian 13 (Trixie) EROFS KVM slots.
-# Zero cloud-init, zero systemd, zero virtio-9p, zero kin-crag-apparmor.
-#
-# 8-step boot sequence:
-#   1. mount_early_vfs: /proc, /sys, /dev, /dev/pts, /dev/shm, /sys/fs/cgroup, /run, /tmp
-#   2. mount_state_ext4_early: mount LABEL=kinstate -> /var/lib/kin-slot; zero-eval parse boot.env
-#      (falling back to /proc/cmdline for legacy disks); resolve SLOT_USER / SLOT_UID / SLOT_GID
-#   3. preload_kernel_drivers: modprobe required KVM modules before any UTS release override
-#   4. apply_kernel_uts_once: optional Phase 3 prctl() atomic write-once UTS override (silent EINVAL fallback) + dmesg_restrict=1
-#   5. setup_slot_runtime_dirs: tmpfs + ownership aligned to actual SLOT_UID:SLOT_GID
-#   6. apply_slot_identity_binds: machine-id RO bind, tmpfs /home + /home/$SLOT_USER bind,
-#      filtered /etc/{passwd,group,shadow} RO bind, /etc/{os-release,localtime,timezone} & /usr/lib/os-release RO bind,
-#      managed-settings.d RO bind, hostname
-#   7. configure_locale + mount_shared_store + setup_network
-#   8. start_sshd + start_slot_agent (--slot-uid/--slot-gid/--etc-tz-dir) + start_kernel_relay + supervise_crag_once
 set -eu
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -35,6 +20,8 @@ AGENT_BIN=/usr/local/sbin/kin-slot-agent
 RELAY_BIN=/usr/local/sbin/kin-kernel-relay
 SSHD_BIN=/usr/sbin/sshd
 SSHD_CFG=/etc/ssh/sshd_config.kin
+PERSONA_ROOT=/var/lib/kin-persona
+PERSONA_PATH=''
 AGENT_PID=''
 RELAY_PID=''
 SSHD_PID=''
@@ -55,6 +42,7 @@ KIN_SLOT_GID=''
 KIN_KERNEL_RELEASE=''
 KIN_KERNEL_VERSION=''
 KIN_KERNEL_PROC_MID=''
+KIN_TARGET_GUEST_OS='linux'
 
 log() {
   printf 'kin-guest-init: %s\n' "$*" >&2
@@ -66,8 +54,6 @@ die() {
   exit 1
 }
 
-# POSIX sh has no `local`: helpers use their own `_<fn>_` prefixed names so a call
-# never overwrites a variable of its caller.
 mount_if_needed() {
   _mi_fstype=$1
   _mi_src=$2
@@ -125,7 +111,6 @@ parse_cmdline() {
   done
 }
 
-# Zero-eval allowlisted KEY=VALUE loader for /var/lib/kin-slot/boot.env (and legacy slot.env).
 load_boot_env() {
   env_file=$1
   [ -f "$env_file" ] && [ ! -L "$env_file" ] || return 0
@@ -155,6 +140,7 @@ load_boot_env() {
       KIN_KERNEL_RELEASE) KIN_KERNEL_RELEASE=$_v ;;
       KIN_KERNEL_VERSION) KIN_KERNEL_VERSION=$_v ;;
       KIN_KERNEL_PROC_MID) KIN_KERNEL_PROC_MID=$_v ;;
+      KIN_TARGET_GUEST_OS) [ -n "$_v" ] && KIN_TARGET_GUEST_OS=$_v ;;
     esac
   done < "$env_file"
 }
@@ -192,7 +178,6 @@ mount_early_vfs() {
   mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || true
   mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup 2>/dev/null || true
 
-  # Isolated volatile tmpfs layers (decoupled from /tmp).
   mount_if_needed tmpfs tmpfs /run "mode=0755,nosuid,nodev"
   mount_if_needed tmpfs tmpfs /tmp "mode=1777,nosuid,nodev"
 }
@@ -212,7 +197,6 @@ mount_state_ext4_early() {
   state_dev=$(find_state_dev) || die "exclusive ext4 state disk (kinstate / /dev/vdb) not found"
   mount -t ext4 -o rw,nosuid,nodev "$state_dev" "$STATE_DIR" || die "failed to mount $state_dev on $STATE_DIR"
 
-  # Legacy cmdline first, then boot.env overrides (zero-eval); legacy slot.env provides fallback only if boot.env absent.
   parse_cmdline
   if [ -f "$STATE_DIR/boot.env" ] && [ ! -L "$STATE_DIR/boot.env" ]; then
     load_boot_env "$STATE_DIR/boot.env"
@@ -223,7 +207,6 @@ mount_state_ext4_early() {
 }
 
 preload_kernel_drivers() {
-  # Load required modules before any UTS release override so modprobe finds /lib/modules/$(uname -r).
   krel=$(uname -r 2>/dev/null || true)
   if [ -n "$krel" ] && { [ -d "/lib/modules/$krel" ] || [ -d "/usr/lib/modules/$krel" ]; }; then
     for mod in virtiofs virtio_net vsock vmw_vsock_virtio_transport virtio_console; do
@@ -233,7 +216,9 @@ preload_kernel_drivers() {
 }
 
 apply_kernel_uts_once() {
-  if [ -n "${KIN_KERNEL_RELEASE:-}" ] && command -v python3 >/dev/null 2>&1; then
+  # Only apply Linux kernel UTS release spoofing on Linux target slots; macOS and Windows
+  # guests present their OS via persona tools + CRAG preload instead of mutating Linux UTS.
+  if [ "${KIN_TARGET_GUEST_OS:-linux}" = linux ] && [ -n "${KIN_KERNEL_RELEASE:-}" ] && command -v python3 >/dev/null 2>&1; then
     uts_status=$(python3 - "$KIN_KERNEL_RELEASE" "${KIN_KERNEL_VERSION:-}" "${KIN_KERNEL_PROC_MID:-}" <<'PY' 2>/dev/null || printf 'error'
 import ctypes, errno, struct, sys
 
@@ -283,7 +268,6 @@ setup_slot_runtime_dirs() {
   chmod 0700 "$RUN_KIN/crag-native-assets"
   chmod 0770 "$RUN_GUEST"
 
-  # Root-private volatile tmpfs (f_type == 0x01021994) projected RO to /run/kin/crag-{license,host}.
   mkdir -p "$CRAG_TMPFS"
   mount_if_needed tmpfs tmpfs "$CRAG_TMPFS" "mode=0700,uid=0,gid=0,nosuid,nodev,noexec"
   chmod 0700 "$CRAG_TMPFS"
@@ -296,7 +280,6 @@ setup_slot_runtime_dirs() {
 }
 
 synthesize_slot_accounts() {
-  # Filter kincli (when custom user) & colliding uid/gid out of RO /etc/{passwd,group,shadow} and RO-bind back.
   if [ -f /etc/passwd ] && [ ! -L /etc/passwd ]; then
     awk -F: -v user="$SLOT_USER" -v uid="$SLOT_UID" '
       $1 == "kincli" || $1 == user || $3 == uid || (user != "kincli" && $3 == "999") { next }
@@ -338,7 +321,6 @@ synthesize_slot_accounts() {
 
 apply_slot_identity_binds() {
   mkdir -p "$STATE_DIR/home/.claude" "$STATE_DIR/run" "$STATE_DIR/managed-settings.d" "$STATE_DIR/ssh" "$STATE_DIR/etc-override"
-  # Backward-compatible migration if an older slot-state.ext4 stored credentials under $STATE_DIR/claude.
   if [ -d "$STATE_DIR/claude" ] && [ ! -L "$STATE_DIR/claude" ]; then
     cp -a "$STATE_DIR/claude/." "$STATE_DIR/home/.claude/" 2>/dev/null || true
   fi
@@ -357,7 +339,6 @@ apply_slot_identity_binds() {
   chmod 0750 "$STATE_DIR/home" "$STATE_DIR/run"
   chmod 0700 "$STATE_DIR/home/.claude"
 
-  # Immutable machine-id: RO bind to /etc/machine-id and /var/lib/dbus/machine-id (zero drift).
   [ -f "$STATE_DIR/machine-id" ] || die "missing immutable $STATE_DIR/machine-id"
   chmod 0444 "$STATE_DIR/machine-id" 2>/dev/null || true
   if [ -e /etc/machine-id ]; then
@@ -367,8 +348,6 @@ apply_slot_identity_binds() {
     bind_ro "$STATE_DIR/machine-id" /var/lib/dbus/machine-id
   fi
 
-  # Shadow RO EROFS /home with a tiny tmpfs so /home/kincli disappears for custom users,
-  # then bind-mount persistent ext4 $STATE_DIR/home at /home/$SLOT_USER (keeps ext4 exec flags).
   mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs /home
   mkdir -p "$SLOT_HOME"
   chown "${SLOT_UID}:${SLOT_GID}" "$SLOT_HOME"
@@ -377,7 +356,6 @@ apply_slot_identity_binds() {
 
   synthesize_slot_accounts
 
-  # Per-slot /etc/os-release + /usr/lib/os-release RO projection when regular non-symlink targets exist.
   if [ -f "$STATE_DIR/etc-override/os-release" ] && [ ! -L "$STATE_DIR/etc-override/os-release" ]; then
     cp "$STATE_DIR/etc-override/os-release" "$RUN_KIN/os-release"
     chown 0:0 "$RUN_KIN/os-release"
@@ -390,6 +368,21 @@ apply_slot_identity_binds() {
     fi
   fi
 
+  if [ -f "$STATE_DIR/etc-override/debian_version" ] && [ ! -L "$STATE_DIR/etc-override/debian_version" ]; then
+    cp "$STATE_DIR/etc-override/debian_version" "$RUN_KIN/debian_version"
+    chown 0:0 "$RUN_KIN/debian_version"
+    chmod 0644 "$RUN_KIN/debian_version"
+    if [ -f /etc/debian_version ] && [ ! -L /etc/debian_version ]; then
+      bind_ro "$RUN_KIN/debian_version" /etc/debian_version
+    fi
+  fi
+
+  if [ -f "$STATE_DIR/etc-override/slot-machine-profile.json" ] && [ ! -L "$STATE_DIR/etc-override/slot-machine-profile.json" ]; then
+    cp "$STATE_DIR/etc-override/slot-machine-profile.json" "$RUN_KIN/slot-machine-profile.json"
+    chown 0:0 "$RUN_KIN/slot-machine-profile.json"
+    chmod 0644 "$RUN_KIN/slot-machine-profile.json"
+  fi
+
   if [ -z "${KIN_TZ:-}" ] && [ -f "$STATE_DIR/etc-override/timezone" ] && [ ! -L "$STATE_DIR/etc-override/timezone" ]; then
     KIN_TZ=$(tr -d '\r\n' < "$STATE_DIR/etc-override/timezone" 2>/dev/null || true)
   fi
@@ -397,7 +390,6 @@ apply_slot_identity_binds() {
     KIN_TZ='America/Los_Angeles'
   fi
 
-  # Per-slot /etc/localtime + /etc/timezone RO bind backed by writable /run/kin/etc-tz for live agent sync.
   if [ -f "$STATE_DIR/etc-override/localtime" ] && [ ! -L "$STATE_DIR/etc-override/localtime" ]; then
     cp "$STATE_DIR/etc-override/localtime" "$ETC_TZ_DIR/localtime"
   elif [ -n "${KIN_TZ:-}" ] && [ -f "/usr/share/zoneinfo/$KIN_TZ" ]; then
@@ -426,7 +418,6 @@ apply_slot_identity_binds() {
     fi
   fi
 
-  # Read-only per-slot managed-settings.d projection.
   if [ -d /etc/claude-code/managed-settings.d ]; then
     bind_ro "$STATE_DIR/managed-settings.d" /etc/claude-code/managed-settings.d
   fi
@@ -537,13 +528,10 @@ configure_locale() {
   if locale_available "$KIN_LANG"; then
     LANG="$KIN_LANG"
   fi
-  # LC_ALL overrides LANG: an uncompiled value makes bash warn `setlocale: LC_ALL`.
   LC_ALL="$LANG"
   export LANG LC_ALL
 }
 
-# Whether glibc can load locale $1: C/POSIX always; otherwise it must be listed by
-# `locale -a` or compiled under /usr/lib/locale (a bare locale-archive proves nothing).
 locale_available() {
   _want=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d '_-')
   case "$_want" in
@@ -584,6 +572,76 @@ start_sshd() {
   "$SSHD_BIN" -D -e -f "$SSHD_CFG" &
   SSHD_PID=$!
   log "started sshd pid=$SSHD_PID cfg=$SSHD_CFG"
+}
+
+apply_macos_persona() {
+  _amp_root="${KIN_GUEST_ROOT:-}"
+  _amp_state="$_amp_root$STATE_DIR"
+  _amp_run="$_amp_root$RUN_KIN"
+  _amp_src="$_amp_state/etc-override/macos_persona.json"
+  [ -f "$_amp_src" ] && [ ! -L "$_amp_src" ] || return 0
+  if [ -d "$_amp_root$PERSONA_ROOT" ]; then
+    mount_if_needed tmpfs tmpfs "$_amp_root$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
+  else
+    PERSONA_ROOT="$RUN_KIN/kin-persona"
+    mkdir -p "$_amp_root$PERSONA_ROOT"
+  fi
+  _amp_proot="$_amp_root$PERSONA_ROOT"
+  _amp_tree="$_amp_proot/persona"
+  mkdir -p "$_amp_tree/etc" "$_amp_tree/usr/local/bin" "$_amp_tree/usr/local/lib" "$_amp_tree/System/Library/CoreServices"
+  cp "$_amp_src" "$_amp_proot/macos_persona.json"
+  cp "$_amp_src" "$_amp_tree/etc/macos_persona.json"
+  cp "$_amp_src" "$_amp_run/macos_persona.json"
+  _amp_plist="$_amp_state/etc-override/SystemVersion.plist"
+  if [ -f "$_amp_plist" ] && [ ! -L "$_amp_plist" ]; then
+    cp "$_amp_plist" "$_amp_tree/System/Library/CoreServices/SystemVersion.plist"
+  fi
+  for _amp_f in "$_amp_state"/persona-bin/*; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/bin/${_amp_f##*/}"
+  done
+  for _amp_f in "$_amp_state"/persona-lib/*.py; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/lib/${_amp_f##*/}"
+  done
+  chown -R 0:0 "$_amp_proot"
+  find "$_amp_proot" -type d -exec chmod 0755 {} +
+  find "$_amp_proot" -type f -exec chmod 0644 {} +
+  for _amp_f in "$_amp_tree"/usr/local/bin/*; do
+    [ -f "$_amp_f" ] && chmod 0755 "$_amp_f"
+  done
+  chmod 0644 "$_amp_run/macos_persona.json"
+  _amp_etc="$_amp_root/etc/macos_persona.json"
+  if [ -f "$_amp_etc" ] && [ ! -L "$_amp_etc" ]; then
+    bind_ro "$_amp_proot/macos_persona.json" "$_amp_etc"
+  fi
+  if [ -f "$_amp_tree/usr/local/bin/ioreg" ] && [ -f "$_amp_root/usr/sbin/ioreg" ] && [ ! -L "$_amp_root/usr/sbin/ioreg" ]; then
+    mount --bind "$_amp_tree/usr/local/bin/ioreg" "$_amp_root/usr/sbin/ioreg" \
+      && mount -o remount,bind,ro,nosuid,nodev "$_amp_root/usr/sbin/ioreg" \
+      || log "macOS persona: /usr/sbin/ioreg bind failed"
+  fi
+  if [ -d "$_amp_root/System" ]; then
+    bind_ro "$_amp_tree/System" "$_amp_root/System" || log "macOS persona: /System bind failed"
+  fi
+  if [ -d "$_amp_root/Library" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs "$_amp_root/Library"; then
+      _amp_ms="$_amp_root/Library/Application Support/ClaudeCode/managed-settings.d"
+      mkdir -p "$_amp_ms"
+      bind_ro "$_amp_state/managed-settings.d" "$_amp_ms" \
+        || log "macOS persona: /Library managed settings bind failed"
+    fi
+  fi
+  if [ -d "$_amp_root/Users" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs "$_amp_root/Users"; then
+      _amp_home="$_amp_root/Users/$SLOT_USER"
+      mkdir -p "$_amp_home"
+      chown "${SLOT_UID}:${SLOT_GID}" "$_amp_home"
+      chmod 0750 "$_amp_home"
+      mount --bind "$_amp_state/home" "$_amp_home" || log "macOS persona: /Users/$SLOT_USER bind failed"
+    fi
+  fi
+  PERSONA_PATH="$_amp_tree/usr/local/bin"
+  log "macOS persona projected at $_amp_proot (tools on crag PATH only)"
 }
 
 start_slot_agent() {
@@ -675,9 +733,9 @@ supervise_crag_once() {
   _eff_home=${SLOT_HOME:-/home/$_eff_user}
   _eff_uid=${SLOT_UID:-$KINCLI_UID}
   _eff_gid=${SLOT_GID:-$KINCLI_GID}
-  # Backward-compatible test harness hook: when a caller overrides KINCLI_UID/GID directly without SLOT_UID/GID.
   if [ "$KINCLI_UID" != 999 ] && [ "$SLOT_UID" = 999 ]; then _eff_uid=$KINCLI_UID; fi
   if [ "$KINCLI_GID" != 987 ] && [ "$SLOT_GID" = 987 ]; then _eff_gid=$KINCLI_GID; fi
+  PATH="${PERSONA_PATH:+$PERSONA_PATH:}$PATH" \
   HOME="$_eff_home" \
   USER="$_eff_user" \
   LOGNAME="$_eff_user" \
@@ -713,7 +771,11 @@ shutdown_guest() {
   fi
   sleep 1
   sync
-  # Reverse unmount order so $STATE_DIR detaches cleanly without EBUSY.
+  umount "/Users/$SLOT_USER" 2>/dev/null || true
+  umount /Users 2>/dev/null || true
+  umount "/Library/Application Support/ClaudeCode/managed-settings.d" 2>/dev/null || true
+  umount /Library 2>/dev/null || true
+  umount /System 2>/dev/null || true
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true
@@ -739,6 +801,7 @@ preload_kernel_drivers
 apply_kernel_uts_once
 setup_slot_runtime_dirs
 apply_slot_identity_binds
+apply_macos_persona
 configure_locale
 mount_shared_store
 setup_network

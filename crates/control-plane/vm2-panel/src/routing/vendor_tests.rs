@@ -116,8 +116,6 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
         rt.view().await["data"]["compatibility"]["home_path_unify"],
         json!(false)
     );
-    // Nullish `home_path_unify` defaults back to `true` (matching `cch_enabled` and
-    // `materialize_remote_images`).
     rt.put(json!({"compatibility":{"home_path_unify":Value::Null}}))
         .await
         .unwrap();
@@ -344,7 +342,6 @@ async fn routing_saves_preserve_private_google_config_only_on_disk() {
     assert_eq!(disk["gemini"]["official_forward"], initial);
     assert_eq!(put["applied"], true);
 
-    // The dedicated Google endpoint updates the file and gateway, not the panel document.
     let updated = json!({"oauth_client_secret":"synthetic-new", "future":{"keep":true}});
     disk["gemini"]["official_forward"] = updated.clone();
     std::fs::write(&rt.path, disk.to_string()).unwrap();
@@ -502,7 +499,6 @@ async fn home_path_unify_stale_snapshot_and_omitted_put_receipt_project_live_val
         rt.view().await["data"]["compatibility"]["home_path_unify"],
         json!(true)
     );
-    // Freeze the gateway's live snapshot while home_path_unify is still true.
     rt.hooks = Arc::new(Stale(gateway.0.routing()));
     let pending = rt
         .put(json!({"compatibility":{"home_path_unify":false}}))
@@ -522,9 +518,6 @@ async fn home_path_unify_stale_snapshot_and_omitted_put_receipt_project_live_val
     );
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 
-    // Unrelated PUT on a runtime whose doc omits compatibility.home_path_unify must still
-    // project the effective boolean in the PUT receipt (matching GET) so shallow client cache
-    // merges do not wipe the toggle to undefined.
     let root = std::env::temp_dir().join(format!("vendor-omitted-hpu-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let rt_omitted = RoutingRuntime::new(
@@ -561,7 +554,6 @@ async fn legacy_code_only_switch_preserves_explicit_client_policy() {
         "claude_code_or_omp"
     );
     assert_eq!(view["data"]["compatibility"]["claude_code_only"], true);
-    // Legacy boolean patch must not silently erase explicit tri-state policy.
     for enabled in [false, true] {
         let result = rt
             .put(json!({"compatibility":{"claude_code_only":enabled}}))
@@ -577,7 +569,6 @@ async fn legacy_code_only_switch_preserves_explicit_client_policy() {
             Some(&json!("claude_code_or_omp"))
         );
     }
-    // Explicit tri-state updates work for all three modes.
     for (mode, restricts) in [
         ("off", false),
         ("claude_code", true),
@@ -642,7 +633,6 @@ async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_rang
         .put(json!({"failover":{"max_request_mib":96}}))
         .await
         .unwrap();
-    // View reflects process ceiling (64 MiB).
     assert_eq!(ok["failover"]["max_request_mib"], json!(64));
     for (vendor, interval, ttl) in [
         ("anthropic", 29, 30),
@@ -659,7 +649,6 @@ async fn max_request_mib_validates_bounds_and_probe_intervals_reject_out_of_rang
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }
 
-/// Tables saved before `sticky_overflow` existed, with and without the vendor policies.
 #[tokio::test]
 async fn an_older_capacity_table_loads_in_both_file_formats_and_saves_one_vendor() {
     use vm2_core::routing::capacity::STANDARD;
@@ -811,7 +800,6 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
             rows
         );
     }
-    // Partial patch merges within ws_limits without dropping sibling fields.
     let patched = rt
         .put(json!({ "codex": { "ws_limits": { "idle_ttl_ms": 120_000 } } }))
         .await
@@ -837,7 +825,6 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         assert_eq!(rt.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":rows})).await.unwrap_err().status,400);
     }
 
-    // Invalid limits and retired quota keys are rejected with 400.
     for bad in [
         json!({ "codex": { "ws_limits": { "unknown_key": 1 } } }),
         json!({ "codex": { "ws_limits": { "fallback_after_ms": -1 } } }),
@@ -863,7 +850,6 @@ async fn codex_media_switches_save_one_at_a_time_and_reach_the_gateway() {
     assert_eq!(rt.view().await["data"]["codex"]["media"], defaults);
     assert_eq!(seen(), defaults);
 
-    // Each save sends one switch and must leave the others alone.
     for (patch, want) in [
         (
             json!({ "video": false }),
@@ -931,7 +917,6 @@ async fn codex_key_isolation_is_off_by_default_and_reaches_the_gateway_when_save
         );
     }
 
-    // Saving another codex setting keeps the switch.
     let kept = rt
         .put(json!({"codex": {"user_agent": "auto"}}))
         .await
@@ -961,7 +946,6 @@ async fn codex_workspace_privacy_is_off_by_default_and_saves_for_openai_only() {
     for doc in [&saved, &reloaded, &disk] {
         assert_eq!(doc["codex"]["workspace_privacy"]["enabled"], true);
     }
-    // Nothing else moves: not the other vendors, not OpenAI's own redaction or analytics.
     for field in ["vendors", "gemini", "anthropic", "redaction"] {
         assert_eq!(reloaded[field], before[field], "{field}");
     }
@@ -1003,7 +987,6 @@ async fn codex_media_prices_save_one_at_a_time_and_reach_only_the_openai_gateway
             .await
             .unwrap();
         assert_eq!(saved["codex"]["media_prices"], want);
-        // The switches next to it are untouched.
         assert_eq!(saved["codex"]["media"]["video"], true);
         assert_eq!(rt.view().await["data"]["codex"]["media_prices"], want);
         assert_eq!(seen("openai"), want);
@@ -1079,7 +1062,6 @@ async fn client_version_gate_validates_deep_merges_and_notifies_hook() {
         "2.1.350"
     );
 
-    // Partial patch preserves untouched sibling fields inside claude_cli.
     let patched = rt
         .put(json!({
             "compatibility": {
@@ -1110,7 +1092,6 @@ async fn client_version_gate_validates_deep_merges_and_notifies_hook() {
         "expected hot_apply to record client_version_gate hook"
     );
 
-    // Invalid mode or semver is rejected with 400.
     let err = rt
         .put(json!({
             "compatibility": {

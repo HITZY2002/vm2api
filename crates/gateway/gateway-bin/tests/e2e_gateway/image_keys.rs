@@ -34,7 +34,7 @@ impl FleetSnapshotStore for ImageFleet {
     }
     fn get_vm(&self, id: &str) -> Option<Arc<VmRuntimeRecord>> {
         let kind = match id {
-            "g" => "gemini_env",
+            "g" | "g1" | "g2" | "g3" | "g4" => "gemini_env",
             "o" | "free" | "plat" => "codex_vm",
             _ => return None,
         };
@@ -1330,6 +1330,14 @@ async fn strict_pool_keeps_legacy_member_rules() {
 }
 
 fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
+    wire_image_clients_with_config(wired, tmp, Default::default());
+}
+
+fn wire_image_clients_with_config(
+    wired: &mut WiredGatewayRuntime,
+    tmp: &TempDir,
+    config: gateway_upstream::FailoverConfig,
+) {
     let dir = tmp.path.join("data/run");
     let dp = &mut wired.dataplane;
     let gemini = gateway_upstream::CragGeminiClient::new(
@@ -1340,7 +1348,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
     .with_host_socket(dir.join("craggemini.sock"))
     .with_craggemini_socket(dir.join("craggemini.sock"));
     dp.failover = Arc::new(
-        gateway_upstream::FailoverRunner::new(
+        gateway_upstream::FailoverRunner::with_config(
             dp.engine.clone(),
             dp.auth_store.clone(),
             dp.fleet_store.clone(),
@@ -1348,6 +1356,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
             dp.pre_dispatch.clone(),
             dp.failover.crag_client().clone(),
             dp.failover.api_direct_client().clone(),
+            config,
         )
         .with_codex_client(dp.failover.codex_client().clone())
         .with_gemini_client(Arc::new(gemini)),
@@ -1379,6 +1388,19 @@ fn codex_image_response() -> Value {
             "output_tokens_details": {"image_tokens": 100}
         }
     })
+}
+
+#[cfg(unix)]
+fn restrict_image_slot(engine: &SchedulerEngine, pause: bool) {
+    engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+        source: scheduler_proto::TelemetrySource::ControlPlane,
+        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+            node_key: "codex_vm:o".into(),
+            openai_degraded_restricted: Some(true),
+            restrict_images_on_degraded: Some(pause),
+            ..Default::default()
+        }],
+    });
 }
 
 #[cfg(unix)]
@@ -1436,6 +1458,24 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         Some(wired.dataplane.clone()),
     ));
 
+    restrict_image_slot(engine, true);
+    for stream in [false, true] {
+        let request = Request::post("/v1/images/generations")
+            .header("x-api-key", STANDARD)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"gpt-image-2","prompt":"draw","stream":stream}).to_string(),
+            ))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, _, body) = resp_json_and_status(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "openai_degraded_images_paused");
+    }
+    restrict_image_slot(engine, false);
     let mut baseline = None;
     for (kind, stream, prompt) in [
         ("generations", false, "draw"),
@@ -2249,6 +2289,158 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn degraded_image_pause_rejects_before_dispatch_and_billing() {
+    use axum::{Json, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(gateway) = HoldGateway::open("img_pause").await else {
+        return;
+    };
+    let dir = gateway.tmp.path.join("vms/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(dir.join("codex-shared-kernel.sock")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mock = Router::new().route(
+        "/internal/v1/accounts/{slot}/ops/images_generate",
+        post(move || async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Json(codex_image_response())
+        }),
+    );
+    let kernel = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let engine = &gateway.wired.dataplane.engine;
+    restrict_image_slot(engine, true);
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/images/generations", gateway.addr))
+        .bearer_auth(IMAGE)
+        .json(&json!({"model":"gpt-image-2","prompt":"draw"}))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    let db = gateway.pg.pool.get().await.unwrap();
+    until("image settlement", async || {
+        db.query_opt("SELECT 1 FROM image_billing_holds", &[])
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM committed), quota_used FROM api_keys WHERE id='images'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let counts = (
+        calls.load(Ordering::SeqCst),
+        row.get::<_, i64>(0),
+        row.get::<_, f64>(1),
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    drop(db);
+    kernel.abort();
+    gateway.close().await;
+    assert_eq!(
+        counts,
+        (0, 0, 0.0),
+        "upstream, committed holds, quota used at {status}"
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "openai_degraded_images_paused");
+    assert!(body["error"]["message"].as_str().unwrap().contains("生图"));
+    assert!(!body.to_string().contains("codex_vm:"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paused_images_wait_for_peer_then_report_its_daily_limit() {
+    use axum::{Json, extract::Path, routing::post};
+    let Some(gateway) = HoldGateway::open("img_peer").await else {
+        return;
+    };
+    let dir = gateway.tmp.path.join("vms/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(dir.join("codex-shared-kernel.sock")).unwrap();
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let mock = Router::new().route(
+        "/internal/v1/accounts/{slot}/ops/images_generate",
+        post(move |Path(slot): Path<String>| async move {
+            seen.lock().push(slot);
+            Json(codex_image_response())
+        }),
+    );
+    let kernel = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let engine = &gateway.wired.dataplane.engine;
+    let mut nodes = ["o", "plat"]
+        .map(|id| json!({"node_key":format!("codex_vm:{id}"),"node_id":id,"node_type":"codex_vm"}));
+    let pools = json!([{"id":"p1","provider_scope":"openai","members":nodes,"queue_wait_ms":2500,"recovery_wait_ms":2500}]);
+    for node in &mut nodes {
+        node["provider"] = json!("openai");
+        node["plan_tier"] = json!("plus");
+    }
+    let version = engine.config_snapshot().config_version() + 1;
+    assert!(engine.sync_config(scheduler_proto::ConfigSyncRequest {
+        config_version: version,
+        config_snapshot: serde_json::from_value(json!({"config_version":version,"pools":pools,"nodes":nodes,"codex_quota":{"daily_image_limit":1}})).unwrap(),
+    }).applied);
+    restrict_image_slot(engine, true);
+    let client = reqwest::Client::new();
+    let draw = || {
+        client
+            .post(format!("http://{}/v1/images/generations", gateway.addr))
+            .bearer_auth(IMAGE)
+            .json(&json!({"model":"gpt-image-2","prompt":"draw"}))
+            .timeout(Duration::from_secs(4))
+            .send()
+    };
+    let snap = engine.config_snapshot();
+    let rt = snap.get_node_rt("codex_vm:plat").unwrap();
+    {
+        let mut st = rt.inner.lock();
+        st.node_cooldown_until_ms = engine.now_ms() + 500;
+        st.node_cooldown_reason = Some("rate_limit_429".into());
+        st.sync_fast(&rt.fast);
+    }
+    let started = std::time::Instant::now();
+    let response = draw().await.unwrap();
+    let status = response.status();
+    let retry = response.headers().get("retry-after").cloned();
+    let body = response.json::<Value>().await.unwrap();
+    eprintln!(
+        "mixed status={status} retry-after={retry:?} elapsed_ms={} calls={:?} images={} error={}",
+        started.elapsed().as_millis(),
+        calls.lock(),
+        body["data"].as_array().map_or(0, Vec::len),
+        body["error"]
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["data"][0]["b64_json"], PNG);
+    assert_eq!(*calls.lock(), ["plat"]);
+    let exhausted = draw().await.unwrap();
+    eprintln!(
+        "daily status={} retry-after={:?}",
+        exhausted.status(),
+        exhausted.headers().get("retry-after")
+    );
+    assert_eq!(exhausted.status(), 429);
+    assert!(exhausted.headers().contains_key("retry-after"));
+    assert_eq!(
+        exhausted.json::<Value>().await.unwrap()["error"]["code"],
+        "daily_image_limit"
+    );
+    assert_eq!(*calls.lock(), ["plat"]);
+    kernel.abort();
+    gateway.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn image_only_codex_reauth_requires_new_credentials() {
     check_image_rejections(false, &[(401, "access_token_expired", Some("0"), 503)]).await;
 }
@@ -2497,6 +2689,525 @@ async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, 
     drop(db);
     kernel.abort();
     gateway.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_image_quota_parallel_routes() {
+    use axum::{Json, response::IntoResponse, routing::post};
+    use scheduler_proto::{AcquireRequest, ApiKeyScope, ModelFamily};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const MODEL: &str = "gemini-nano-banana-3";
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Draw(usize),
+        Exhausted,
+        Banned,
+        ManualOff,
+        ShortCooldown,
+        QueueTimeout,
+        NoQueue,
+        SwitchLimit,
+        SwitchDeadline,
+        EmptyQuotaEmpty,
+    }
+    #[derive(Default)]
+    struct Hits {
+        by_account: [AtomicUsize; 4],
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        rejected: AtomicUsize,
+        successful: std::sync::Mutex<Vec<String>>,
+    }
+    let mut failures = Vec::new();
+    for (route, stream, dedicated) in [
+        ("images", false, true),
+        ("images", false, false),
+        ("images", true, false),
+        ("native", false, false),
+        ("native", true, false),
+    ] {
+        for case in [1, 2, 4, 8]
+            .map(Case::Draw)
+            .into_iter()
+            .chain([
+                Case::Exhausted,
+                Case::Banned,
+                Case::ManualOff,
+                Case::ShortCooldown,
+                Case::QueueTimeout,
+                Case::NoQueue,
+                Case::SwitchLimit,
+                Case::SwitchDeadline,
+            ])
+            .chain((route == "native" && stream).then_some(Case::EmptyQuotaEmpty))
+        {
+            let count = if let Case::Draw(n) = case { n } else { 0 };
+            let occupied = matches!(case, Case::QueueTimeout | Case::NoQueue);
+            let fourth_unavailable =
+                matches!(case, Case::Banned | Case::ManualOff | Case::ShortCooldown);
+            let Some(pg) = TestPg::open("gem_img").await else {
+                return;
+            };
+            seed(&pg).await;
+            let db = pg.pool.get().await.unwrap();
+            db.batch_execute(
+                r#"UPDATE api_keys SET rpm=0,max_concurrency=16,allowed_models='["gemini-nano-banana-3"]';
+                UPDATE api_key_pool_bindings SET pool_id='p1' WHERE api_key_id='ak_e2e_1'"#,
+            ).await.unwrap();
+            let tmp = TempDir::new("gi");
+            let dir = tmp.path.join("data/run");
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = tokio::net::UnixListener::bind(dir.join("craggemini.sock")).unwrap();
+            let hits = Arc::new(Hits::default());
+            let log = hits.clone();
+            let mock = Router::new()
+                .route("/infer-admit", post(|| async { Json(json!({"allowed":true})) }))
+                .fallback(post(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+                    let log = log.clone();
+                    async move {
+                        if let Some(reason @ ("partial" | "veto")) = body["prompt"].as_str() {
+                            log.rejected.fetch_add(1, SeqCst);
+                            let mut denial = json!({
+                                "error":"You have exhausted your capacity on this model. Your quota will reset after 1h.",
+                                "failoverable":reason != "veto"
+                            });
+                            if reason == "partial" {
+                                denial["data"] = json!([{"b64_json":PNG}]);
+                            }
+                            return (StatusCode::TOO_MANY_REQUESTS, Json(denial)).into_response();
+                        }
+                        let i = (1..=4).find(|i| uri.path().contains(&format!("g{i}/")))
+                            .unwrap_or_else(|| panic!("{uri}")) - 1;
+                        log.by_account[i].fetch_add(1, SeqCst);
+                        if case == Case::EmptyQuotaEmpty && matches!(i, 0 | 2) {
+                            let sse = concat!(
+                                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]}}]}}\n\n",
+                                "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":0}}}\n\n",
+                                "event: kin_provider_result\ndata: {\"finish_reason\":null,\"provider_complete\":true,\"visible_output\":false}\n\n",
+                            );
+                            return ([("content-type", "text/event-stream")], sse).into_response();
+                        }
+                        if i < 2 || case == Case::Exhausted || (fourth_unavailable && i == 2) {
+                            let delay = ["3h55m24s", "55h37m48s", "45s", "1d"][i];
+                            let denial = json!({
+                                "code":"rate_limit_exceeded", "retryable":true,
+                                "failoverable":true, "source":"upstream_http",
+                                "error":format!("You have exhausted your capacity on this model. Your quota will reset after {delay}."),
+                            });
+                            return (StatusCode::TOO_MANY_REQUESTS, Json(denial)).into_response();
+                        }
+                        let active = log.active.fetch_add(1, SeqCst) + 1;
+                        log.peak.fetch_max(active, SeqCst);
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        log.active.fetch_sub(1, SeqCst);
+                        let text = body.to_string();
+                        let prompt = (0..count.max(1)).map(|j| format!("draw-{j}"))
+                            .find(|p| text.contains(p)).unwrap();
+                        log.successful.lock().unwrap().push(prompt);
+                        if uri.path().contains("/images/") {
+                            return Json(json!({
+                                "data":[{"b64_json":PNG}],
+                                "usage":{"input_tokens":5,"output_tokens":40,"total_tokens":45}
+                            })).into_response();
+                        }
+                        let frame = json!({
+                            "candidates":[{"content":{"role":"model", "parts":[
+                                {"inlineData":{"mimeType":"image/png","data":PNG}}
+                            ]},"finishReason":"STOP"}],
+                            "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":40,"totalTokenCount":45}
+                        });
+                        ([("content-type", "text/event-stream")], format!("data: {frame}\n\n")).into_response()
+                    }
+                }));
+            let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+            let mut wired = image_runtime(&pg, &tmp).await;
+            let mut failover = gateway_upstream::FailoverConfig::default();
+            if case == Case::SwitchLimit {
+                failover.max_account_switches = 1;
+            }
+            wire_image_clients_with_config(&mut wired, &tmp, failover);
+            let engine = &wired.dataplane.engine;
+            let nodes: Vec<_> = (1..=4).map(|i| json!({
+                "node_key":format!("gemini_env:g{i}"),"node_type":"gemini_env",
+                "node_id":format!("g{i}"),"provider":"google", "weight_tier":100-i*10,
+                "weight_tier_mode":"manual","capacity":{"max_concurrency":2},"supported_models":[MODEL]
+            })).collect();
+            let version = engine.config_snapshot().config_version() + 1;
+            let mut config = json!({
+                "config_version":version, "nodes":nodes,
+                "pools":[{"id":"p1","provider_scope":"google","members":nodes}]
+            });
+            let queue_ms = if case == Case::NoQueue { 2_000 } else { 100 };
+            if occupied || fourth_unavailable {
+                config["pools"][0]["queue_wait_ms"] = json!(queue_ms);
+                config["pools"][0]["recovery_wait_ms"] = json!(queue_ms);
+            } else if case == Case::SwitchDeadline {
+                config["pools"][0]["slot_switch_enqueue_buffer_ms"] = json!(600_000);
+            }
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: version,
+                        config_snapshot: serde_json::from_value(config).unwrap()
+                    })
+                    .applied
+            );
+            let reserve = async |node: &str, id: String| {
+                let lease = engine
+                    .acquire(AcquireRequest {
+                        request_id: id.into(),
+                        attempt_no: 1,
+                        origin_pool_id: "p1".into(),
+                        model: MODEL.into(),
+                        model_family: ModelFamily::Gemini,
+                        protocol: "openai.images".into(),
+                        api_key_scope: ApiKeyScope {
+                            default_pool_id: Some("p1".into()),
+                            allowed_node_keys: vec![node.into()],
+                            ..Default::default()
+                        },
+                        no_queue: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(lease.selected_node.node_key, node);
+                lease
+            };
+            let short_until = engine.now_ms() + 10_000;
+            if fourth_unavailable {
+                use scheduler_proto::{
+                    ErrorClass, NodeTelemetryUpdate, ReleaseOutcome, ReleaseRequest,
+                    TelemetryBatchRequest, TelemetrySource,
+                };
+                let node = "gemini_env:g4";
+                if case == Case::Banned {
+                    let lease = reserve(node, "ban".into()).await;
+                    engine.release(ReleaseRequest {
+                        lease_id: lease.lease_id,
+                        outcome: ReleaseOutcome::Error,
+                        http_status: Some(403),
+                        error_class: Some(ErrorClass::PermanentBan),
+                        error_signature: Some("gemini_account_suspended".into()),
+                        upstream_reason: Some("TOS_VIOLATION".into()),
+                        ..Default::default()
+                    });
+                    assert!(engine.node_health_snapshot(node).2);
+                } else {
+                    let mut update = NodeTelemetryUpdate {
+                        node_key: node.into(),
+                        ..Default::default()
+                    };
+                    if case == Case::ManualOff {
+                        update.schedulable = Some(false);
+                        update.unschedulable_reason = Some(Some("manual_off".into()));
+                    } else {
+                        update.temp_unschedulable_until_ms = Some(Some(short_until));
+                        update.temp_unschedulable_reason = Some(Some("short_pause".into()));
+                    }
+                    engine.update_telemetry_from(
+                        TelemetrySource::ControlPlane,
+                        TelemetryBatchRequest {
+                            source: TelemetrySource::ControlPlane,
+                            nodes: vec![update],
+                        },
+                    );
+                }
+            }
+            let mut blockers = Vec::new();
+            if occupied {
+                for i in [3, 4] {
+                    for slot in 0..2 {
+                        let node = format!("gemini_env:g{i}");
+                        let lease = reserve(&node, format!("occupied-{i}-{slot}")).await;
+                        blockers.push(gateway_upstream::LeaseGuard::with_node(
+                            engine.clone(),
+                            lease.lease_id,
+                            lease.selected_node.node_key,
+                        ));
+                    }
+                }
+                assert_eq!(engine.health().active_leases, 4);
+            }
+            let state = GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                Some(wired.dataplane.clone()),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+            let gateway = tokio::spawn(async move {
+                axum::serve(
+                    GatewayListener(listener),
+                    build_gateway_router(state)
+                        .into_make_service_with_connect_info::<GatewayConnection>(),
+                )
+                .await
+                .unwrap()
+            });
+            let client = reqwest::Client::new();
+            let mut calls = tokio::task::JoinSet::new();
+            for j in 0..count.max(1) {
+                let prompt = format!("draw-{j}");
+                let (path, body) = if route == "images" {
+                    (
+                        "/v1/images/generations".to_owned(),
+                        json!({"model":MODEL,"prompt":prompt,"stream":stream}),
+                    )
+                } else {
+                    let op = if stream {
+                        "streamGenerateContent?alt=sse"
+                    } else {
+                        "generateContent"
+                    };
+                    (
+                        format!("/v1beta/models/{MODEL}:{op}"),
+                        json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}),
+                    )
+                };
+                let req = client
+                    .post(format!("http://{addr}{path}"))
+                    .header(
+                        "accept",
+                        if stream {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .bearer_auth(if dedicated { IMAGE } else { STANDARD })
+                    .json(&body)
+                    .timeout(Duration::from_secs(15));
+                if count == 0 && case != Case::Exhausted && !fourth_unavailable {
+                    let req = if case == Case::NoQueue {
+                        req.header("x-no-queue", "1")
+                    } else {
+                        req
+                    };
+                    if dedicated {
+                        let mut streaming = body.clone();
+                        streaming["stream"] = json!(true);
+                        let rejected = req
+                            .try_clone()
+                            .unwrap()
+                            .json(&streaming)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(rejected.status(), 400);
+                        assert!(!rejected.headers().contains_key("retry-after"));
+                        assert!(
+                            rejected
+                                .text()
+                                .await
+                                .unwrap()
+                                .contains("image_stream_unsupported")
+                        );
+                        assert_eq!(hits.by_account.each_ref().map(|v| v.load(SeqCst)), [0; 4]);
+                    }
+                    let start = engine.now_ms();
+                    let res = req.send().await.unwrap();
+                    let status = res.status();
+                    let delay = res
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let text = res.text().await.unwrap();
+                    let elapsed = engine.now_ms().saturating_sub(start);
+                    let dist = hits.by_account.each_ref().map(|v| v.load(SeqCst));
+                    let cooldowns = [1, 2, 3, 4].map(|i| {
+                        engine
+                            .model_cooldown_until_ms(&format!("gemini_env:g{i}"), MODEL)
+                            .saturating_sub(start)
+                    });
+                    let second = case != Case::SwitchDeadline;
+                    let result = format!(
+                        "{case:?} {route} stream={stream} dedicated={dedicated} status={status} delay={delay:?} elapsed_ms={elapsed} dist={dist:?} cooldown_ms={cooldowns:?} body={text}"
+                    );
+                    eprintln!("{result}");
+                    if case == Case::EmptyQuotaEmpty {
+                        assert_eq!(status, 502);
+                        assert_eq!(dist, [1, 1, 1, 0]);
+                        assert_eq!(cooldowns[0], 0);
+                        assert!((200_268_000..=200_268_000 + elapsed).contains(&cooldowns[1]));
+                        assert_eq!(cooldowns[2..], [0, 0]);
+                        break;
+                    }
+                    if status != 429
+                        || delay != Some(1)
+                        || !text.contains(gateway_upstream::CLIENT_POOL_BUSY_MESSAGE)
+                        || text.contains("额度已用完")
+                        || text.contains("最早恢复")
+                        || dist != [1, usize::from(second), 0, 0]
+                        || (case == Case::QueueTimeout && elapsed < queue_ms)
+                        || (case == Case::NoQueue && elapsed >= queue_ms)
+                        || !(14_124_000..=14_124_000 + elapsed).contains(&cooldowns[0])
+                        || (second
+                            && !(200_268_000..=200_268_000 + elapsed).contains(&cooldowns[1]))
+                        || (!second && cooldowns[1] != 0)
+                        || cooldowns[2..] != [0, 0]
+                    {
+                        failures.push(result);
+                    }
+                    break;
+                }
+                if case == Case::Exhausted || fourth_unavailable {
+                    for pass in 0..2 {
+                        let start = engine.now_ms();
+                        let res = req.try_clone().unwrap().send().await.unwrap();
+                        let status = res.status();
+                        let delay = res
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok());
+                        let text = res.text().await.unwrap();
+                        let dist = hits.by_account.each_ref().map(|v| v.load(SeqCst));
+                        let result = format!(
+                            "{case:?} {route} stream={stream} dedicated={dedicated} pass={pass} status={status} delay={delay:?} dist={dist:?} body={text}"
+                        );
+                        eprintln!("{result}");
+                        let expected = if case == Case::ShortCooldown {
+                            let remaining =
+                                |now| short_until.saturating_sub(now).div_ceil(1000).max(1);
+                            text.contains(gateway_upstream::CLIENT_POOL_BUSY_MESSAGE)
+                                && !text.contains("最早恢复")
+                                && if pass == 0 {
+                                    delay == Some(1)
+                                } else {
+                                    delay.is_some_and(|sec| {
+                                        (remaining(engine.now_ms())..=remaining(start))
+                                            .contains(&sec)
+                                    })
+                                }
+                        } else {
+                            text.contains("最早恢复") && matches!(delay, Some(43..=45))
+                        };
+                        if status != 429
+                            || !expected
+                            || dist != [1, 1, 1, usize::from(case == Case::Exhausted)]
+                        {
+                            failures.push(result);
+                        }
+                    }
+                    break;
+                }
+                calls.spawn(async move {
+                    let res = req.send().await.unwrap();
+                    let status = res.status();
+                    let is_sse = res
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+                    let text = res.text().await.unwrap();
+                    (status, text, is_sse)
+                });
+            }
+            let mut delivered = 0;
+            let mut error = None;
+            while let Some(call) = calls.join_next().await {
+                let (status, text, is_sse) = call.unwrap();
+                if status == 200 && text.matches(PNG).count() == 1 {
+                    delivered += 1;
+                    if is_sse != stream {
+                        failures.push(format!("{route} stream={stream} got sse={is_sse}"));
+                    }
+                } else {
+                    error = Some((status, text.chars().take(220).collect::<String>()));
+                }
+            }
+            if count == 1 && route == "images" {
+                for (index, reason) in ["partial", "veto"].into_iter().enumerate() {
+                    let denial = client
+                        .post(format!("http://{addr}/v1/images/generations"))
+                        .bearer_auth(if dedicated { IMAGE } else { STANDARD })
+                        .json(&json!({"model":MODEL, "prompt":reason, "stream":stream}))
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(denial.status(), 429);
+                    assert_eq!(hits.rejected.load(SeqCst), index + 1);
+                    assert!(!denial.text().await.unwrap().contains(PNG));
+                }
+            }
+            if dedicated {
+                until("image settlement", async || {
+                    db.query_one("SELECT NOT EXISTS (SELECT FROM image_billing_holds)", &[])
+                        .await
+                        .unwrap()
+                        .get(0)
+                })
+                .await;
+            } else {
+                until("request settlement", async || {
+                    db.query_one("SELECT NOT EXISTS (SELECT FROM request_quota_holds)", &[])
+                        .await
+                        .unwrap()
+                        .get(0)
+                })
+                .await;
+            }
+            wired
+                .dataplane
+                .log_sink
+                .drain(Duration::from_secs(3))
+                .await
+                .unwrap();
+            let row = db
+                .query_one(
+                    "SELECT (SELECT count(*) FROM billing_applied_ops),
+                        (SELECT count(*) FROM image_billing_holds),
+                        (SELECT count(*) FROM usage_logs WHERE status=200),
+                        (SELECT max(attempt_count) FROM usage_logs),
+                        (SELECT count(*) FROM request_quota_holds),
+                        (SELECT count(*) FROM api_keys WHERE quota_requests_used <> 0 OR quota_used <> 0)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let (ops, holds, usage, attempts) = (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, Option<i32>>(3),
+            );
+            let dist = hits.by_account.each_ref().map(|x| x.load(SeqCst));
+            let request_holds = row.get::<_, i64>(4);
+            if count == 0 {
+                assert_eq!(row.get::<_, i64>(5), 0);
+            }
+            drop(blockers);
+            assert_eq!(engine.health().active_leases, 0);
+            let peak = hits.peak.load(SeqCst);
+            let mut successful = hits.successful.lock().unwrap().clone();
+            successful.sort();
+            let result = format!(
+                "{route} stream={stream} dedicated={dedicated} n={count} delivered={delivered} dist={dist:?} peak={peak} ops={ops} holds={holds} usage={usage} attempts={attempts:?} request_holds={request_holds} case={case:?} error={error:?}"
+            );
+            eprintln!("{result}");
+            if delivered != count
+                || successful != (0..count).map(|j| format!("draw-{j}")).collect::<Vec<_>>()
+                || holds != 0
+                || request_holds != 0
+                || ops != count as i64
+                || usage != count as i64
+                || (count == 1 && (attempts != Some(3) || dist != [1, 1, 1, 0]))
+                || (count >= 4 && (peak < 2 || dist[2] == 0 || dist[3] == 0))
+                || peak > 4
+            {
+                failures.push(result);
+            }
+            server.abort();
+            gateway.abort();
+            wired.stop_background_jobs();
+            drop(db);
+            pg.cleanup().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[cfg(unix)]

@@ -45,6 +45,7 @@ import {
   updateSchedulerPool,
 } from './api'
 import {
+  INTRA_STRATEGIES,
   INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   MACHINE_TTL_MAX_SECONDS,
@@ -379,7 +380,6 @@ export function PoolStickyTab({
 
   return (
     <div className='space-y-5'>
-      {/* 双级粘性配置 */}
       <section className='grid gap-4 lg:grid-cols-2'>
         <div className='space-y-3 rounded-xl border bg-card p-4'>
           <div className='flex items-start justify-between gap-3'>
@@ -496,7 +496,6 @@ export function PoolStickyTab({
         </section>
       ) : null}
 
-      {/* 场景 C 单机满载溢出策略（D2） */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
         <div>
           <h3 className='text-sm font-semibold'>
@@ -597,7 +596,6 @@ export function PoolStickyTab({
         </div>
       </section>
 
-      {/* SessionGate 单会话 FIFO 队列（无关闭开关！） */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
         <div className='flex flex-wrap items-start justify-between gap-2'>
           <div>
@@ -677,7 +675,6 @@ export function PoolStickyTab({
         </div>
       </section>
 
-      {/* 全池满载排队、同层均衡与 Fallback 链 */}
       <section className='space-y-4 rounded-xl border bg-card p-4'>
         <h3 className='text-sm font-semibold'>
           全池满载排队、同层均衡与 Fallback
@@ -695,16 +692,7 @@ export function PoolStickyTab({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {(
-                  [
-                    'inherit',
-                    'balanced',
-                    'fill',
-                    'cache_first',
-                    'ordered',
-                    'least_inflight_swrr',
-                  ] as const
-                ).map((s) => (
+                {INTRA_STRATEGIES.map((s) => (
                   <SelectItem key={s} value={s}>
                     {INTRA_TIER_STRATEGY_LABELS[s]}
                   </SelectItem>
@@ -883,7 +871,6 @@ export function PoolStickyTab({
         </div>
       </section>
 
-      {/* 当前池内粘性绑定运维检索与解绑 */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div>

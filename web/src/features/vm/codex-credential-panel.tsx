@@ -104,7 +104,6 @@ export function CodexCredentialPanel({
   const perms = useVmPerms()
   const fileRef = useRef<HTMLInputElement>(null)
   const [picked, setMode] = useState<CodexImportMode>('oauth')
-  // 一槽一号：已用 SIWC 上号的槽要先清除凭证，才能换别的方式。
   const mode = vm.siwc ? 'siwc' : picked
   const [text, setText] = useState('')
   const [code, setCode] = useState('')
@@ -128,7 +127,6 @@ export function CodexCredentialPanel({
     setPickedFile(null)
   }, [vm.id, mode])
 
-  // A saved login remains valid even when the separate quota lookup fails.
   const refreshAfterLogin = async () => {
     let measured = false
     try {
@@ -160,6 +158,7 @@ export function CodexCredentialPanel({
         method: 'POST',
         body: JSON.stringify({
           vm_id: vm.id,
+          expected_proxy_id: vm.proxy_id || vm.proxy?.id,
           type: 'codex',
           mode,
           auth_json: text,
@@ -188,7 +187,10 @@ export function CodexCredentialPanel({
         `/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/generate-auth-url`,
         {
           method: 'POST',
-          body: JSON.stringify({ flavor: 'codex' }),
+          body: JSON.stringify({
+            flavor: 'codex',
+            expected_proxy_id: vm.proxy_id || vm.proxy?.id,
+          }),
         }
       ),
     onSuccess: (data) => {

@@ -1260,7 +1260,10 @@ describe('VM list summary', () => {
       },
     }
     const vms = [shared, { ...shared, id: 'slot-b' }, independent]
-    const table = html(<Table vms={vms} />)
+    const table = html(<Table vms={vms} sort={[{ key: 'spend', dir: 1 }]} />)
+    expect(table.indexOf('data-vm-row="slot-c"')).toBeLessThan(
+      table.indexOf('data-vm-row="slot-a"')
+    )
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
       '同账号同租户全生命周期累计'
@@ -4157,7 +4160,7 @@ describe('大列表虚拟化', () => {
     const large = await at(80)
     expect(rowsIn(large)).toBeGreaterThan(0)
     expect(rowsIn(large)).toBeLessThan(60)
-    expect(textOf(large)).toMatch(/正常\s+80/)
+    expect(textOf(large)).toMatch(/全部\s+80/)
     expect(large).toContain('aria-setsize="80"')
   })
 })
@@ -4246,7 +4249,12 @@ describe('多列排序', () => {
     // 5H 列写的是剩余额度，升序就是先看快用完的：d 剩 60%，b 剩 80%。
     const markup = html(
       <Table
-        vms={[slot('a', 5), slot('b', 5, 2), slot('c', 9, 1), slot('d', 5, 4)]}
+        vms={[
+          slot('a', 5),
+          slot('b', 5, 2),
+          { ...slot('c', 9, 1), availability_state: 'unavailable' },
+          { ...slot('d', 5, 4), restricted: true },
+        ]}
         sort={[
           { key: 'today', dir: -1 },
           { key: '5h', dir: 1 },

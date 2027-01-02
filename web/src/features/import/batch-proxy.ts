@@ -7,7 +7,9 @@ import {
   randomProxyIds,
   vmProxyOptions,
 } from '@/features/proxies/account-proxy'
+import { bindingReason } from '@/features/proxies/proxy-binding'
 import {
+  proxyBoundIds,
   proxyIsLocal,
   proxyLabel,
   readPositive,
@@ -16,6 +18,8 @@ import {
 export { PROXY_RANDOM, NO_RANDOM_PROXY_MESSAGE }
 
 export type BatchProxyChoice = typeof PROXY_RANDOM | string
+
+export { verifyProxy } from '@/features/proxies/proxy-binding'
 
 export type BatchProxySnap = ProxyPoolRow
 
@@ -59,22 +63,29 @@ export function batchProxyDisplayLabel(
 ): string {
   if (!prx) return fallbackId || '—'
   if (proxyIsLocal(prx)) return `${proxyLabel(prx, labelOpts)}（直连）`
+  if (!prx.host) return prx.label || prx.id || fallbackId || '—'
   return proxyLabel(prx, labelOpts) || prx.id || fallbackId || '—'
+}
+
+export function currentBatchProxy(
+  row: { vmId?: string; proxyLabel: string; proxyId: string | null },
+  pool: BatchProxyPool
+) {
+  const { vmId } = row
+  if (!vmId) return row.proxyLabel
+  const bound = pool.proxies.filter((p) => proxyBoundIds(p).includes(vmId))
+  if (!bound.length) return pool.proxies.length ? '未绑定代理' : row.proxyLabel
+  if (bound.length > 1) return '代理绑定冲突，请核对'
+  const label = batchProxyDisplayLabel(bound[0], bound[0].id ?? null)
+  return bound[0].id === row.proxyId ? label : `${label}（与所选代理不一致）`
 }
 
 export type BatchProxyRequest = {
   key: string
   choice: BatchProxyChoice
-  /** 重试时在用户未改选的情况下沿用的上一次代理 ID。 */
   stickyProxyId?: string | null
 }
 
-/**
- * 为一批待导入账号分配代理：
- * 1. 先处理手动指定与重试沿用，扣减它们占用的空位，避免随机项抢占手动项的名额；
- * 2. 随机项只从当前可用、对 Codex 开放、非本地且有余位的代理里选，按「本批最少分配 → 总占用最少 → 随机打散」尽量分散；
- * 3. 无可用外部代理时不悄悄直连，直接返回明确错误。
- */
 export function resolveBatchProxies(
   requests: readonly BatchProxyRequest[],
   pool: BatchProxyPool,
@@ -82,14 +93,13 @@ export function resolveBatchProxies(
 ): Map<string, BatchProxyResolution> {
   const rng = opts?.rng ?? Math.random
   const labelOpts = opts?.labelOpts ?? null
-  const byId = new Map<string, VmProxySnap>()
+  const byId = new Map<string, BatchProxySnap>()
   const batchAssigned = new Map<string, number>()
   for (const p of pool.proxies) if (p.id) byId.set(p.id, p)
 
   const out = new Map<string, BatchProxyResolution>()
   const randomPending: BatchProxyRequest[] = []
 
-  // Step 1: 手动选择 & 重试沿用
   for (const req of requests) {
     const explicitId =
       req.choice !== PROXY_RANDOM ? req.choice : (req.stickyProxyId ?? null)
@@ -101,6 +111,16 @@ export function resolveBatchProxies(
     const source: 'manual' | 'random' =
       req.choice === PROXY_RANDOM ? 'random' : 'manual'
     const label = batchProxyDisplayLabel(prx, explicitId, labelOpts)
+    const reason = prx && !proxyIsLocal(prx) && bindingReason(prx, 'codex')
+    if (reason) {
+      out.set(req.key, {
+        proxyId: null,
+        proxyLabel: label,
+        source,
+        error: reason,
+      })
+      continue
+    }
     batchAssigned.set(explicitId, (batchAssigned.get(explicitId) ?? 0) + 1)
     out.set(req.key, {
       proxyId: explicitId,
@@ -109,8 +129,8 @@ export function resolveBatchProxies(
     })
   }
 
-  // Step 2: 随机代理分散分配（仅可用、对 Codex 开放、非本地、有空位）
   const eligible = vmProxyOptions(pool.proxies, pool.poolLimit, {
+    platform: 'codex',
     dedicated: pool.degradedPoolIds,
     nodeId: null,
   })

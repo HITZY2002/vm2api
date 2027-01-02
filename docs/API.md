@@ -56,7 +56,7 @@ x-api-key: sk-vm-…
 | `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
-OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
+OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。OpenAI 分组池（`provider_scope = "openai"`）另支持配置池级推理速度策略 `service_tier_policy`（`follow_client` 默认跟随客户端、`force_fast` 强制 Fast 写入 `service_tier: "priority"`、`force_standard` 强制 Standard 还原基模型并剥离 Fast 档位），统一作用于 HTTP 流式、非流式及 WebSocket 每次 `response.create`，跨池溢出/重试按最终命中的池重新求值；模型或端点不支持 Fast 时自动回退到标准档并记入请求日志，计费遵循实际档位且不改动既有单价规则。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 
 普通密钥调用 `/v1/images/generations`（JSON）或 `/v1/images/edits`（JSON 或 multipart）时，网关按名称最后一段识别生图模型、别名、快照和精确配置了图片费率的自定义模型。`openai/gpt-image-2` 和 `openai/gpt-image-studio`（已配置图片费率）保留原名发给 Codex，分别按 `gpt-image-2` 和 `gpt-image-studio` 计价。`google/gemini-3.1-flash-image` 和 `google/nano-banana-2` 都发送并按 `gemini-3.1-flash-image` 计价。
 
@@ -64,7 +64,9 @@ Images 接口按计价目录识别后缀。`gpt-image-2-fast`、`gpt-image-2-pre
 
 - **GPT** 默认用 `gpt-image-2.6-flare`。此前省略 `model` 或传空白时，网关原样转发，未检查 `image_tools`。现在这两种请求也按 `image_tools` 选择并明确发送启用的模型。点名已关闭的 GPT 生图模型仍返回 `400 model_disabled`。
 - **流式保活** 请求设置 `stream: true`、`model` 非空且实际走 Codex 时，网关按配置在等待期间发送 SSE 注释保活。绑定号池、限定资源范围或携带 `x-vm2api-pool` 请求头不影响这条规则。省略或空白 `model` 时不发保活。
-- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。`stream: true` 仍返回 JSON。
+- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。普通密钥同时指定 `stream: true` 和 `Accept: text/event-stream` 时，网关收到完整图片后逐张发送 SSE 完成事件，不提供生成中的预览。只传 `stream: true` 仍返回 JSON。生图专用密钥使用 Gemini 时请用非流式请求。
+- Gemini 明确返回当前模型额度耗尽和恢复时间后，网关只暂停该账号的这个模型。出图前可按密钥权限、换号上限和请求时限换到其他可用账号。账号并发已满时沿用号池排队设置。Images 和 Gemini 原生请求均可用 `x-no-queue: 1` 跳过号池排队。
+- 只有密钥可用的该模型账号全部处于额度冷却时，HTTP 429 才提示最早恢复时间（UTC），`Retry-After` 表示还需等待的秒数。换号时如果其他账号只是繁忙，或因排队超时、换号次数或时间限制无法确认全池耗尽，网关返回 HTTP 429 繁忙提示和 `Retry-After: 1`。这两类失败均不扣费。面板账号的模型状态提示按浏览器本地时间显示预计恢复时间。
 - 密钥的可用模型、号池和平台限制仍然生效。未绑定号池的 API-only 密钥不能调用 OAuth 生图。绑定号池后，替换模型与直接点名该生图模型受相同的授权限制，原请求名也须符合密钥的可用模型规则。
 
 使用记录的 `requested_model` 保留传入的名称，`upstream_model` 记录实际发出的模型，`pricing_model` 和 `actual_cost` 记录计价依据与实扣金额。出图后缺少足以核价的用量时仍计一次请求，标记 `unpriced` 和 `image_usage_incomplete`，金额留空。生图专用密钥仍按其独立的授权和计价方式处理。
@@ -637,6 +639,8 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 | 已经执行过、最后一跳失败 | 上游本义 | 上游错误码（如 `incomplete_response`、429、401） | 上游本义 |
 
 `pool_overloaded` 是 HTTP 429，总带 `retry-after`（1–60 秒）。`type` 一般为 `rate_limit_error`，原会话槽忙为 `overloaded_error`。内部原因和节点明细只写请求日志，不返回给客户端。排队时长按设置取值：内置号池为「设置 → 排队 → 最长等待」（按厂商），自定义号池为号池编辑器的「全池满载抢槽等待」。排队已满时立即返回，不入队。密钥范围、模型白名单、停用等原因导致且没有恢复时刻时不排队，直接返回。主 HTTP 入口的面板诊断请求看到原始错误；`strict_pool` 的 Google AI Plan 配置提示保持原样。续接 `previous_response_id` 的 Responses 请求只能在原 GPT 账号上继续；该账号已不可用时返回 `409 response_not_portable`，请带完整上下文重新发起。
+
+Google AI Plan 推理请求发出后，若等待响应头超时或提交给客户端前断流，且未收到上游明确的失败结果，网关返回 502 或 504，并设置 `x-should-retry: false`。请求可能已经在上游运行，请手动重试。此时网关不会换号或自动切到 CRAGGemini。建连失败或上游明确拒绝时，仍可按原配置回退。
 
 客户端断开不计 SLA、不处罚账号。
 

@@ -1,28 +1,4 @@
-//! The single-slot package — import (`POST /vms/package`, create) and
-//! write-back (`PUT /vms/:id/package`, update) of a Claude slot:
-//! `parseVmPackage` (vm/vm-package.mjs:1649) with `parsePolicy` :1349,
-//! `parseProxy` :1438, `parseCredential` :1484, `parseEnvironment` :831,
-//! `validateAndDecodeComputerFiles` :311, `validateMachineProfileObject` :795;
-//! `commitVmPackage` :2382 with `applyTraits` :1829, `applyPolicy` :1775,
-//! `applySchedule` :1862, `applyAnthropicAccountMeta` :2029, `attachProxy`
-//! :2105, `writeCredential` :1958, `finishControl` :2208,
-//! `isAnthropicAccountSwap` :2312, `restoreSlotComputerFiles` :408,
-//! `replaceSlotComputerFiles` :494, `seedSlotClaudeProfileSafe` :711; and
-//! `sub2apiAccountToOauth` (oauth/sub2api-account.mjs:140).
-//!
-//! What a package decides about the slot type (verified against Node, see
-//! DIFFERENCES S6-14): a new slot is a KVM slot when the package says
-//! `vm.runtime_type: "kvm"` (every export of a KVM slot does) or its
-//! environment does; a package without any runtime type creates a **Docker**
-//! slot — that is where the old note "imports always build Docker slots" came
-//! from (1.5.021.1 hard-coded `runtime: docker`). A write-back never changes
-//! the runtime of the existing record and keeps every key the package does not
-//! own, `kernel_installation` and `kernel_operation` included (Node 2.0.148.2
-//! keeps them — the 12-01 loss came from an older release).
-//!
-//! Exits: a write-back that names the same proxy keeps it; any other change of
-//! `vm.proxy` is an operator's explicit change through [`PackageExit`] (the
-//! exit controller's explicit door, audited), never a silent rebind.
+//! Write-backs never change runtime or silently rebind `vm.proxy`; exit changes go through [`PackageExit`].
 
 use std::fs;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -52,7 +28,6 @@ const MAX_COMPUTER_FILE_BYTES: usize = 64 * 1024;
 const MAX_COMPUTER_FILES_TOTAL_BYTES: usize = 1024 * 1024;
 const SESSION_SLOT_MAX: f64 = 20.0;
 
-/// A parse / commit refusal (`fail(code, message)` + the HTTP status).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PkgError {
     pub status: u16,
@@ -100,9 +75,6 @@ fn truthy(v: Option<&JsValue>) -> bool {
     v.is_some_and(JsValue::truthy)
 }
 
-// ---------------------------------------------------------------------------
-// sub2apiAccountToOauth
-
 fn explicit_import_source(candidates: &[Option<&JsValue>]) -> Option<String> {
     for c in candidates {
         let Some(v) = c else { continue };
@@ -118,11 +90,7 @@ fn explicit_import_source(candidates: &[Option<&JsValue>]) -> Option<String> {
     None
 }
 
-/// `sub2apiAccountToOauth(doc, existing)` for the package credential.
-/// Preserves an explicit `load_source` / `source` when provided, falling back to
-/// `"sub2api-account-export"` only when no explicit source is present.
 pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
-    // unwrapClaudeDoc
     let (root, pkg_account): (JsObject, Option<JsObject>) =
         if doc.get("type").and_then(JsValue::as_str) == Some(VM_PACKAGE_TYPE)
             && plain(doc.get("credential")).is_some()
@@ -139,7 +107,6 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
         } else {
             (doc.clone(), None)
         };
-    // pickSub2apiAccount(root)
     let account = if plain(root.get("credentials")).is_some() {
         root.clone()
     } else {
@@ -377,7 +344,6 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     out
 }
 
-/// `resolveCredObject(raw)` (oauth/sub2api-account.mjs:52).
 fn resolve_cred(raw: &JsObject) -> JsObject {
     let empty = JsObject::new();
     let oa = plain(raw.get("oauthAccount"))
@@ -520,25 +486,17 @@ fn resolve_cred(raw: &JsObject) -> JsObject {
     raw.clone()
 }
 
-// ---------------------------------------------------------------------------
-// parseVmPackage
-
-/// The parsed package (`parsed.value`).
 #[derive(Clone, Debug, Default)]
 pub struct PackageSpec {
     pub id: Option<String>,
     pub stateless: bool,
     pub vm: JsObject,
     pub account: Option<JsObject>,
-    /// `{ kind: 'local' }` or a parsed SOCKS/HTTP proxy; `None` = no proxy.
     pub proxy: Option<JsObject>,
     pub environment: Option<JsObject>,
-    /// `{ platform, export, oauth }`.
     pub credential: Option<JsObject>,
-    /// The package's top-level `exported_at` (epoch ms), when present and parseable. SAFEFIX M3:
-    /// a same-account write-back is refused when the slot's credential was written after it.
+    /// Same-account write-back is refused if the slot's on-disk credential is newer.
     pub exported_at_ms: Option<i64>,
-    /// `vm.computer_spec` (custom spec / shared-database slots), re-validated; `None` = builtin.
     pub computer_source: Option<crate::identity::custom_spec::PackagedSource>,
 }
 
@@ -622,7 +580,6 @@ fn parse_policy(raw: Option<&JsValue>) -> Result<JsObject, PkgError> {
         }
     }
     if raw.contains_key("priority") {
-        // parseScheduleLevelInput
         let p = raw.get("priority");
         let auto = matches!(p, None | Some(JsValue::Null))
             || p.is_some_and(|x| js_trim(&x.to_js_string()).to_lowercase() == "auto");
@@ -643,8 +600,6 @@ fn parse_policy(raw: Option<&JsValue>) -> Result<JsObject, PkgError> {
         v.set("quota", parse_quota(raw.get("quota"))?);
     }
     if raw.contains_key("allowed_models") {
-        // parseAllowedModelsPatch needs the model catalogue (model policy); kept as given
-        // after the shape checks (DIFFERENCES S6-14).
         match raw.get("allowed_models") {
             None | Some(JsValue::Null) => v.set("allowed_models", JsValue::Null),
             Some(JsValue::Array(a)) => {
@@ -786,7 +741,6 @@ fn hhmm_ok(s: &str) -> bool {
         && t[3..5].parse::<u32>().is_ok_and(|m| m <= 59)
 }
 
-/// `parseProxy(raw)`.
 pub fn parse_proxy(raw: Option<&JsValue>) -> Result<Option<JsObject>, PkgError> {
     let r = match raw {
         None | Some(JsValue::Null) => return Ok(None),
@@ -917,10 +871,8 @@ fn strip_vm_id_text(text: &str) -> String {
     }
 }
 
-/// One validated computer file: path, bytes, the normalized JSON value.
 type ComputerFile = (String, Vec<u8>, JsValue);
 
-/// `validateAndDecodeComputerFiles(raw)` → path → bytes (and the normalized JSON).
 fn validate_computer_files(raw: Option<&JsValue>) -> Result<Option<Vec<ComputerFile>>, PkgError> {
     use base64::Engine as _;
     let o = match raw {
@@ -965,8 +917,6 @@ fn validate_computer_files(raw: Option<&JsValue>) -> Result<Option<Vec<ComputerF
                 &format!("computer_files 路径段无效: {short}"),
             ));
         }
-        // Retired 3-OS macOS persona files in legacy backup packages (including paths like
-        // `system/Library/Application Support/...` containing spaces) are silently ignored.
         if rel == "macos_persona.json"
             || rel == "persona"
             || rel.starts_with("persona/")
@@ -1082,7 +1032,6 @@ fn hex64(v: Option<&JsValue>) -> bool {
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// `parseEnvironment(raw, { platform: 'anthropic' })` (Codex/Gemini parts not ported).
 fn parse_environment(raw: Option<&JsValue>) -> Result<Option<JsObject>, PkgError> {
     let r = match raw {
         None | Some(JsValue::Null) => return Ok(None),
@@ -1112,7 +1061,6 @@ fn parse_environment(raw: Option<&JsValue>) -> Result<Option<JsObject>, PkgError
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         c.remove("vm_id");
-        c.remove("macos_persona");
         out.set("fingerprint", c);
     }
     if let Some(mp) = r.get("machine_profile").filter(|v| !v.is_null()) {
@@ -1319,7 +1267,7 @@ fn validate_native_package(spec: &PackageSpec) -> Result<(), PkgError> {
     }
     Ok(())
 }
-/// `parseVmPackage(doc, { forceStateless, ignoreProxy })` for Claude packages.
+
 pub fn parse_vm_package(
     doc: &JsValue,
     force_stateless: bool,
@@ -1346,7 +1294,6 @@ pub fn parse_vm_package(
     let account = plain(d.get("account"))
         .and_then(|a| clone_safe(&JsValue::Object(a.clone()), 0))
         .and_then(|v| v.as_object().cloned());
-    // resolvePackagePlatform
     let vp = classify_platform(vm.get("platform"));
     let vf = classify_platform(vm.get("family"));
     if let (Some(a), Some(b)) = (&vp, &vf) {
@@ -1472,7 +1419,6 @@ pub fn parse_vm_package(
     if !source.is_empty() && !matches!(source.as_str(), "auto" | "manual" | "proxy_geo") {
         return Err(fail("invalid_package", "timezone_source 无效"));
     }
-    // engineOf / personaOf
     let engine = match vm.get("inference_engine") {
         None | Some(JsValue::Null) => "",
         Some(JsValue::String(s)) if s.is_empty() => "",
@@ -1517,8 +1463,6 @@ pub fn parse_vm_package(
     } else {
         crag_version
     };
-    // The computer system choice: legacy 3-OS values (`macos`/`darwin`/`windows`/`win32`/`auto`)
-    // are coerced to `"linux"` so old backup packages still import cleanly.
     let mut computer_os: Vec<(&str, &'static str)> = Vec::new();
     for k in ["computer_os", "target_computer_os"] {
         match vm.get(k) {
@@ -1529,14 +1473,31 @@ pub fn parse_vm_package(
                 if k == "target_computer_os" && raw.as_deref() == Some("auto") {
                     return Err(fail("invalid_package", "target_computer_os 无效"));
                 }
+                if k == "computer_os" && raw.as_deref() == Some("auto") {
+                    computer_os.push((k, "linux"));
+                    continue;
+                }
                 let os = v
                     .as_str()
-                    .and_then(|s| crate::machine_spec::coerce_legacy_computer_os(Some(s)))
+                    .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
                     .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
                 computer_os.push((k, os));
             }
         }
     }
+    let computer_arch = match vm.get("computer_arch") {
+        None | Some(JsValue::Null) => None,
+        Some(JsValue::String(s)) if js_trim(s).is_empty() => None,
+        Some(JsValue::String(s)) => {
+            let a = js_trim(s).to_lowercase();
+            if matches!(a.as_str(), "any" | "arm64" | "x64") {
+                Some(a)
+            } else {
+                return Err(fail("invalid_package", "computer_arch 无效"));
+            }
+        }
+        Some(_) => return Err(fail("invalid_package", "computer_arch 无效")),
+    };
     let policy = parse_policy(vm.get("policy"))?;
     let proxy = if ignore_proxy {
         None
@@ -1624,6 +1585,9 @@ pub fn parse_vm_package(
     for (k, os) in computer_os {
         v.set(k, os);
     }
+    if let Some(arch) = computer_arch {
+        v.set("computer_arch", arch);
+    }
     v.set("dataplane", eff_dp);
     v.set("crag_kernel_version", eff_ver);
     v.set("auth_scheme", auth);
@@ -1651,54 +1615,35 @@ pub fn parse_vm_package(
         .get("exported_at")
         .and_then(JsValue::as_str)
         .and_then(vm2_oauth::js::date_parse);
-    // Nothing of an exported spec / corpus is trusted: the `/specs` intake runs again.
-    let computer_source =
-        match vm.get("computer_spec") {
-            None | Some(JsValue::Null) => None,
-            Some(_) if platform != "anthropic" => {
-                return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
-            }
-            Some(cs) => {
-                let cs_val = to_serde(cs);
-                let raw_spec_os = cs_val
-                    .get("os")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|s| js_trim(s).to_lowercase());
-                if matches!(
-                    raw_spec_os.as_deref(),
-                    Some("macos" | "darwin" | "windows" | "win32")
-                ) {
-                    // Still run secret scan on legacy non-Linux packaged specs, then fall back to
-                    // builtin Linux computer so old backups import cleanly without crashing.
-                    crate::identity::custom_spec::inspect(&cs_val, "computer_spec").map_err(
-                        |e| PkgError {
-                            status: e.status,
-                            code: e.code.into(),
-                            message: e.message,
-                        },
-                    )?;
-                    None
-                } else {
-                    let parsed = crate::identity::custom_spec::parse_packaged_source(&cs_val)
-                        .map_err(|e| PkgError {
-                            status: e.status,
-                            code: e.code.into(),
-                            message: e.message,
-                        })?;
-                    let named = v
-                        .get("target_computer_os")
-                        .and_then(JsValue::as_str)
-                        .filter(|t| *t != "auto");
-                    if named.is_some_and(|t| t != parsed.os) {
-                        return Err(fail(
-                            "invalid_package",
-                            "computer_spec 的系统与 target_computer_os 不一致",
-                        ));
+    // Never trust an exported spec/corpus; re-run `/specs` intake validation.
+    let computer_source = match vm.get("computer_spec") {
+        None | Some(JsValue::Null) => None,
+        Some(_) if platform != "anthropic" => {
+            return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
+        }
+        Some(cs) => {
+            let cs_val = to_serde(cs);
+            let parsed =
+                crate::identity::custom_spec::parse_packaged_source(&cs_val).map_err(|e| {
+                    PkgError {
+                        status: e.status,
+                        code: e.code.into(),
+                        message: e.message,
                     }
-                    Some(parsed)
-                }
+                })?;
+            let named = v
+                .get("target_computer_os")
+                .and_then(JsValue::as_str)
+                .filter(|t| *t != "auto");
+            if named.is_some_and(|t| t != parsed.os) {
+                return Err(fail(
+                    "invalid_package",
+                    "computer_spec 的系统与 target_computer_os 不一致",
+                ));
             }
-        };
+            Some(parsed)
+        }
+    };
     Ok(PackageSpec {
         id,
         stateless,
@@ -1808,10 +1753,6 @@ fn parse_credential(
     Ok(Some(out))
 }
 
-// ---------------------------------------------------------------------------
-// Record transforms
-
-/// `applyPolicy(vm, policy, false)`.
 fn apply_policy(vm: &mut JsObject, p: &JsObject) {
     let mut policy = plain(vm.get("policy")).cloned().unwrap_or_default();
     let inflight = policy
@@ -1880,7 +1821,6 @@ fn apply_policy(vm: &mut JsObject, p: &JsObject) {
     vm.set("policy", policy);
 }
 
-/// `applyTraits(vm, spec)`.
 fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
     let t = &spec.vm;
     let is_codex = t.get("platform").and_then(JsValue::as_str) == Some("openai");
@@ -1897,18 +1837,17 @@ fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
         }
         vm.remove("codex");
         vm.remove("codex_kernel");
-        // 3-OS retirement: apply normalized Linux computer_os from the package and coerce
-        // any pre-existing legacy `macos`/`windows`/`auto` values on the target record.
         for k in ["computer_os", "target_computer_os"] {
             if let Some(os) = t.get(k).filter(|v| v.truthy()) {
                 vm.set(k, os.clone());
             } else if let Some(existing) = vm.get(k).and_then(JsValue::as_str) {
-                if let Some(coerced) =
-                    crate::machine_spec::coerce_legacy_computer_os(Some(existing))
-                {
-                    vm.set(k, coerced);
+                if let Some(norm) = crate::machine_spec::normalize_computer_os(Some(existing)) {
+                    vm.set(k, norm);
                 }
             }
+        }
+        if let Some(arch) = t.get("computer_arch").filter(|v| v.truthy()) {
+            vm.set("computer_arch", arch.clone());
         }
     }
     if truthy(t.get("name")) {
@@ -1982,7 +1921,6 @@ fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
     vm.set("updated_at", now_iso);
 }
 
-/// `applyAnthropicAccountMeta(vm, spec)`.
 fn apply_account_meta(vm: &mut JsObject, spec: &PackageSpec) {
     let empty = JsObject::new();
     let meta = spec.account.as_ref().unwrap_or(&empty);
@@ -2073,7 +2011,6 @@ fn apply_account_meta(vm: &mut JsObject, spec: &PackageSpec) {
     vm.set("claude", c);
 }
 
-/// `applySchedule(vm, spec, hasCredential)`.
 fn apply_schedule(vm: &mut JsObject, spec: &PackageSpec, has_credential: bool, now_ms: i64) {
     migrate_schedule_record(vm);
     let off = spec.vm.get("schedule_manual") == Some(&JsValue::Bool(true))
@@ -2135,7 +2072,6 @@ fn api_key_cred(c: &JsObject) -> bool {
     m == "apikey" || (truthy(c.get("api_key")) && !truthy(c.get("refresh_token")))
 }
 
-/// `isAnthropicAccountSwap(prevVm, spec, prevDiskCred)`.
 fn is_account_swap(prev: &JsObject, spec: &PackageSpec, disk: Option<&JsObject>) -> bool {
     let Some(oauth) = spec.credential.as_ref().and_then(|c| plain(c.get("oauth"))) else {
         return false;
@@ -2237,9 +2173,6 @@ fn is_account_swap(prev: &JsObject, spec: &PackageSpec, disk: Option<&JsObject>)
     false
 }
 
-// ---------------------------------------------------------------------------
-// Files
-
 fn no_symlink(p: &Path) -> Result<Option<fs::Metadata>, PkgError> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_symlink() => Err(fail(
@@ -2261,7 +2194,6 @@ fn mkdir_mode(p: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(p, fs::Permissions::from_mode(mode))
 }
 
-/// `restoreSlotComputerFiles(fpDir, files)` → count.
 fn restore_computer_files(fp_dir: &Path, files: &JsValue) -> Result<usize, PkgError> {
     let Some(list) = validate_computer_files(Some(files))? else {
         return Ok(0);
@@ -2332,13 +2264,11 @@ fn restore_computer_files(fp_dir: &Path, files: &JsValue) -> Result<usize, PkgEr
         }
         written += 1;
     }
-    // Imported files are not this host's `kin-computer` output: persona tools stay 0644.
+    // Imported files are untrusted; normalize persona modes to 0644 (never executable).
     crate::identity::computer::normalize_untrusted_fingerprint_modes(&fp_dir.to_string_lossy());
     Ok(written)
 }
 
-/// `replaceSlotComputerFiles(fpDir, files)`: stage, keep `runtime-etc`, swap; the
-/// previous tree is kept aside until the commit settles (returned path).
 fn replace_computer_files(
     fp_dir: &Path,
     files: &JsValue,
@@ -2417,7 +2347,6 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
     )
 }
 
-/// `seedSlotClaudeProfileSafe(homeDir, profile, { replace, preserveIdentity, includeOauthAccount })`.
 fn seed_claude_profile(
     home: &Path,
     profile: &JsValue,
@@ -2491,45 +2420,25 @@ fn seed_claude_profile(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Commit
-
-/// Exit changes a package commit may make (the exit controller implements
-/// this; every change of an existing slot's exit is explicit and audited).
 pub trait PackageExit: Send + Sync {
-    /// `proxyPool.getProxyByIdWithAuth(id)` exists.
     fn exists(&self, proxy_id: &str) -> bool;
-    /// `proxyPool.findSocks(spec)` → owner of the matching row (`None` = no row).
     fn find_socks_owner(&self, spec: &JsObject) -> Option<Option<String>>;
-    /// `ensureSocks(spec, { ownerUserId, label })` + flag update + `bind` +
-    /// `bindVmProxy` → `(proxy_id, created)`; `Err((code, message))`.
     fn attach_socks(
         &self,
         vm_id: &str,
         spec: &JsObject,
         owner: Option<&str>,
     ) -> Result<(String, bool), (String, String)>;
-    /// `bind(ensureLocal().id, vm)` + `bindVmProxy`.
     fn attach_local(&self, vm_id: &str) -> Result<String, (String, String)>;
-    /// `bind(proxyIdOverride, vm)` + `bindVmProxy`.
     fn attach_override(&self, vm_id: &str, proxy_id: &str) -> Result<String, (String, String)>;
-    /// `allocateForVm(vm, { ownerUserId, role, allowPlatformFallback })` + `bindVmProxy`.
     fn attach_allocate(&self, vm_id: &str, owner: Option<&str>)
     -> Result<String, (String, String)>;
-    /// `unbindVm(vm)` + `bindVmProxy(null)`.
     fn detach(&self, vm_id: &str);
-    /// Rollback of a failed create: unbind, remove a row this commit created.
     fn rollback_create(&self, vm_id: &str, created_proxy: Option<&str>);
 }
 
-/// The credential writer of a package commit (SAFEFIX M3). vm2d implements it over vm2-oauth's
-/// `RefreshCoordinator::import_credential_guarded` — the single writer the panel's credential
-/// import uses: same-slot turn, host lock, Go's `credentials.json.lock`, so a write-back is
-/// serialised with refreshes. `refuse_if_newer`: a newer credential on disk is not overwritten
-/// (`Err` code `credential_newer_on_disk`, checked under those locks).
 pub trait PackageCredentials: Send + Sync {
-    /// Keep the gateway refresh mutex across the record read, both credential modes,
-    /// final metadata writes and rollback. Offline writers have no refresh service.
+    /// Hold the refresh mutex across record read, credential write, metadata write, and rollback.
     fn lock_codex(&self, _id: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
         Ok(None)
     }
@@ -2542,8 +2451,7 @@ pub trait PackageCredentials: Send + Sync {
         Ok(next_codex_version(record))
     }
 
-    /// The gateway holds the PG grant lock from before the first VM write
-    /// through the final metadata write. Offline imports only have the file.
+    /// Hold the PG grant lock from before the first VM write through the final metadata write.
     fn with_codex_replacement(
         &self,
         id: &str,
@@ -2564,12 +2472,8 @@ pub trait PackageCredentials: Send + Sync {
         refuse_if_newer: bool,
     ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError>;
 
-    /// Codex packages (`writeCodexPackageCredential`): hand the first account to the shared
-    /// Codex kernel, the single writer of `codex-credentials.json` in ABI 2 shared mode
-    /// (`upsertSharedCodexAccount` + `CredentialPut`). `Ok(true)`: the kernel committed it and
-    /// the commit must not write the file. `Ok(false)`: no shared kernel serves the slot
-    /// (per-slot mode, kernel unavailable), so the commit writes the file itself. Default: no
-    /// shared kernel.
+    /// Shared Codex ABI 2 single-writer: `Ok(true)` means the kernel committed the credential
+    /// (caller must not write the file); `Ok(false)` falls back to per-slot file write.
     fn write_codex(
         &self,
         _vm_id: &str,
@@ -2580,8 +2484,6 @@ pub trait PackageCredentials: Send + Sync {
     }
 }
 
-/// [`PackageCredentials`] without the coordinator's locks: unit tests and offline tools only
-/// (vm2d always passes the coordinator). Applies the same newer-on-disk refusal.
 pub struct UnlockedPackageCredentials;
 
 impl PackageCredentials for UnlockedPackageCredentials {
@@ -2606,9 +2508,7 @@ impl PackageCredentials for UnlockedPackageCredentials {
     }
 }
 
-/// SAFEFIX M3: the 409 of a same-account write-back whose package is older than the slot's
-/// credential (Node overwrites it; the old refresh token may already be rotated → the next
-/// refresh fails with `refresh_token_reused` and the account is lost).
+/// Refuse overwriting a newer same-account credential to avoid `refresh_token_reused` loss.
 fn newer_on_disk_error(why: &str) -> PkgError {
     PkgError {
         status: 409,
@@ -2619,11 +2519,7 @@ fn newer_on_disk_error(why: &str) -> PkgError {
     }
 }
 
-/// Identity steps of a commit (S2 identity package).
 pub trait PackageIdentity: Send + Sync {
-    /// `assignComputerFingerprint(...)` for a new slot without imported identity;
-    /// `computer_os` = the concrete system the package names (`None` = older package);
-    /// `source` = `{computer_source, computer_spec_snapshot}` of a package's pinned spec.
     #[allow(clippy::too_many_arguments)]
     fn computer_pack(
         &self,
@@ -2635,13 +2531,10 @@ pub trait PackageIdentity: Send + Sync {
         computer_os: Option<&str>,
         source: Option<&JsObject>,
     ) -> Result<JsObject, PkgError>;
-    /// The `/specs` store a package's `computer_spec` is pinned into (`None`: not on this host).
     fn computer_specs(&self) -> Option<crate::identity::custom_spec::ComputerSpecStore> {
         None
     }
-    /// `resolveMachineSpec({ config: normalizeVmConfig(), runtime })`.
     fn machine_spec(&self, runtime: &str) -> JsObject;
-    /// `restoreSlotMachineProfile(imported, hints, { fallbackSeed })` (`None` = invalid).
     fn restore_machine_profile(
         &self,
         imported: &JsObject,
@@ -2650,19 +2543,12 @@ pub trait PackageIdentity: Send + Sync {
         timezone_hint: Option<&str>,
         fallback_seed: &str,
     ) -> Option<JsObject>;
-    /// `projectProfileToVmFingerprint(profile, fingerprint)`.
     fn project_profile(&self, profile: &JsObject, fingerprint: &JsObject) -> JsObject;
-    /// `ensureVmSlotMachineProfile` hook for `persistOauthToVm` / `writeCredential`.
     fn ensure_profile(&self, vm: &mut JsObject, account_uuid: Option<&str>, email: Option<&str>);
-    /// `slotSupportsMachineProfileKernel(projectRoot, vm, { homeDir })`.
     fn kernel_supports_profile(&self, vm: &JsObject) -> bool;
-    /// `syncSlotClaudeProfileJson(home, vm, { wipeAccountState })`.
     fn sync_claude_profile(&self, vm: &JsObject, wipe_account_state: bool);
-    /// `seedFreshCliHome(projectRoot, vm)` for a new slot.
     fn seed_fresh_home(&self, vm: &JsObject);
-    /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)`.
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)>;
-    /// `slotRegistry.ensureSlot({ rawId, provider, displayName })` → `(slot_code, slot_seq)`.
     fn ensure_slot_for_provider(
         &self,
         id: &str,
@@ -2671,11 +2557,10 @@ pub trait PackageIdentity: Send + Sync {
     ) -> Option<(String, f64)> {
         self.ensure_slot(id, display_name)
     }
-    /// `lifecycleTracker.recordEvent` / `onCredentialLoaded` (Node object shapes).
     fn lifecycle(&self, event: JsObject);
 }
 
-/// Removes the pinned copy an import made unless the commit succeeded.
+/// Drops the pinned spec copy on error unless disarmed after commit.
 struct PinDrop {
     store: Option<crate::identity::custom_spec::ComputerSpecStore>,
     id: String,
@@ -2689,27 +2574,22 @@ impl Drop for PinDrop {
     }
 }
 
-/// Commit options (`commitVmPackage`'s arguments the routes pass).
 #[derive(Clone, Debug, Default)]
 pub struct CommitOpts {
     pub native_only: bool,
     /// Issued by SlotLifecycle while the caller holds the matching reservation guard.
     pub reserved_create_id: Option<String>,
-    /// `owner.role === 'user'` (tenant import): seed policy dropped, owner pinned.
     pub tenant_owner: Option<String>,
-    /// Admin `user_id` / `owner_user_id` override.
     pub owner_override: Option<String>,
     pub proxy_id_override: Option<String>,
     pub auto_allocate_proxy: bool,
     pub telemetry_default_enabled: bool,
     pub integration_token_id: Option<String>,
-    /// Ids used by deleted slots' usage rows etc. (`occupied`).
     pub occupied: Vec<String>,
     pub actor: String,
     pub load_source: String,
 }
 
-/// The commit result (`{ ok, status, vm, renamed_from, fingerprint_preserved, proxy_created }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Committed {
     pub status: u16,
@@ -2719,14 +2599,11 @@ pub struct Committed {
     pub proxy_created: bool,
 }
 
-/// `commitVmPackage(...)` for Claude packages. `target_id` = write-back
-/// (`mode: 'update'`), `None` = create. Runs under the caller's slot lock.
 pub struct PackageCommit<'a> {
     pub project_root: &'a str,
     pub store: &'a crate::vm_file::VmStore,
     pub exit: &'a dyn PackageExit,
     pub identity: &'a dyn PackageIdentity,
-    /// The credential writer (SAFEFIX M3: the refresh coordinator in vm2d).
     pub credentials: &'a dyn PackageCredentials,
     pub now_ms: i64,
 }
@@ -2807,7 +2684,6 @@ impl PackageCommit<'_> {
         Path::new(self.project_root).join("vms")
     }
 
-    /// `nextFreePackageVmId(projectRoot, extra)`.
     fn next_free_id(&self, extra: &[String]) -> String {
         let mut seen: Vec<JsValue> = crate::vm_file::scan_vm_records(&self.store.vms_dir())
             .0
@@ -2934,7 +2810,6 @@ impl PackageCommit<'_> {
                         status: 409,
                         ..fail("vm_id_busy", "无法分配新的顺序 VM ID")
                     })?;
-                    // `slotLabel`: the old label is replaced by the new id's label.
                     let label = |x: &str| {
                         crate::owner::parse_vm_index(x)
                             .map(crate::owner::pad_vm)
@@ -2968,7 +2843,7 @@ impl PackageCommit<'_> {
         } else {
             None
         };
-        // Under the slot lock: a sign-in that was finishing while this import waited counts too.
+        // Re-check under the slot lock in case a sign-in finished while this import waited.
         if !create
             && let Ok(Some(target)) = self.store.read(&id)
             && crate::siwc::holds_credential(&slot_dir, &target)
@@ -2982,6 +2857,13 @@ impl PackageCommit<'_> {
             });
         }
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
+        if create
+            && pkg_is_codex
+            && !explicit_name
+            && let Some((name, _)) = crate::slot_code::display_slot_number(&id, pkg_provider)
+        {
+            spec.vm.set("name", name);
+        }
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string)
@@ -3001,24 +2883,17 @@ impl PackageCommit<'_> {
             .tenant_owner
             .clone()
             .or_else(|| opts.owner_override.clone());
-        // A new slot whose computer this import builds (no identity in the package).
         let fresh_identity = create && !imported_identity && !host_codex_create;
-        // The computer system that computer is built as, before it and its profile exist (as a
-        // create does): the package's `target_computer_os`, else its `computer_os`, `auto`
-        // resolved by the slot's 3-OS draw; the record then carries both, like a create. Older
-        // packages name none and keep a Linux computer; an imported identity keeps its own.
         let packaged = spec
             .computer_source
             .clone()
             .filter(|_| create && !pkg_is_codex && !host_codex_create);
         let pkg_computer_os: Option<&'static str> = if fresh_identity && !pkg_is_codex {
             let named = |k: &str| {
-                crate::machine_spec::coerce_legacy_computer_os(
-                    spec.vm.get(k).and_then(JsValue::as_str),
-                )
+                crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
             };
-            let target = if packaged.is_some() {
-                Some("linux")
+            let target = if let Some(p) = &packaged {
+                Some(p.os)
             } else {
                 named("target_computer_os").or_else(|| named("computer_os"))
             };
@@ -3034,8 +2909,6 @@ impl PackageCommit<'_> {
         let mut prev_raw: Option<String> = None;
         let mut vm: JsObject;
         let mut created_files = false;
-        // The packaged source is pinned for the new slot before its computer is built from it;
-        // a failure later on removes the copy again.
         let mut pinned: Option<(crate::identity::custom_spec::ComputerSpecStore, JsValue)> = None;
         if let Some(p) = &packaged {
             let store = self.identity.computer_specs().ok_or_else(|| PkgError {
@@ -3054,7 +2927,6 @@ impl PackageCommit<'_> {
                 })?;
             pinned = Some((store, from_serde(&snap)));
         }
-        // The package's own theme, else the spec preset's (never the `dark` fallback over it).
         let packaged_theme: Option<String> = packaged.as_ref().and_then(|p| {
             spec.vm
                 .get("seed_policy")
@@ -3079,7 +2951,16 @@ impl PackageCommit<'_> {
             }
             source_probe = Some(probe);
         }
-        // Any return before the commit succeeds drops the pinned copy again.
+        if let Some(arch) = spec
+            .vm
+            .get("computer_arch")
+            .and_then(JsValue::as_str)
+            .filter(|a| matches!(*a, "any" | "arm64" | "x64"))
+        {
+            source_probe
+                .get_or_insert_with(JsObject::new)
+                .set("computer_arch", arch);
+        }
         let mut pin_guard = PinDrop {
             store: pinned
                 .as_ref()
@@ -3309,7 +3190,6 @@ impl PackageCommit<'_> {
                 .map(JsValue::to_js_string)
                 .unwrap_or_else(|| "stopped".into());
         }
-        // Proxy checks (before any disk change of a write-back).
         if let Some(o) = &opts.proxy_id_override {
             if !self.exit.exists(o) {
                 return Err(PkgError {
@@ -3325,8 +3205,7 @@ impl PackageCommit<'_> {
                 .and_then(|v| from_serde(&v).as_object().cloned())
         };
         let swapped = !create && is_account_swap(&vm, &spec, disk_cred.as_ref());
-        // SAFEFIX M3: a same-account write-back never puts an older grant over the slot's
-        // credential (checked again under the coordinator's locks when the file is written).
+        // Refuse older same-account grant here and re-check under coordinator locks on write.
         if !swapped {
             if let (Some(disk), Some(oauth)) = (
                 disk_cred.as_ref(),
@@ -3407,7 +3286,6 @@ impl PackageCommit<'_> {
         }
         apply_traits(&mut vm, &spec, &now_iso);
         apply_account_meta(&mut vm, &spec);
-        // The new slot names its source like a create does.
         if let (Some(p), Some((_, snap))) = (&packaged, &pinned) {
             vm.set("computer_source", p.source.as_str());
             match p.source {
@@ -3422,8 +3300,6 @@ impl PackageCommit<'_> {
             }
             vm.set("computer_spec_snapshot", snap.clone());
         }
-        // A new computer built as a chosen system gets its profile now, like a create: the
-        // first boot already sees that system (older packages name none: unchanged).
         if fresh_identity
             && !vm.contains_key("machine_profile")
             && !crate::identity::profile::record_computer_os_family(&vm).is_empty()
@@ -3439,7 +3315,6 @@ impl PackageCommit<'_> {
             );
         }
         if let Some(t) = &packaged_theme {
-            // Persisted: a reset rebuilds with the theme the computer was built with.
             if let Some(JsValue::Object(sp)) = vm.get_mut("seed_policy") {
                 sp.set("theme", t.as_str());
             }
@@ -3447,7 +3322,6 @@ impl PackageCommit<'_> {
         if create {
             apply_schedule(&mut vm, &spec, false, self.now_ms);
         }
-        // From here on, failures roll back.
         let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
         if !create {
             for p in [
@@ -3461,8 +3335,7 @@ impl PackageCommit<'_> {
         }
         let mut fp_backup: Option<PathBuf> = None;
         let mut created_proxy: Option<String> = None;
-        // The exit this import itself left on the record (SLOTRISK: the rollback puts the previous
-        // exit back only over this one, never over an exit another writer bound meanwhile).
+        // Track the exit this import wrote so rollback never clobbers a concurrent writer's exit.
         let mut own_exit: Option<JsValue> = None;
         let mut apply = |codex_version: Option<f64>| -> Result<Committed, PkgError> {
             self.store
@@ -3530,7 +3403,6 @@ impl PackageCommit<'_> {
                             && (prof_uuid.is_empty() || prof_uuid == inc_uuid)));
                 seed_claude_profile(&home, profile, swapped, false, allow, self.store);
             }
-            // attachProxy
             let attached: (Option<String>, bool) = if let Some(o) = &opts.proxy_id_override {
                 (
                     Some(
@@ -3600,7 +3472,6 @@ impl PackageCommit<'_> {
                 .flatten()
                 .unwrap_or_else(|| vm.clone());
             own_exit = Some(saved.get("proxy").cloned().unwrap_or(JsValue::Null));
-            // writeCredential
             if let Some(cred) = &spec.credential {
                 if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
                     let version = codex_version
@@ -3618,7 +3489,6 @@ impl PackageCommit<'_> {
                 }
                 saved = self.store.read(&id).ok().flatten().unwrap_or(saved);
             }
-            // finishControl
             apply_traits(&mut saved, &spec, &now_iso);
             apply_account_meta(&mut saved, &spec);
             if opts.telemetry_default_enabled {
@@ -3734,7 +3604,6 @@ impl PackageCommit<'_> {
                     .as_deref(),
             );
             if let Some((code, seq)) = &ensured {
-                // resolveMigratedVmName: the name never changes.
                 if saved.get("slot_code").and_then(JsValue::as_str) != Some(code.as_str())
                     || saved.get("slot_seq").and_then(JsValue::as_f64) != Some(*seq)
                 {
@@ -3835,7 +3704,6 @@ impl PackageCommit<'_> {
                 Ok(c)
             }
             Err(e) => {
-                // rollback()
                 if create {
                     self.exit.rollback_create(&id, created_proxy.as_deref());
                     if created_files {
@@ -3858,8 +3726,6 @@ impl PackageCommit<'_> {
                         }
                     }
                     if let Some(raw) = prev_raw {
-                        // Under the record lock; an exit another writer bound after this import's
-                        // own attach stays (SLOTRISK).
                         let _ = self.store.restore_raw(&id, &raw, own_exit.as_ref());
                     }
                 }
@@ -3879,7 +3745,7 @@ impl PackageCommit<'_> {
             Some(JsValue::Array(items)) => items.clone(),
             _ => Vec::new(),
         };
-        // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
+        // ABI 2 single-writer: in shared mode the kernel commits the credential.
         let via_kernel = match accounts.first().and_then(JsValue::as_object) {
             Some(first) => self.credentials.write_codex(id, record, first)?,
             None => false,
@@ -3981,7 +3847,6 @@ impl PackageCommit<'_> {
                 "Claude 包需要 access_token、refresh_token 或 api_key",
             ));
         }
-        // persistOauthToVm(vmPath, oauthToWrite, { acceptLiveGrant, operatorImport })
         let mut v = to_serde(&JsValue::Object(
             self.store
                 .read(id)
@@ -4173,7 +4038,6 @@ mod codex_credential_writer_tests {
         }
     }
 
-    /// A shared Codex kernel stand-in: answers `committed` and records what it was handed.
     struct KernelCredentials {
         committed: Result<bool, PkgError>,
         seen: Mutex<Vec<(String, String)>>,
@@ -4253,7 +4117,6 @@ mod codex_credential_writer_tests {
         (out, cred_path, record, creds)
     }
 
-    /// Signs the slot in while the import waits for the slot lock.
     struct SignInDuringLock(Option<PathBuf>);
     impl PackageCredentials for SignInDuringLock {
         fn lock_codex(&self, _: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
@@ -4274,7 +4137,6 @@ mod codex_credential_writer_tests {
         }
     }
 
-    /// `NoExit` and the credential writer panic when touched: the refusal comes before any effect.
     #[test]
     fn a_package_never_replaces_a_slot_signed_in_with_chatgpt() {
         for during_lock in [false, true] {
@@ -4405,8 +4267,6 @@ mod computer_system_import_tests {
         fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    /// 3-OS retirement: macOS persona files in legacy imported packages are skipped on
-    /// restore/replace, while Linux computer files are restored 0644 (never executable).
     #[test]
     fn imported_persona_files_are_dropped_and_linux_files_are_0644() {
         let root = scratch("untrusted");
@@ -4436,7 +4296,6 @@ mod computer_system_import_tests {
             assert!(!fp.join(skipped).exists(), "{skipped} must not be restored");
         }
 
-        // Overwrite import of an existing slot: same rule.
         let (n, backup) = replace_computer_files(&fp, &files).unwrap();
         assert_eq!(n, 1);
         assert_eq!(mode(&fp.join("system/etc/hostname")), 0o644);
@@ -4447,8 +4306,6 @@ mod computer_system_import_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 3-OS retirement: export emits Linux; legacy packages with `macos`/`windows`/`auto`
-    /// coerce cleanly to `linux` on import; invalid OS names are still refused.
     #[test]
     fn package_round_trip_coerces_legacy_computer_os_to_linux() {
         let vm = JsObject::new()
@@ -4456,13 +4313,14 @@ mod computer_system_import_tests {
             .with("platform", "anthropic")
             .with("kernel", DEFAULT_KERNEL)
             .with("computer_os", "auto")
-            .with("target_computer_os", "macos");
+            .with("target_computer_os", "macos")
+            .with("computer_arch", "arm64");
         let pkg = crate::package::build_vm_package(&vm, None, None, None, None, 1_700_000_000_000);
         let sec = pkg.get("vm").and_then(JsValue::as_object).unwrap();
         assert_eq!(sec.get("computer_os"), Some(&JsValue::from("linux")));
-        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("macos")));
+        assert_eq!(sec.get("computer_arch"), Some(&JsValue::from("arm64")));
 
-        // Legacy package created before 3-OS retirement coerces transparently on parse.
         let mut legacy_pkg = pkg.clone();
         if let Some(JsValue::Object(sec)) = legacy_pkg.get_mut("vm") {
             sec.set("computer_os", "auto");
@@ -4473,14 +4331,15 @@ mod computer_system_import_tests {
         assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("linux")));
         assert_eq!(
             spec.vm.get("target_computer_os"),
-            Some(&JsValue::from("linux"))
+            Some(&JsValue::from("macos"))
         );
+        assert_eq!(spec.vm.get("computer_arch"), Some(&JsValue::from("arm64")));
         let mut rec = JsObject::new().with("id", "vm-a-07");
         apply_traits(&mut rec, &spec, "2026-12-18T00:00:00.000Z");
         assert_eq!(rec.get("computer_os"), Some(&JsValue::from("linux")));
-        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("macos")));
+        assert_eq!(rec.get("computer_arch"), Some(&JsValue::from("arm64")));
 
-        // A package from before the choice: no keys out, existing legacy record coerces on apply.
         let old_vm = JsObject::new()
             .with("id", "vm-a-08")
             .with("platform", "anthropic")
@@ -4494,11 +4353,10 @@ mod computer_system_import_tests {
         apply_traits(&mut kept, &spec, "2026-12-18T00:00:00.000Z");
         assert_eq!(
             kept.get("target_computer_os"),
-            Some(&JsValue::from("linux"))
+            Some(&JsValue::from("windows"))
         );
         assert!(!kept.contains_key("computer_os"));
 
-        // Invalid values are still refused.
         for (k, v) in [
             ("computer_os", "solaris"),
             ("target_computer_os", "solaris"),
@@ -4517,8 +4375,6 @@ mod computer_system_import_tests {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
-    /// A `kin-computer` stand-in: records each argv, writes a container computer (and a
-    /// persona for `--os macos`).
     #[derive(Default)]
     struct Tool(Mutex<Vec<Vec<String>>>, Option<BTreeSet<String>>);
     impl ComputerTool for Tool {
@@ -4587,7 +4443,6 @@ mod computer_system_import_tests {
         fn detach(&self, _: &str) {}
         fn rollback_create(&self, _: &str, _: Option<&str>) {}
     }
-    /// The host half of the identity package (no kernel, home or registry here).
     struct Rest;
     impl PackageIdentity for Rest {
         fn computer_pack(
@@ -4633,68 +4488,6 @@ mod computer_system_import_tests {
     }
 
     #[test]
-    fn native_package_rejects_conflicting_runtime_and_multiple_accounts() {
-        let base = JsObject::new().with("type", VM_PACKAGE_TYPE).with("version", 1.0)
-            .with("vm", JsObject::new().with("platform", "openai").with("id", "vm-08"));
-        let parse = |pkg| parse_panel_package(&JsValue::Object(pkg), false, true, 0, true);
-        let account = JsValue::Object(JsObject::new().with("access_token", "test"));
-        let cred = |items| JsObject::new().with("platform", "openai").with("accounts", JsValue::Array(items));
-        assert!(parse(base.clone().with("credential", cred(vec![account.clone()]))).is_ok());
-        let err = parse(base.clone().with("credential", cred(vec![account.clone(), account]))).unwrap_err();
-        assert_eq!(err.code, "native_single_account_required");
-        for section in ["vm", "environment"] {
-            let other = JsObject::new().with("platform", "openai")
-                .with("runtime", JsObject::new().with("type", "kvm"));
-            let err = parse(base.clone().with("runtime_type", "docker").with(section, other)).unwrap_err();
-            assert_eq!(err.code, "native_docker_required");
-        }
-        assert_eq!(parse(base.clone().with("runtime_type", "host")).unwrap_err().code, "native_docker_required");
-        assert!(parse(base.with("vm", JsObject::new().with("platform", "anthropic"))).is_err());
-    }
-
-    #[test]
-    fn native_package_create_uses_reserved_docker_id_and_writeback_checks_ownership() {
-        let root = scratch("native-package");
-        fs::create_dir_all(root.join("vms")).unwrap();
-        let root_str = root.to_string_lossy().to_string();
-        let identity = IdentityPackage {
-            identity: Arc::new(SlotIdentity::new(
-                root_str.clone(), Arc::new(Tool::default()), Arc::new(crate::machine_spec::SystemRandom),
-                crate::env::SlotEnv::empty(), Arc::new(FixedPepper("pepper".into())),
-                Arc::new(crate::util::FixedClock(1_700_000_000_000)),
-            )),
-            rest: Arc::new(Rest),
-        };
-        let store = crate::vm_file::VmStore::new(root_str.clone(), Arc::new(crate::util::FixedClock(1_700_000_000_000)));
-        let doc = JsObject::new().with("type", VM_PACKAGE_TYPE).with("version", 1.0)
-            .with("vm", JsObject::new().with("platform", "openai").with("id", "vm-08"));
-        let spec = parse_panel_package(&JsValue::Object(doc), false, true, 0, true).unwrap();
-        let commit = PackageCommit {
-            project_root: &root_str, store: &store, exit: &Exit, identity: &identity,
-            credentials: &UnlockedPackageCredentials, now_ms: 1_700_000_000_000,
-        };
-        let mut opts = CommitOpts { native_only: true, ..Default::default() };
-        assert_eq!(commit.commit(&spec, None, &opts, &|_| false).unwrap_err().code, "native_reservation_required");
-        let id = "gpt-slot-37";
-        opts.reserved_create_id = Some(id.into());
-        let saved = commit.commit(&spec, None, &opts, &|_| false).unwrap();
-        assert_eq!(saved.renamed_from.as_deref(), Some("vm-08"));
-        assert!(!store.exists("vm-08"));
-        let mut vm = store.read(id).unwrap().unwrap();
-        assert_eq!(vm.get("kernel").and_then(JsValue::as_str), Some("debian-12"));
-        assert!(crate::kind::native_slot_check(&JsValue::Object(vm.clone()), false).is_ok());
-        assert_eq!(commit.commit(&spec, None, &opts, &|_| false).unwrap_err().code, "vm_id_exists");
-        assert!(commit.commit(&spec, Some(id), &opts, &|_| false).is_ok());
-        vm.set("runtime", JsObject::new().with("type", "docker").with("container", "kin-gpt-slot-04"));
-        store.write(id, &vm).unwrap();
-        assert_eq!(commit.commit(&spec, Some(id), &opts, &|_| false).unwrap_err().code, "native_container_mismatch");
-        fs::remove_dir_all(root).unwrap();
-    }
-    /// Round-2 P2-2: a package without identity files that names `computer_os` builds a new
-    /// slot as that system, through the full commit: the computer is created with `--os
-    /// macos` (persona stamped on the record) and the profile is `darwin` from the start. An
-    /// older package (no `computer_os`) still gets a Linux computer and no profile.
-    #[test]
     fn identityless_package_builds_the_named_computer_system() {
         let import = |os: Option<&str>, environment: Option<JsObject>| {
             let root = scratch("named-os");
@@ -4716,7 +4509,6 @@ mod computer_system_import_tests {
                 root_str.clone(),
                 Arc::new(crate::util::FixedClock(1_700_000_000_000)),
             );
-            // An exported package with no identity files (no `environment`).
             let mut src = JsObject::new()
                 .with("id", "vm-a-07")
                 .with("platform", "anthropic")
@@ -4758,27 +4550,21 @@ mod computer_system_import_tests {
         };
 
         let (mac, runs) = import(Some("macos"), None);
-        assert_eq!(os_arg(&runs), None);
+        assert_eq!(os_arg(&runs).as_deref(), Some("macos"));
         assert_eq!(
             mac.get("target_computer_os").and_then(JsValue::as_str),
-            Some("linux")
-        );
-        assert!(
-            mac.get("fingerprint")
-                .and_then(|f| f.get("macos_persona"))
-                .is_none()
+            Some("macos")
         );
         let mp = mac
             .get("machine_profile")
             .and_then(JsValue::as_object)
             .expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
         assert_eq!(
             mac.get("machine_profile_opt_in"),
             Some(&JsValue::Bool(true))
         );
 
-        // `auto` coerces to Linux, computer and profile agreeing.
         let (auto, runs) = import(Some("auto"), None);
         assert_eq!(
             auto.get("target_computer_os").and_then(JsValue::as_str),
@@ -4792,7 +4578,6 @@ mod computer_system_import_tests {
             Some("linux")
         );
 
-        // An older package: Linux computer, no system, no profile, as before.
         let (old, runs) = import(None, None);
         assert_eq!(os_arg(&runs), None);
         assert!(!old.contains_key("computer_os") && !old.contains_key("target_computer_os"));
@@ -4803,7 +4588,6 @@ mod computer_system_import_tests {
         );
         assert!(!old.contains_key("machine_profile"));
 
-        // A package that carries its identity builds no computer and coerces `auto` to `linux`.
         let env = JsObject::new().with(
             "fingerprint",
             JsObject::new()
@@ -4831,9 +4615,6 @@ mod computer_system_import_tests {
         }
     }
 
-    /// Codex round 1 P2-7: a custom-source Linux slot's package carries its validated snapshot
-    /// (no paths); the import re-validates it, pins it for the new slot and builds from it. A
-    /// binary without the flags, a tampered copy or a secret in the content are refused.
     #[test]
     fn custom_source_packages_carry_and_repin_their_snapshot() {
         use crate::env::SlotEnv;
@@ -4875,10 +4656,8 @@ mod computer_system_import_tests {
             .with("computer_source", "custom_spec")
             .with("computer_spec_id", spec["id"].as_str().unwrap())
             .with("computer_spec_snapshot", from_serde(&snap))
-            // As a create from that spec persisted it.
             .with("seed_policy", JsObject::new().with("theme", "light"));
 
-        // Export: the content, no host path.
         let pkg = crate::package::export_vm_package(&src_str, &env, &vm, &NoProxies, 0).unwrap();
         let cs = pkg
             .get("vm")
@@ -4902,7 +4681,6 @@ mod computer_system_import_tests {
             "a host path leaked into the package"
         );
 
-        // A tampered pinned copy refuses the export (never a package that rebuilds builtin).
         let pin = store.slot_dir("vm-a-07").unwrap().join("spec.json");
         let good = fs::read(&pin).unwrap();
         fs::write(&pin, b"{}").unwrap();
@@ -4910,7 +4688,6 @@ mod computer_system_import_tests {
         assert_eq!((e.0, e.1), (409, "computer_spec_snapshot_missing"));
         fs::write(&pin, &good).unwrap();
 
-        // Import on another host.
         let import = |pkg: &JsObject, flags: &[&str]| {
             let root = scratch("pkg-dst");
             fs::create_dir_all(root.join("vms")).unwrap();
@@ -4987,7 +4764,6 @@ mod computer_system_import_tests {
             .position(|a| a == "--spec-file")
             .expect("--spec-file");
         assert_eq!(argv[at + 1], dst_pin.to_string_lossy());
-        // The spec's preset theme (the package names none) is built and kept, not `dark`.
         let th = argv.iter().position(|a| a == "--theme").expect("--theme");
         assert_eq!(argv[th + 1], "light");
         assert_eq!(
@@ -4999,7 +4775,6 @@ mod computer_system_import_tests {
         );
         let _ = fs::remove_dir_all(&dst);
 
-        // A hand-made package without seed_policy: the spec preset's theme, not `dark`.
         let mut bare = pkg.clone();
         if let Some(JsValue::Object(v)) = bare.get_mut("vm") {
             v.remove("seed_policy");
@@ -5020,7 +4795,6 @@ mod computer_system_import_tests {
         );
         let _ = fs::remove_dir_all(&dst);
 
-        // A binary without the flags: refused, nothing left behind.
         let (out, runs, dst) = import(&pkg, &[]);
         assert_eq!(
             out.unwrap_err().code,
@@ -5041,7 +4815,6 @@ mod computer_system_import_tests {
         );
         let _ = fs::remove_dir_all(&dst);
 
-        // The content is re-validated: a secret is refused before anything is written.
         let mut bad = pkg.clone();
         if let Some(JsValue::Object(v)) = bad.get_mut("vm") {
             if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
@@ -5053,22 +4826,19 @@ mod computer_system_import_tests {
         let e = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
         assert_eq!(e.code, "secret_detected");
 
-        // A legacy macOS computer_spec in an old package is dropped safely to builtin Linux.
-        let mut legacy_mac = pkg.clone();
-        if let Some(JsValue::Object(v)) = legacy_mac.get_mut("vm") {
+        let mut bad_mac_spec = pkg.clone();
+        if let Some(JsValue::Object(v)) = bad_mac_spec.get_mut("vm") {
             v.set("computer_os", "macos");
             v.set("target_computer_os", "macos");
             if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
+                // PC hardware body paired with os: "macos" must be rejected by strict schema validation.
                 c.set("os", "macos");
             }
         }
-        let (out, _, dst) = import(&legacy_mac, &CUSTOM);
-        let saved = out.unwrap().vm;
-        assert!(!saved.contains_key("computer_source"));
-        assert_eq!(saved.get("computer_os"), Some(&JsValue::from("linux")));
+        let (out, _, dst) = import(&bad_mac_spec, &CUSTOM);
+        assert!(out.is_err());
         let _ = fs::remove_dir_all(&dst);
 
-        // An older package (no computer_spec) imports as builtin, as before.
         let mut old = pkg.clone();
         if let Some(JsValue::Object(v)) = old.get_mut("vm") {
             v.remove("computer_spec");

@@ -614,7 +614,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['7d', '7D'],
     ])
 
-    // Legacy / polluted backend payload with empty 5h placeholder (including phantom 300m).
     const legacy = vm({
       platform: 'openai',
       family: 'codex',
@@ -646,7 +645,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['7d', 0],
     ])
 
-    // Expired weekly-only 7d stays single-window (pending refresh), never re-adds 5h.
     const expired = vm({
       platform: 'openai',
       family: 'codex',
@@ -822,7 +820,6 @@ describe('简明巡检的额度、原因与主按钮', () => {
       { key: '7d', left: 60 },
       { key: 'fable', left: null },
     ])
-    // 超额用量（1.04 即 104%）就是用完了，不出现负的剩余。
     expect(
       readings(vm({ utilization_5h: 1.04, utilization_7d_oi: 1.04 }))
     ).toMatchObject([
@@ -930,7 +927,6 @@ describe('简明巡检的额度、原因与主按钮', () => {
     })
     expect(vmListState(blocked)).toBe('unavailable')
     expect(slotReason(blocked, now)).toContain('UNSUPPORTED_CLIENT')
-    // 只有核验链接的提示不代表账号有问题。
     const healthy = gemini({
       availability_state: 'available',
       account_health: { status: 'available' },
@@ -1003,15 +999,11 @@ describe('简明巡检的额度、原因与主按钮', () => {
     ).toEqual(['cool', 'dead'])
     const order = (pin: boolean) =>
       groupSlots(slots, pin).map((g) => [g.state, g.vms.map((s) => s.id)])
-    expect(order(false)).toEqual([
-      ['normal', ['ok']],
+    expect(order(false)).toEqual([['all', ['ok', 'off', 'cool', 'dead']]])
+    expect(order(true)).toEqual([
       ['restricted', ['cool']],
       ['unavailable', ['dead', 'off']],
-    ])
-    expect(order(true).map(([state]) => state)).toEqual([
-      'restricted',
-      'unavailable',
-      'normal',
+      ['normal', ['ok']],
     ])
   })
 })
@@ -1104,7 +1096,7 @@ describe('降智账号不算正常', () => {
     }
   })
 
-  it('分组、计数和排序把降智账号放进受限', () => {
+  it('降智账号仍计为受限，默认按编号显示', () => {
     const ok = vm({ id: 'ok', platform: 'openai' })
     const slots = [
       { ...degraded, id: 'deg' },
@@ -1117,11 +1109,15 @@ describe('降智账号不算正常', () => {
       unavailable: 0,
     })
     expect(
-      groupSlots(slots, false).map((g) => [g.state, g.vms.map((v) => v.id)])
+      groupSlots(slots, true).map((g) => [g.state, g.vms.map((v) => v.id)])
     ).toEqual([
-      ['normal', ['ok']],
       ['restricted', ['deg', 'enf']],
+      ['normal', ['ok']],
     ])
-    expect(sortVms(slots, 'slot', 'asc').map((v) => v.id)[0]).toBe('ok')
+    expect(sortVms(slots, 'slot', 'asc').map((v) => v.id)).toEqual([
+      'deg',
+      'enf',
+      'ok',
+    ])
   })
 })

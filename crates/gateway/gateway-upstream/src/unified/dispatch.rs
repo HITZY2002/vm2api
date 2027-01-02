@@ -62,7 +62,6 @@ const SIWC_UNSUPPORTED_FIELDS: [&str; 22] = [
     "computer_use_preview",
     "file_search",
     "programmatic_tool_calling",
-    // OpenAI Chat-compatible aliases are converted before Responses serialization. Reject them
     // here so a translation cannot silently change the caller's requested behavior.
     "max_tokens",
     "max_completion_tokens",
@@ -276,7 +275,6 @@ fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-// Only relay fields actually present on this request. The admission verdict, scheduler
 // session and the selected account are never sources of client identity.
 fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     for name in [
@@ -311,7 +309,6 @@ fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
             }
             continue;
         }
-        // The builder negotiates beta additions and removes rejected tokens.
         if name == "anthropic-beta" {
             continue;
         }
@@ -326,8 +323,6 @@ fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     }
 }
 
-// The direct builder adds an empty properties map to a bare object schema.
-// Only that addition is neutral. Keep every other tool field and position exact.
 fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
     source.len() == built.len()
         && source.iter().zip(built).all(|(src, dst)| {
@@ -354,8 +349,6 @@ fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
         })
 }
 
-// A typed rebuild loses extension fields and JSON spelling. Reuse the original only
-// when the selected attempt still agrees with the caller on policy-controlled fields.
 fn can_send_caller_json(
     body: &Value,
     draft: &AttemptDraft,
@@ -401,7 +394,6 @@ fn can_send_caller_json(
     {
         return false;
     }
-    // The builder represents string content as a single text block. Compare the
     // actual text so a translation, signature removal or tool repair cannot be undone.
     let Some(messages) = body["messages"].as_array() else {
         return false;
@@ -425,7 +417,6 @@ fn can_send_caller_json(
         return false;
     }
     // Caller mode retains the caller's own billing line, which the generic builder
-    // omits. Keep cache scope removal, breakpoint limits and pinned TTL changes.
     fn cache(blocks: &[Value]) -> impl Iterator<Item = &Value> {
         blocks.iter().filter_map(|b| b.get("cache_control"))
     }
@@ -451,35 +442,37 @@ impl FailoverRunner {
         fb_timeout: Duration,
         idle_timeout: Duration,
         selected_sub_key: Option<&SelectedSubKey>,
+        submission: &mut crate::error::SubmissionState,
     ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
-        if let Some(sub_key) = selected_sub_key {
-            self.api_direct_client()
-                .dispatch_typed_http_with_selected_key(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                    sub_key,
-                )
-                .await
+        let fallback;
+        let sub_key = if let Some(key) = selected_sub_key {
+            key
         } else {
-            self.api_direct_client()
-                .dispatch_typed_http(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                )
-                .await
-        }
+            fallback = self
+                .api_direct_client()
+                .select_sub_key(ep, &Default::default(), self.engine().now_ms())
+                .ok_or_else(|| {
+                    UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        "api endpoint has no ready sub-keys",
+                    )
+                })?;
+            &fallback
+        };
+        self.api_direct_client()
+            .dispatch_selected_http_tracked(
+                ep,
+                endpoint_path,
+                upstream_model,
+                body_bytes,
+                headers,
+                self.config().tls_mode,
+                fb_timeout,
+                idle_timeout,
+                sub_key,
+                submission,
+            )
+            .await
     }
 
     pub(super) fn resolve_pinned_cache_ttl_for_attempt(
@@ -535,6 +528,8 @@ impl FailoverRunner {
         hop_request_id: &mut Option<String>,
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
+        google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
+        submission: &mut crate::error::SubmissionState,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -571,16 +566,12 @@ impl FailoverRunner {
         use gateway_platform::gemini_native::GeminiPromptPayload;
         *gemini_turn_meta = crate::craggemini_client::GeminiTurnDispatchMeta::default();
         codex_http_fallback.begin_attempt();
-        // The upstream can take minutes to send headers. Publish the built request's
-        // identity now, then let the response refine it (notably on Gemini).
         let mut publish_session = |session: Option<&str>| {
             if let (Some(guard), Some(id)) = (inflight.as_deref_mut(), session) {
                 guard.update_phase(|meta| meta.outbound_session_id = Some(CompactString::from(id)));
             }
         };
         let gemini_prompt_audit = |payload| {
-            // Even official clients can receive operator instructions. The audit returns
-            // no mask or deduction for a payload with no retained gateway injection.
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
                 prompt_policy,
@@ -605,8 +596,6 @@ impl FailoverRunner {
             == TargetChannel::GeminiCrag
         {
             let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
-            // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
-            // below the configured value), and video turns get the 2x video weight on top.
             let raw = ctx.raw_body.as_ref();
             let tokens = if !crate::gemini_timeout_scope::needs_token_estimate(raw.len()) {
                 0
@@ -648,9 +637,6 @@ impl FailoverRunner {
 
         match slot_ctx.channel {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
-                // Optional HTTP mock bridge (`KIN_CRAG_MOCK_HTTP_URL` or `vm.dataplane == "http_mock"`)
-                // so `cli-replay serve -strict-anthropic -capture-bodies` captures exact CC `2.1.337` JSON
-                // (including `system[0..3]` via `emit_fixed_system_on_crag: true`) + 22 headers!
                 let http_mock = std::env::var("KIN_CRAG_MOCK_HTTP_URL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -692,8 +678,6 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
-                // #4129: zero-signal third-party `/v1/messages` -> `cache_ttl: "none"`, gated on
-                // the real CRAG slot advertising `request_cache_ttl_none` (older kernels 400 on it).
                 let cache_breakpoints_none = slot_ctx.channel == TargetChannel::CcNativeCrag
                     && http_mock.is_none()
                     && vm_rec.is_some_and(|v| vm_supports_request_cache_ttl_none(self.engine(), v))
@@ -716,9 +700,6 @@ impl FailoverRunner {
                     let env = &mut resolved_sections.environment;
                     let compat = &routing_raw["compatibility"];
                     let env_default = effective_preset_for_sections == "official_full";
-                    // The panel's two switches select slot facts even for a pool preset;
-                    // `official` defaults `persona_env_presets` to `false` (minimal prompt),
-                    // whereas `official_full` defaults to `true`.
                     let master = compat["persona_env_presets"][effective_preset_for_sections]
                         .as_bool()
                         .unwrap_or(env_default);
@@ -747,6 +728,9 @@ impl FailoverRunner {
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
+                    thinking_display_passthrough: routing_raw["compatibility"]["thinking_display"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("passthrough")),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -768,7 +752,7 @@ impl FailoverRunner {
                     cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
-                let outbound = CcNativeBuilder::new()
+                let mut outbound = CcNativeBuilder::new()
                     .fill_with_options(draft, slot_ctx, &build_opts)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -869,6 +853,9 @@ impl FailoverRunner {
                         persona_mask: attempt_persona_mask.clone(),
                         codex_kernel_account: None,
                         codex_interrupt_transport: None,
+                        service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                        outbound_service_tier: None,
+                        service_tier_trace: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -884,16 +871,16 @@ impl FailoverRunner {
                         ..ApiEndpointRecord::default()
                     };
                     let resp = self
-                        .api_direct_client()
-                        .dispatch_typed_http(
+                        .dispatch_api_direct_http(
                             &ep,
                             outbound.endpoint_path.as_str(),
                             upstream_model,
                             body_bytes,
                             outbound.headers,
-                            self.config().tls_mode,
                             fb_timeout,
                             idle_timeout,
+                            None,
+                            submission,
                         )
                         .await?;
                     let dec =
@@ -941,14 +928,11 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
-                // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
-                // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
-                // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
-                // only the CRAG `6.0.7` rolling-compat `crag_*` tail fields this slot's kernel
-                // advertises (`VmRuntimeRecord::crag_body_caps`: none for `wrap` / `cc` / `shm` or
-                // CRAG without `headless_claude_bridge_v1`) directly onto the byte buffer, so
-                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`None`).
-                // The top-level `envelope.prompt_spec` is always kept for `bin/kin-kernel`.
+                if !draft.semantics().is_count_tokens
+                    && matches!(draft.params().thinking, gateway_ir::ThinkingMode::Disabled)
+                {
+                    outbound.payload.thinking = Some(serde_json::json!({"type":"disabled"}));
+                }
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
@@ -972,6 +956,9 @@ impl FailoverRunner {
                     persona_mask: attempt_persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -1059,7 +1046,13 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
+                    .dispatch_messages_tracked(
+                        vm,
+                        &req,
+                        clean_prompt_spec.as_ref(),
+                        None,
+                        submission,
+                    )
                     .await?;
                 if let Some(flag_val) = resp
                     .headers
@@ -1109,8 +1102,6 @@ impl FailoverRunner {
                 // treats them exactly like IDs the client had sent itself.
                 let key_scope = CodexKeyScope::from_routing(routing_raw, ctx.api_key.id.as_str());
                 let scoped_caller = key_scope.filter(|_| !raw_codex_caller.is_empty()).map(|s| {
-                    // Without a cache key the parser reports `previous_response_id`, which
-                    // changes every turn; follow the session the client named instead.
                     let named = Some(raw_codex_caller)
                         .filter(|id| is_valid_previous_response_id(id))
                         .and(inbound_val)
@@ -1199,9 +1190,6 @@ impl FailoverRunner {
                         })
                 };
                 codex_options.installation_id = Some(codex_install_id);
-                // Leave `client_environment` and `telemetry_runtime` unset here so
-                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
-                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
                 let local_delta = local_callback
                     .filter(|_| native_only)
@@ -1355,6 +1343,14 @@ impl FailoverRunner {
                     None,
                 );
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
+                let outbound_service_tier = envelope.body.service_tier.clone();
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1367,6 +1363,9 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
 
                 let default_vm;
@@ -1381,8 +1380,6 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
-                // Checked on what is actually sent, so neither an inbound format nor restored
-                // history can carry a file this key does not own.
                 let codex_file_owner = self
                     .codex_file_registry()
                     .resolve_owner(
@@ -1403,6 +1400,7 @@ impl FailoverRunner {
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
+                        &mut codex_http_fallback.kernel_turn,
                     )
                     .await?;
                 // No account digest in outbound debug captures.
@@ -1514,8 +1512,6 @@ impl FailoverRunner {
                 body_object.remove("conversation_id");
                 body_object.remove("session_id");
                 body_object.insert("store".to_owned(), Value::Bool(false));
-                // SIWC's HTTP contract is SSE for every request. The gateway still honors the
-                // caller's non-streaming preference while aggregating this upstream stream.
                 body_object.insert("stream".to_owned(), Value::Bool(true));
                 let upstream_model = body_object
                     .get("model")
@@ -1534,6 +1530,17 @@ impl FailoverRunner {
                 }
                 let reasoning_effort =
                     resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let outbound_service_tier = body
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let service_tier_trace = super::billing_and_logging::build_service_tier_trace(
+                    slot_ctx.service_tier_policy,
+                    &draft.facts().requested_model,
+                    draft.params().service_tier.as_deref(),
+                    outbound_service_tier.as_deref(),
+                    slot_ctx.service_tier_fallback_reason.as_deref(),
+                );
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
@@ -1551,10 +1558,13 @@ impl FailoverRunner {
                     persona_mask: None,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: slot_ctx.service_tier_policy,
+                    outbound_service_tier,
+                    service_tier_trace,
                 };
                 let resp = self
                     .api_direct_client()
-                    .dispatch_siwc_http(
+                    .dispatch_siwc_http_tracked(
                         &credential.proxy_url,
                         &credential.access_token,
                         upstream_model,
@@ -1565,6 +1575,7 @@ impl FailoverRunner {
                         })?),
                         fb_timeout,
                         idle_timeout,
+                        submission,
                     )
                     .await?;
                 Ok((
@@ -1594,10 +1605,6 @@ impl FailoverRunner {
                 let request_report =
                     !turn_binding.is_some_and(|binding| binding.api_key) && gateway_audit.is_some();
                 let (persona_hide, persona_mask) = gateway_audit.unwrap_or_default();
-                // Internal per-request kernel policy from the live `routing.gemini.pool` (the
-                // inbound `gateway_policy` key is stripped at parse time, so it is never the
-                // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
-                // answers `504 first_byte_timeout` and cancels its turn before the socket drops.
                 let kernel_fb_ms = fb_timeout_ms
                     .saturating_sub(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
                     .max(crate::gemini_timeout_scope::GATEWAY_POLICY_MIN_MS);
@@ -1671,9 +1678,6 @@ impl FailoverRunner {
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
                 {
-                    // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
-                    // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
-                    // cleared tools, and the default compaction prompt.
                     let prefix = outbound
                         .endpoint_path
                         .trim_end_matches("/responses/compact");
@@ -1758,6 +1762,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1816,6 +1823,7 @@ impl FailoverRunner {
                         Some(Duration::from_millis(
                             gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
                         )),
+                        google_submission,
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
@@ -1835,6 +1843,9 @@ impl FailoverRunner {
                     persona_mask,
                     codex_kernel_account: None,
                     codex_interrupt_transport: None,
+                    service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                    outbound_service_tier: None,
+                    service_tier_trace: None,
                 };
                 Ok((
                     resp.status,
@@ -1939,6 +1950,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let mut resp = self
@@ -1951,6 +1965,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         if native_caller {
@@ -2004,6 +2019,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id: session_id_for_log(
@@ -2022,6 +2054,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2034,6 +2069,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2101,6 +2137,23 @@ impl FailoverRunner {
                             headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
+                        let outbound_service_tier = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { service_tier, .. } => {
+                                service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                sr.service_tier.clone()
+                            }
+                            OpenAiApiDirectPayload::Responses { .. } => None,
+                        };
+                        let service_tier_trace =
+                            super::billing_and_logging::build_service_tier_trace(
+                                slot_ctx.service_tier_policy,
+                                &draft.facts().requested_model,
+                                draft.params().service_tier.as_deref(),
+                                outbound_service_tier.as_deref(),
+                                slot_ctx.service_tier_fallback_reason.as_deref(),
+                            );
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
@@ -2113,6 +2166,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: slot_ctx.service_tier_policy,
+                            outbound_service_tier,
+                            service_tier_trace,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2125,6 +2181,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2186,6 +2243,9 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_kernel_account: None,
                             codex_interrupt_transport: None,
+                            service_tier_policy: gateway_ir::PoolServiceTierPolicy::FollowClient,
+                            outbound_service_tier: None,
+                            service_tier_trace: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
@@ -2198,6 +2258,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         let dec = GeminiUpstreamEventDecoder::new(

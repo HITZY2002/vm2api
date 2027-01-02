@@ -345,6 +345,69 @@ async fn long_request_checks_only_the_prefix_even_with_a_full_tail_fallback() {
     }
 }
 
+#[tokio::test]
+async fn responses_review_keeps_user_text_separate_across_prefix_limit() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+    use serde_json::json;
+
+    let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(
+        RefusalPolicySnapshot::default(),
+    )));
+    let key = base_api_key();
+    let ask = "Summarize the build results";
+    let mut input = base_input(&key, ask);
+    input.protocol = "openai.responses".into();
+    input.model = "gpt-5.4".into();
+    input.account = landed_on("openai");
+    for large in [false, true] {
+        let body = json!({"model":"gpt-5.4","input":[
+            {"role":"user","content":[{"type":"input_text","text":ask}]},
+            {"type":"reasoning","content":[{"type":"text","text":"lab_policy_marker"}]},
+            {"type":"compaction","content":"lab_policy_marker"},
+            {"role":"tool","tool_call_id":"one","content":"lab_policy_marker"},
+            {"type":"custom_tool_call","call_id":"two","name":"build","input":"project"},
+            {"type":"custom_tool_call_output","call_id":"two","output":
+                format!("lab_policy_marker {}", "x".repeat(if large {review_prefix::LIMIT} else {1}))}
+        ]});
+        let raw = serde_json::to_vec(&body).unwrap();
+        let flat = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: Some(&raw),
+            method: "POST",
+            path: "/v1/responses",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: Some(&flat),
+        };
+        assert_eq!(
+            gate.evaluate_with_context(&input, Some(&ctx))
+                .await
+                .unwrap(),
+            PreDispatchDecision::Allow
+        );
+        let prefix = review_prefix::limited(&body);
+        assert_eq!(prefix.is_some(), large);
+        let inbound = prefix.as_ref().unwrap_or(&body);
+        assert!(trailing_user_turn_is_tool_output_or_low_signal(inbound));
+        let view = crate::build_review_body_for_protocol(
+            &input.protocol,
+            &input.model,
+            Some(inbound),
+            prefix.is_none().then_some(&flat),
+            "",
+        );
+        let doc = vm2_review::document::jev_user_only_document(Some(&view), Some(&view));
+        let text = vm2_jscompat::string::lossy(&doc);
+        assert!(text.contains(ask), "large={large}");
+        assert!(!text.contains("lab_policy_marker"), "large={large}");
+    }
+}
+
 fn oversized_prefix_bodies(ask: &str) -> Vec<serde_json::Value> {
     let system = "s".repeat(review_prefix::LIMIT - 1_000);
     let tools = serde_json::json!([{"name":"Bash","description":"d".repeat(2_000)}]);
@@ -3425,6 +3488,105 @@ async fn tier2_full_scan_catches_system_playbook_long_user_nsfw_and_tool_hijack_
         .await
         .unwrap();
     assert_eq!(dec_official, PreDispatchDecision::Allow);
+}
+
+#[tokio::test]
+async fn upstream_refusal_on_tool_output_does_not_backfill_the_previous_question() {
+    use serde_json::json;
+
+    let question = "Compare export formats and recommend a default for our reports.";
+    let user = json!({"role": "user", "content": question});
+    let cases = [
+        (
+            "anthropic",
+            "claude",
+            "messages",
+            json!([
+                user,
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "formats", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "CSV"}]}
+            ]),
+        ),
+        (
+            "chat",
+            "gpt",
+            "messages",
+            json!([
+                user,
+                {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "formats", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": "CSV"}
+            ]),
+        ),
+        (
+            "responses",
+            "gpt",
+            "input",
+            json!([
+                user,
+                {"type": "function_call", "name": "formats", "call_id": "t1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "t1", "output": "CSV"}
+            ]),
+        ),
+        (
+            "gemini",
+            "google",
+            "contents",
+            json!([
+                {"role": "user", "parts": [{"text": question}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "formats", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "formats", "response": {"format": "CSV"}}}]}
+            ]),
+        ),
+    ];
+    let mut false_hits = Vec::new();
+    let headers = BTreeMap::new();
+    let hash = principal_hash_hex("caller");
+    for (name, platform, field, turns) in cases {
+        let direct = json!({(field): [turns[0]]});
+        let body = json!({(field): turns});
+        let gate = UnifiedPreDispatchGate::new(Arc::new(MockRiskStore::new(Default::default())));
+        let input = UpstreamRefusalRememberInput {
+            platform,
+            inbound_json: &body,
+            headers: &headers,
+            request_id: name,
+            http_status: 400,
+            error_code: Some("usage_policy"),
+            error_message: "Your request violates our usage policy.",
+            stop_reason: None,
+            device_trusted: false,
+            is_auto_mode_classifier: false,
+            principal_id: Some("caller"),
+        };
+        let hit = || {
+            gate.auto_backfill()
+                .match_tier1_chunks_for_principal(
+                    Some(&direct),
+                    None,
+                    "",
+                    Utc::now().timestamp_millis(),
+                    Some(&hash),
+                    platform,
+                )
+                .is_some()
+        };
+        gate.remember_upstream_refusal_body(&input).await.unwrap();
+        if hit() {
+            false_hits.push(name);
+        }
+        gate.remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+            inbound_json: &direct,
+            request_id: "direct",
+            ..input
+        })
+        .await
+        .unwrap();
+        assert!(hit(), "direct refusal on {name}");
+    }
+    assert!(
+        false_hits.is_empty(),
+        "previous question blocked on {false_hits:?}"
+    );
 }
 
 #[tokio::test]

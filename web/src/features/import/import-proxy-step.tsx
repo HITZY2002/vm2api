@@ -9,11 +9,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   PROXY_RANDOM,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
   proxyBoundIds,
   proxyIsInvalid,
@@ -32,12 +32,6 @@ type ImportResp = {
   items?: VmProxySnap[]
 }
 
-/**
- * 从粘贴文本首行取出 host:port，用来在池里找回「已存在所以没被 import 新建」的那条。
- *
- * 刻意只取 host/port：账密部分解析出来也无处可用，取了反而多一个能泄漏的变量。
- * 对齐 index.html:8065 parseImportSocksHint()。
- */
 function parseSocksHint(text: string): { host: string; port: string } | null {
   const line =
     String(text || '')
@@ -68,18 +62,13 @@ function parseSocksHint(text: string): { host: string; port: string } | null {
   return null
 }
 
-/**
- * 导入流程第 2 步：给指定槽绑一条 SOCKS5。
- *
- * 两条路都通向「绑到本槽」——下拉选池中现成的，或粘贴新行直接导入并绑定。
- * 对齐 index.html 第 2 步（renderImport 的 import-block 之二）。
- */
 export function ImportProxyStep({
   vmId,
   nodeId,
+  platform,
 }: {
+  platform?: 'claude' | 'codex'
   vmId: string
-  /** 槽位所在节点；本地代理按节点名标「节点名local代理」。 */
   nodeId?: string | null
 }) {
   const px = useQuery(proxiesQueryOptions())
@@ -90,7 +79,6 @@ export function ImportProxyStep({
   const proxies = px.data?.proxies || []
   const tot = (px.data?.totals || {}) as Record<string, unknown>
   const cfg = (px.data?.config || {}) as Record<string, unknown>
-  // 回落序对齐 proxies 页：totals 先于 config，见 features/proxies/index.tsx:67。
   const poolLimit = readPositive(
     tot,
     'bind_limit',
@@ -100,7 +88,8 @@ export function ImportProxyStep({
   const bound = proxies.find((p) => proxyBoundIds(p).includes(vmId)) || null
   const labelOpts = useLocalProxyLabelOpts(nodeId)
 
-  const options = vmProxyOptions(proxies, poolLimit, {
+  const { choices, actions, options } = vmProxySelection(proxies, poolLimit, {
+    platform,
     vmId,
     nodeId,
     labelOpts,
@@ -127,9 +116,6 @@ export function ImportProxyStep({
     onError: (error: Error) => toast.error(importErrorMessage(error)),
   })
 
-  /**
-   * 落地粘贴框。由明确的「保存代理配置」按钮触发，避免失焦自动写服务端。
-   */
   async function flushPaste() {
     const el = pasteRef.current
     const text = (el?.value || '').trim()
@@ -153,7 +139,6 @@ export function ImportProxyStep({
         await refresh()
         return true
       }
-      // 这条代理池里已经有了，后端不会重复新建，也就没有 bound —— 自己找回来再绑。
       await refresh()
       const hint = parseSocksHint(text)
       const existing =
@@ -190,12 +175,15 @@ export function ImportProxyStep({
   return (
     <div className='space-y-3'>
       <div className='flex flex-wrap items-center gap-2'>
-        <AccountProxySelect
+        <ProxySelect
           className='min-w-0 flex-1'
-          options={options}
+          choices={choices}
+          actions={actions}
+          currentId={bound?.id || choice}
+          status={px.status}
           value={choice}
           onChange={setChoice}
-          ariaLabel='选择出口'
+          label='选择出口'
           disabled={pending}
         />
         <Button

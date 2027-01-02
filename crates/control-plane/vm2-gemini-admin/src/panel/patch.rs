@@ -1,8 +1,3 @@
-//! `PATCH /api/panel/gemini/environments/:id` (routes.mjs:5135-5443): one request that may move
-//! the proxy, change concurrency / telemetry, owner, supplier tag and prefs, with rollback of
-//! every host change and metadata write when a later step fails (and the environment kept off
-//! when the rollback itself is uncertain).
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use super::proxy::normalize_explicit_geo;
@@ -157,7 +152,6 @@ impl GeminiPanel {
             Some(o) => o.clone(),
             None => self.env_owner_of(id),
         };
-        // Validate the complete request before any host or metadata mutation.
         if let Err(e) =
             crate::supplier::parse_tag_input(&body, next_owner.as_deref(), "manual", self.now())
         {
@@ -337,6 +331,9 @@ impl GeminiPanel {
         }
         let steps: Result<(), PanelError> = async {
             if let Some(p) = proxy_payload.take() {
+                if let Some((id, url, _)) = &bound_proxy_info {
+                    self.check_binding(id, next_owner.as_deref(), url)?;
+                }
                 proxy_attempted = true;
                 host_env = self.deps.host.call("proxy-bind", Value::Object(p)).await?;
                 seat.take();
@@ -401,8 +398,7 @@ impl GeminiPanel {
         .await;
         drop(seat);
         if let Err(err) = steps {
-            // A transport error may arrive after the host applied a change: restore the old
-            // configuration, and keep the account off if that is uncertain.
+            // Transport errors may arrive after the host applied a change; roll back and keep disabled if uncertain.
             let _ = self
                 .deps
                 .prefs

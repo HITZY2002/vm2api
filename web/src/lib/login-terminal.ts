@@ -39,6 +39,8 @@ export function geminiAuthWaitMessage(
   connected: boolean,
   timedOut: boolean
 ): string {
+  if (!connected && timedOut)
+    return `等待 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒仍未连上授权终端。请检查网络与宿主服务，再点击“重启终端”。`
   if (!connected) return '正在连接 agy CLI 授权终端…'
   if (timedOut) {
     return `agy CLI 已连接，但 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒内没有输出 Google 授权链接。请点击“重启终端”生成新链接。`
@@ -98,7 +100,6 @@ function isValidAuthUrl(
   return !firstToken.includes('=') && SHORT_AUTH_TOKEN.test(firstToken)
 }
 
-/** The manual authorize URL Claude or Gemini CLI prints or copies. */
 export function loginAuthUrl(
   raw = '',
   complete = true,
@@ -118,7 +119,6 @@ export function loginAuthUrl(
   const pattern = provider === 'gemini' ? GEMINI_AUTH_URL : AUTH_URL
   let url = ''
   for (const match of plain.matchAll(pattern)) {
-    // A WebSocket boundary is not a URL boundary. Wait for the next chunk.
     if (!complete && (match.index ?? 0) + match[0].length === plain.length)
       continue
     const candidate = match[0].replace(/[)\]}>.,]+$/, '')
@@ -128,7 +128,6 @@ export function loginAuthUrl(
   return url
 }
 
-/** Normalize an authorization code or callback URL for Claude (`code#state`) or Gemini (`code`). */
 export function loginAuthCode(
   raw = '',
   provider: LoginAuthProvider = 'claude'
@@ -204,7 +203,6 @@ export function loginAuthCode(
     : ''
 }
 
-/** Build one terminal frame for a pasted authorization code and its submit key. */
 export function loginTerminalInput(raw = ''): string {
   const value = raw.replace(/[\r\n]+$/, '')
   return value ? `${value}\r` : ''
@@ -214,7 +212,6 @@ export type TerminalPastePlan =
   | { kind: 'gemini-frame'; input: string }
   | { kind: 'xterm-paste'; text: string; submit: '\r'; focus: boolean }
 
-/** Keep Claude and ordinary terminals on xterm's bracketed-paste path. */
 export function terminalPastePlan(
   raw: string,
   officialLogin: boolean | undefined,
@@ -234,7 +231,20 @@ export function terminalPastePlan(
   }
 }
 
-/** Bound the amount of output held while waiting for a partial authorize URL. */
+export function createLoginUrlPublisher(
+  provider: LoginAuthProvider,
+  onUrl: (url: string) => void
+) {
+  let seenUrl = ''
+  return (url: string) => {
+    if (!url || url === seenUrl) return
+    if (provider === 'gemini' && seenUrl.startsWith(url.replace(/…$/, '')))
+      return
+    seenUrl = url
+    onUrl(url)
+  }
+}
+
 export function captureLoginAuthUrl(
   previous = '',
   chunk = '',
@@ -258,7 +268,6 @@ type TerminalFrame =
   | { t: 'error'; message: string }
   | { t: 'login'; result: LoginCommit }
 
-/** Only an explicit successful login frame confirms a committed credential. */
 export function parseTerminalFrame(raw: string): TerminalFrame | null {
   let value: unknown
   try {
@@ -325,7 +334,6 @@ export function parseTerminalFrame(raw: string): TerminalFrame | null {
   }
 }
 
-/** Format WebSocket close diagnostics without exposing raw protocol internals. */
 export function formatTerminalCloseNote(
   event: { code?: number; reason?: string; wasClean?: boolean },
   officialLogin = false
@@ -366,10 +374,6 @@ const WS_OPEN = 1
 const WS_CLOSING = 2
 const WS_RECONNECT_CLOSE_TIMEOUT_MS = 1500
 
-/**
- * Close an active/connecting terminal WebSocket and wait for its `close` event
- * (with a bounded timeout fallback) before advancing the terminal session.
- */
 export function reconnectTerminalSocket({
   socket,
   isMounted,

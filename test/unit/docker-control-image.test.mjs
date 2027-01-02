@@ -12,6 +12,55 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
+test('release builds overlap payload publication but only publish verified candidates from this run', () => {
+  const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
+  const job = (id) => {
+    const body = release.match(new RegExp(`^  ${id}:\\n((?:    .*\\n|\\n)+)`, 'm'))?.[1]
+    assert.ok(body, `missing job ${id}`)
+    return body
+  }
+  assert.match(job('verify'), /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/)
+  assert.match(job('verify'), /test "\$\{GITHUB_REF_NAME\}" = "v\$\{version\}"/)
+  assert.match(job('linux-amd64'), /^    needs: verify$/m)
+  assert.match(job('linux-amd64'), /softprops\/action-gh-release/)
+  for (const arch of ['amd64', 'arm64']) {
+    const build = job(`build-${arch}`)
+    assert.match(build, /^    needs: verify$/m)
+    assert.doesNotMatch(build, /: write|push: true|cache-(from|to):/)
+    assert.match(build, /no-cache: true/)
+    assert.ok(build.includes('context: ${{ github.server_url }}/${{ github.repository }}.git#${{ github.sha }}'))
+    assert.ok(build.includes('SOURCE_REVISION=${{ github.sha }}'))
+    assert.ok(build.includes(`platforms: linux/${arch}`))
+    assert.ok(build.includes(`outputs: type=oci,dest=\${{ runner.temp }}/${arch},tar=false`))
+    assert.ok(build.includes(`path: \${{ runner.temp }}/${arch}`))
+    assert.ok(build.includes('artifact: ${{ steps.candidate.outputs.artifact-id }}'))
+
+    const publish = job(`image-${arch}`)
+    assert.ok(publish.includes(`needs: [linux-amd64, build-${arch}]`))
+    assert.ok(publish.includes(`artifact-ids: \${{ needs.build-${arch}.outputs.artifact || 'missing-artifact-id' }}`))
+    assert.match(publish, /digest-mismatch: error/)
+    assert.doesNotMatch(publish, /run-id:|docker\/build-push-action/)
+    assert.match(publish, /for delay in 0 15 30; do[\s\S]*sleep "\$delay"[\s\S]*if skopeo copy --preserve-digests/)
+    const check = publish.indexOf(`skopeo inspect --config "oci:$RUNNER_TEMP/${arch}"`)
+    assert.ok(check >= 0 && check < publish.indexOf(`--preserve-digests "oci:$RUNNER_TEMP/${arch}" "docker://`))
+    assert.ok(publish.includes(`.architecture == "${arch}"`))
+    assert.ok(publish.includes('.config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA'))
+  }
+})
+
+test('the final image carries the checked out commit on both platforms', () => {
+  for (const rel of SCHEDULER_DOCKERFILES) {
+    const runtime = fs
+      .readFileSync(path.join(root, rel), 'utf8')
+      .split(/^FROM /m)
+      .at(-1)
+    assert.ok(
+      runtime.includes('ARG SOURCE_REVISION\nLABEL org.opencontainers.image.revision="${SOURCE_REVISION}"'),
+      rel,
+    )
+  }
+})
+
 test('docker entrypoint atomically overwrites claude-code-spec.json on upgrade while preserving operator configs and propagates WRAP_CHANGED on CRAG/CC upgrade', () => {
   const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
   assert.match(entry, /if \[ "\$base" = "claude-code-spec\.json" \]; then/)
@@ -110,5 +159,74 @@ test('findUncoveredRustIncludes flags missing Dockerfile COPY and ignores #[cfg(
     ])
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('release builds inject SAFE_JEV_BUILTIN_API_KEY via BuildKit secret mount only and fail fast when empty', () => {
+  const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
+  const testCi = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8')
+  const job = (id) => {
+    const body = release.match(new RegExp(`^  ${id}:\\n((?:    .*\\n|\\n)+)`, 'm'))?.[1]
+    assert.ok(body, `missing job ${id}`)
+    return body
+  }
+
+  const verify = job('verify')
+  assert.ok(
+    verify.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
+    'verify job must check SAFE_JEV_BUILTIN_API_KEY secret presence',
+  )
+  assert.match(verify, /if \[ -z "\$key" \]; then[\s\S]*exit 1/)
+
+  for (const arch of ['amd64', 'arm64']) {
+    const build = job(`build-${arch}`)
+    assert.ok(
+      build.includes('SAFE_JEV_BUILTIN_API_KEY: ${{ secrets.SAFE_JEV_BUILTIN_API_KEY }}'),
+      `build-${arch} must pass SAFE_JEV_BUILTIN_API_KEY via env`,
+    )
+    assert.ok(
+      build.includes('REQUIRE_SAFE_JEV_BUILTIN_KEY=1'),
+      `build-${arch} must require builtin Safe-JEV key during release build`,
+    )
+    assert.match(
+      build,
+      /secret-envs:\s*\|\s*\n\s*safe_jev_builtin_api_key=SAFE_JEV_BUILTIN_API_KEY/,
+      `build-${arch} must mount SAFE_JEV_BUILTIN_API_KEY via BuildKit secret-envs`,
+    )
+    assert.doesNotMatch(
+      build,
+      /build-args:[\s\S]*SAFE_JEV_BUILTIN_API_KEY=/,
+      `build-${arch} must NEVER pass SAFE_JEV_BUILTIN_API_KEY as a Docker build-arg`,
+    )
+  }
+
+  assert.doesNotMatch(
+    testCi,
+    /REQUIRE_SAFE_JEV_BUILTIN_KEY=1/,
+    'ordinary PR and fork CI must not require SAFE_JEV_BUILTIN_API_KEY',
+  )
+
+  for (const rel of SCHEDULER_DOCKERFILES) {
+    const content = fs.readFileSync(path.join(root, rel), 'utf8')
+    assert.doesNotMatch(
+      content,
+      /^\s*(ARG|ENV)\s+SAFE_JEV_BUILTIN_API_KEY\b/m,
+      `${rel} must NEVER declare ARG or ENV SAFE_JEV_BUILTIN_API_KEY`,
+    )
+    assert.match(
+      content,
+      /ARG REQUIRE_SAFE_JEV_BUILTIN_KEY=0/,
+      `${rel} must default REQUIRE_SAFE_JEV_BUILTIN_KEY=0 for local/PR/fork builds`,
+    )
+    assert.match(
+      content,
+      /RUN --mount=type=secret,id=safe_jev_builtin_api_key,required=false[\s\S]*\/run\/secrets\/safe_jev_builtin_api_key[\s\S]*SAFE_JEV_BUILTIN_API_KEY="\$\{SAFE_JEV_BUILTIN_API_KEY\}"[\s\S]*cargo build --release --locked --bin kin-gateway/,
+      `${rel} must mount safe_jev_builtin_api_key via BuildKit secret only in the kin-gateway build step`,
+    )
+    assert.match(
+      content,
+      /REQUIRE_SAFE_JEV_BUILTIN_KEY.*=.*"1"[\s\S]*exit 1/,
+      `${rel} must fail fast when REQUIRE_SAFE_JEV_BUILTIN_KEY=1 and secret is empty`,
+    )
   }
 })

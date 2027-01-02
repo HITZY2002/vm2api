@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { vmScopePills } from '@/lib/health-verdict'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
@@ -524,7 +525,6 @@ describe('Gemini quota window freshness', () => {
     expect(windows.weekly.utilization).toBeCloseTo(0.408)
     expect(windows.weekly.resetAt).toBe(geminiWeeklyReset)
 
-    // With normal future 5h reset, both windows track Gemini Models only.
     env.account!.quota_groups[0].windows[0].reset_at = gemini5hReset
     const mapped = geminiSlot(env)
     expect(mapped.utilization_5h).toBe(0)
@@ -613,6 +613,23 @@ describe('Gemini quota window freshness', () => {
     expect(mapped.model_cooldowns).toHaveLength(1)
   })
 
+  it('shows a model quota reset in local time and removes it at expiry', () => {
+    const env = environment()
+    env.model_cooldowns = [
+      {
+        model_scope: 'gemini-nano-banana-3',
+        reason: 'quota_exhausted',
+        cooldown_until_ms: Date.parse(future),
+        cooldown_left_ms: Date.parse(future) - Date.parse(now),
+      },
+    ]
+    const vm = geminiSlot(env)
+    const [pill] = vmScopePills(vm, Date.parse(now))
+    expect(pill?.detail).toContain('gemini-nano-banana-3')
+    expect(pill?.detail).toContain(new Date(future).toLocaleString())
+    expect(vmScopePills(vm, Date.parse(future))).toEqual([])
+  })
+
   it('resolves proxies via pre-built Map in O(1) with the same fallback behavior as array lookup', () => {
     const env = environment()
     env.proxy_id = 'px-42'
@@ -668,7 +685,6 @@ describe('Gemini quota window freshness', () => {
     expect(hasGeminiPendingExpiry([env])).toBe(true)
     expect(hasGeminiPendingExpiry([environment()])).toBe(false)
 
-    // Before restriction.until: epoch stays stable across intermediate ticks
     const e0 = geminiSlotExpiryEpoch(env, baseNow)
     const e1 = geminiSlotExpiryEpoch(env, baseNow + 30_000)
     expect(e1).toBe(e0)
@@ -676,7 +692,6 @@ describe('Gemini quota window freshness', () => {
       geminiSlot(env, undefined, undefined, baseNow).restriction_until
     ).toBe(baseNow + 60_000)
 
-    // A deadline triggers a retest, only its result can clear a restriction.
     const afterRestriction = baseNow + 60_001
     const e2 = geminiSlotExpiryEpoch(env, afterRestriction)
     expect(e2).not.toBe(e0)
@@ -684,7 +699,6 @@ describe('Gemini quota window freshness', () => {
       geminiSlot(env, undefined, undefined, afterRestriction).restriction_until
     ).toBe(baseNow + 60_000)
 
-    // After quota reset_at passes: epoch changes again and expired window is cleared
     const afterReset = Date.parse('2030-01-01T00:05:01Z')
     const e3 = geminiSlotExpiryEpoch(env, afterReset)
     expect(e3).not.toBe(e2)

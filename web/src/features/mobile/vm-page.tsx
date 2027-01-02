@@ -12,7 +12,8 @@ import {
 } from '@/features/afo/types'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
-import { useVmSlots } from '@/features/vm/use-vm-slots'
+import { SlotNumberNotice, SlotNumbers } from '@/features/vm/slot-number'
+import { useVmSlots, useVmSortRevision } from '@/features/vm/use-vm-slots'
 import { useVmBatch, VmBatchToolbar } from '@/features/vm/vm-batch'
 import { canUseVmBatch } from '@/features/vm/vm-batch-selection'
 import { fleetSummary, groupSlots } from '@/features/vm/vm-brief-model'
@@ -24,7 +25,7 @@ import {
 } from '@/features/vm/vm-platform'
 import { POOLS } from '@/features/vm/vm-posture'
 import { VM_STATES, type VmListState } from '@/features/vm/vm-rack-model'
-import { filterVms, matchesKind, sortVms } from '@/features/vm/vm-table'
+import { filterVms, matchesKind, useSortedVms } from '@/features/vm/vm-table'
 import { VendorIcon } from '@/features/vm/vm-vendor-icon'
 import { HeaderActions } from './header-slot'
 import { MOBILE_VM_DEFAULTS, useMobileVmPrefs } from './mobile-prefs'
@@ -36,7 +37,6 @@ import { VmSummary } from './vm-summary'
 
 const STATES = Object.keys(VM_STATES) as VmListState[]
 
-/** 手机版虚拟机页：上面是整体情况，下面一行一台。选择存在手机自己的偏好里。 */
 export function MobileVmPage({
   platform,
   onPlatformChange,
@@ -54,16 +54,13 @@ export function MobileVmPage({
   const role = me.data?.role
   const onPhone = usePhoneView((s) => s.view != null)
   const { filter, sort, dir, supplier, pin, showCode } = prefs
-  // Google 只对管理员开放。
   const kind = prefs.platform === 'gemini' && !isAdmin ? 'all' : prefs.platform
   useEffect(() => {
     document.title = '虚拟机 · vm2api'
   }, [])
-  // 别的页面带着平台链过来时按它看。
   useEffect(() => {
     if (platform) patch({ platform })
   }, [platform, patch])
-  // 存下的供应商可能已经不在了，留着会筛出一张空表。
   useEffect(() => {
     if (!loaded || gemini.isError) return
     if (supplier === 'all' || supplier === 'untagged') return
@@ -76,7 +73,8 @@ export function MobileVmPage({
   const canCreate =
     role === 'admin' || (role === 'user' && (me.data?.vm_create_quota || 0) > 0)
   const canBatch = canUseVmBatch(role)
-  const sorted = useMemo(() => sortVms(slots, sort, dir), [slots, sort, dir])
+  const sortRevision = useVmSortRevision(loaded)
+  const sorted = useSortedVms(slots, sort, dir, sortRevision)
   const scoped = useMemo(
     () =>
       readOnly
@@ -84,7 +82,6 @@ export function MobileVmPage({
         : sorted.filter((vm) => matchesSupplierFilter(vm, supplier)),
     [readOnly, sorted, supplier]
   )
-  // 整体情况只跟着平台和供应商走，不随状态和搜索变；和电脑版一致。
   const fleet = useMemo(
     () => scoped.filter((vm) => matchesKind(vm, kind)),
     [scoped, kind]
@@ -94,7 +91,6 @@ export function MobileVmPage({
     () => filterVms(scoped, q, filter, kind),
     [scoped, q, filter, kind]
   )
-  // Google 清单独立加载，先到就先显示；和电脑版一致。
   const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
   const hasList = showGoogleFirst || vmsQ.data !== undefined
   const listError = kind === 'gemini' ? null : vmsQ.error
@@ -114,9 +110,7 @@ export function MobileVmPage({
     orderedIds,
   })
   const { selection, clear: clearSelection } = batch
-  // 换了筛选就是换了一批目标，已选要清掉，免得误伤看不见的槽位。
   const changeRange = (next: Parameters<typeof patch>[0]) => {
-    // 外部链接带了平台时也要更新网址，否则刷新会用旧平台覆盖手机偏好。
     if (platform && next.platform && next.platform !== platform) {
       onPlatformChange(next.platform === 'all' ? undefined : next.platform)
     }
@@ -160,7 +154,7 @@ export function MobileVmPage({
     onClick: () => changeRange({ filter: filter === key ? 'all' : key }),
   })
 
-  return (
+  const content = (
     <Main fluid className='vm-ed ve-page m-page m-vms grow'>
       <h1 className='sr-only'>虚拟机</h1>
       <HeaderActions>
@@ -184,6 +178,7 @@ export function MobileVmPage({
           <SlidersHorizontal aria-hidden />
         </button>
       </HeaderActions>
+      <SlotNumberNotice vms={slots} />
       <QueryGate
         loading={
           kind === 'gemini'
@@ -199,7 +194,6 @@ export function MobileVmPage({
         <VmSummary
           vms={fleet}
           summary={summary}
-          // 只读视图不看整队合计；扩展有自己的统计时也不重复。
           showLoad={!readOnly && !extensionForRole(role)?.slots?.vmSummary}
           focused={filter === 'focus'}
           onFocus={() =>
@@ -326,5 +320,10 @@ export function MobileVmPage({
         />
       </QueryGate>
     </Main>
+  )
+  return (
+    <SlotNumbers vms={rows} query={q}>
+      {content}
+    </SlotNumbers>
   )
 }

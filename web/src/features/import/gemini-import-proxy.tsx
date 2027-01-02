@@ -7,50 +7,44 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import {
   PROXY_RANDOM,
-  type AccountProxyOption,
+  type geminiProxySelection,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
-  type GeminiProxy,
   type GeminiSeats,
   geminiSeatsFullText,
   importGeminiProxyText,
 } from './gemini-operations'
 
-/**
- * Step 1 of Gemini import: configure a new SOCKS5 / HTTP proxy inline or pick
- * an open proxy from the existing pool, with a compact summary of the selection.
- */
 export function GeminiImportProxy({
-  exits,
-  options,
-  openExits,
+  selection,
   seats,
   proxyId,
   onSelectProxy,
   pasteText,
   onPasteTextChange,
   disabled,
-  proxiesError,
+  status,
+  onRetry,
   createdId,
 }: {
-  options: AccountProxyOption[]
-  exits: GeminiProxy[]
-  openExits: GeminiProxy[]
+  selection: ReturnType<typeof geminiProxySelection>
   seats: GeminiSeats | null | undefined
   proxyId: string
   onSelectProxy: (proxyId: string) => void
   pasteText: string
   onPasteTextChange: (text: string) => void
   disabled: boolean
-  proxiesError: boolean
+  status: 'pending' | 'error' | 'success'
+  onRetry?: () => void
   createdId?: string | null
 }) {
   const client = useQueryClient()
   const [importing, setImporting] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
 
-  const selectedProxy = openExits.find((proxy) => proxy.id === proxyId) ?? null
+  const selectedProxy =
+    selection.openExits.find((proxy) => proxy.id === proxyId) ?? null
 
   async function handleImportPaste() {
     if (!pasteText.trim()) return
@@ -80,13 +74,13 @@ export function GeminiImportProxy({
 
   return (
     <section
-      aria-label='步骤 1：配置或选择出口代理'
+      aria-label='步骤 2：配置或选择出口代理'
       className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-4'
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex items-center gap-2'>
           <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
-            1
+            2
           </span>
           <h3 className='text-sm font-semibold'>配置或选择出口代理</h3>
         </div>
@@ -112,15 +106,21 @@ export function GeminiImportProxy({
         )}
       </div>
 
+      <p className='text-xs text-muted-foreground'>
+        规格为 Gemini 独立宿主环境，代理名额单独计算。
+      </p>
       <div className='space-y-1.5'>
         <Label htmlFor='gemini-proxy' className='text-xs text-muted-foreground'>
           从现有代理池选择（SOCKS5 / HTTP）
         </Label>
-        <AccountProxySelect
+        <ProxySelect
           id='gemini-proxy'
-          ariaLabel='选择 Gemini 出口'
-          options={options}
-          gemini
+          label='选择 Gemini 出口'
+          choices={selection.choices}
+          actions={selection.actions}
+          currentId={proxyId}
+          status={status}
+          onRetry={onRetry}
           value={proxyId}
           disabled={busy}
           onChange={(value) => {
@@ -128,9 +128,9 @@ export function GeminiImportProxy({
             onSelectProxy(value)
           }}
         />
-        {seats && exits.length && !openExits.length ? (
+        {selection.fullLimit ? (
           <p role='status' className='text-xs text-muted-foreground'>
-            {geminiSeatsFullText(seats.limit)}
+            {geminiSeatsFullText(selection.fullLimit)}
           </p>
         ) : null}
       </div>
@@ -177,7 +177,7 @@ export function GeminiImportProxy({
         </p>
       </div>
 
-      {proxiesError ? (
+      {status === 'error' ? (
         <p role='alert' className='text-xs text-destructive'>
           读取代理列表失败。
         </p>

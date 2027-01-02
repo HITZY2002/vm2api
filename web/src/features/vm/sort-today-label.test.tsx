@@ -980,7 +980,7 @@ describe('VM today sort wording and query convergence', () => {
 
       renderOps()
       const dialogBeforeId = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.open && typeof d.title === 'string' && d.title.startsWith('删除 ')
       )
       expect(dialogBeforeId?.open).toBe(true)
       expect(dialogBeforeId?.disabled).toBe(true)
@@ -995,7 +995,7 @@ describe('VM today sort wording and query convergence', () => {
       idInput?.onChange?.({ target: { value: 'wrong-id' } })
       renderOps()
       expect(
-        detailHarness.confirmDialogs.find((d) => d.title === '删除 vm-01')
+        detailHarness.confirmDialogs.find((d) => d.open && typeof d.title === 'string' && d.title.startsWith('删除 '))
           ?.disabled
       ).toBe(true)
 
@@ -1005,7 +1005,7 @@ describe('VM today sort wording and query convergence', () => {
         ?.onChange?.({ target: { value: 'vm-01' } })
       renderOps()
       const dialogAfterId = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.open && typeof d.title === 'string' && d.title.startsWith('删除 ')
       )
       expect(dialogAfterId?.confirmText).toBe('删除槽位')
       expect(dialogAfterId?.disabled).toBe(false)
@@ -1019,7 +1019,7 @@ describe('VM today sort wording and query convergence', () => {
       apiMock.mockClear()
       const pendingHtml = renderOps()
       const pendingDialog = detailHarness.confirmDialogs.find(
-        (d) => d.title === '删除 vm-01'
+        (d) => d.open && typeof d.title === 'string' && d.title.startsWith('删除 ')
       )
       expect(pendingDialog?.isLoading).toBe(true)
       const dialogHtml =

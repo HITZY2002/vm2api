@@ -1,21 +1,23 @@
-//! Proxy binding: Gemini seats per proxy row (`claimGeminiSeat`, routes.mjs:3477-3503),
-//! `resolveProxyGeoAndIp` (:1949-1970), `normalizeExplicitIp` / `normalizeExplicitGeo`, and
-//! `PUT /environments/:id/proxy` (:6169-6271).
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use crate::answer::{fail_code, obj, ok};
 use crate::collab::ProxyPoolView;
 use crate::envview::{ProxyForOpts, environment_view, proxy_for, proxy_record_for};
 use crate::error::PanelError;
+use crate::host_api::HostApi;
 use crate::jsv::{to_js_string, trim, truthy};
 use crate::request::PanelRequest;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use vm2_slot::exit::{GeminiBinding, ProxySeats};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::proxy_risk::ipv4_slash24;
 
-/// `normalizeExplicitIp(raw)`.
 pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
     let t = trim(raw?.as_str()?);
     if t.is_empty() || crate::jsv::len16(t) > 64 {
@@ -32,7 +34,6 @@ pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
         .map(|_| unwrapped.to_owned())
 }
 
-/// `normalizeExplicitGeo(raw)`.
 pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
     match raw {
         Some(v @ Value::Object(_)) => v.clone(),
@@ -42,38 +43,18 @@ pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
 
 pub(super) use crate::envview::proxy_geo_of;
 
-/// Extract IPv4 `/24` prefix (e.g. `167.253.154.12` -> `167.253.154.0/24`).
-/// Returns `None` for hostnames, IPv6, or unparseable values.
-pub fn ipv4_slash24(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let ip: Ipv4Addr = t.parse().ok()?;
-    let [a, b, c, _] = ip.octets();
-    Some(format!("{a}.{b}.{c}.0/24"))
-}
-
-/// Extract effective exit `/24` from a proxy JSON row (`geo.ip` -> `geo_ip` -> `host`).
 pub fn proxy_slash24(proxy: &Value) -> Option<String> {
-    let candidates = [
-        proxy
-            .get("geo")
-            .and_then(|g| g.get("ip"))
-            .and_then(Value::as_str),
-        proxy.get("geo_ip").and_then(Value::as_str),
-        proxy.get("host").and_then(Value::as_str),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if let Some(s24) = ipv4_slash24(c) {
-            return Some(s24);
-        }
-    }
-    None
+    proxy["geo"]["ip"]
+        .as_str()
+        .and_then(ipv4_slash24)
+        .or_else(|| binding_subnet(proxy["geo_ip"].as_str(), proxy["host"].as_str()))
 }
 
-/// Collect environment IDs actively holding a proxy in the same IPv4 `/24` subnet,
-/// excluding `disabled` environments and optionally `exclude_env_id`.
+fn binding_subnet(geo: Option<&str>, host: Option<&str>) -> Option<String> {
+    geo.and_then(ipv4_slash24)
+        .or_else(|| host.and_then(ipv4_slash24))
+}
+
 pub fn active_slash24_holders(
     environments: &[Value],
     pool: &dyn ProxyPoolView,
@@ -119,7 +100,6 @@ pub fn active_slash24_holders(
         .collect()
 }
 
-/// Collect environment IDs actively holding a seat on `proxy_id`, excluding `disabled` envs.
 pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<String> {
     environments
         .iter()
@@ -135,9 +115,296 @@ pub fn active_proxy_seat_holders(environments: &[Value], proxy_id: &str) -> Vec<
         .collect()
 }
 
+type SeatCounts = HashMap<String, usize>;
+
+fn seat_counts(envs: &[Value]) -> SeatCounts {
+    let mut counts = HashMap::new();
+    for env in envs {
+        if env["auth_state"].as_str().map(trim) != Some("disabled")
+            && let Some(pid) = env["proxy_id"]
+                .as_str()
+                .map(trim)
+                .filter(|id| !id.is_empty())
+        {
+            *counts.entry(pid.to_owned()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn add_pending(counts: &mut SeatCounts, pending: &[Arc<PendingSeat>]) {
+    for hold in pending {
+        *counts.entry(hold.proxy_id.clone()).or_default() += 1;
+    }
+}
+
+const LIST_WAIT: Duration = Duration::from_millis(50);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
+const REFRESH_AFTER: Duration = Duration::from_secs(2);
+const MAX_AGE: Duration = Duration::from_secs(15);
+
+pub(super) struct ProxyInventory {
+    host: Arc<dyn HostApi>,
+    state: parking_lot::Mutex<InventoryState>,
+}
+
+#[derive(Default)]
+struct InventoryState {
+    next: u64,
+    published: u64,
+    snapshot: Option<(Instant, Arc<SeatCounts>)>,
+    retry_after: Option<Instant>,
+    inflight: Option<(Instant, watch::Receiver<()>)>,
+}
+
+struct ListRead {
+    seq: u64,
+    started: Instant,
+    done: watch::Sender<()>,
+}
+
+impl InventoryState {
+    fn current(&self) -> Option<Arc<SeatCounts>> {
+        let (started, counts) = self.snapshot.as_ref()?;
+        (started.elapsed() < MAX_AGE).then(|| counts.clone())
+    }
+
+    fn active(&self) -> Option<(Instant, watch::Receiver<()>)> {
+        self.inflight
+            .as_ref()
+            .filter(|(_, rx)| rx.has_changed().is_ok())
+            .cloned()
+    }
+
+    fn begin(&mut self) -> ListRead {
+        self.next += 1;
+        let (done, rx) = watch::channel(());
+        let started = Instant::now();
+        if self.active().is_none() {
+            self.inflight = Some((started, rx));
+        }
+        ListRead {
+            seq: self.next,
+            started,
+            done,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.published = self.next;
+        self.snapshot = None;
+        self.retry_after = None;
+    }
+}
+
+impl ProxyInventory {
+    pub(super) fn new(host: Arc<dyn HostApi>) -> Self {
+        Self {
+            host,
+            state: Default::default(),
+        }
+    }
+
+    fn publish(&self, read: ListRead, view: &Value) {
+        if let Some(rows) = view["environments"].as_array()
+            && rows.iter().all(Value::is_object)
+            && read.started.elapsed() < MAX_AGE
+        {
+            let counts = Arc::new(seat_counts(rows));
+            let mut state = self.state.lock();
+            if read.seq > state.published {
+                state.published = read.seq;
+                state.snapshot = Some((read.started, counts));
+                state.retry_after = None;
+            }
+        }
+    }
+
+    async fn observe(
+        &self,
+        op: &str,
+        full_list: bool,
+        request: impl Future<Output = Result<Value, PanelError>>,
+    ) -> Result<Value, PanelError> {
+        let read = full_list.then(|| self.state.lock().begin());
+        let response = request.await?;
+        if let Some(read) = read {
+            self.publish(read, &response);
+        } else if matches!(
+            op,
+            "create" | "proxy-bind" | "authorize-rt" | "enable" | "disable" | "delete"
+        ) {
+            self.state.lock().invalidate();
+        }
+        Ok(response)
+    }
+
+    async fn counts(self: &Arc<Self>) -> Option<Arc<SeatCounts>> {
+        let deadline = Instant::now() + LIST_WAIT;
+        let expiring = {
+            let state = self.state.lock();
+            state.active().filter(|(started, _)| {
+                state.retry_after == Some(*started + REFRESH_TIMEOUT)
+                    && started.elapsed() >= REFRESH_TIMEOUT
+                    && state.current().is_none()
+            })
+        };
+        if let Some((_, mut done)) = expiring {
+            let _ = tokio::time::timeout_at(deadline, done.changed()).await;
+        }
+        let (started, mut done) = {
+            let mut state = self.state.lock();
+            if state
+                .snapshot
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < REFRESH_AFTER)
+            {
+                return state.current();
+            }
+            let done = if let Some(done) = state.active() {
+                done
+            } else {
+                if state.retry_after.is_some_and(|at| Instant::now() < at) {
+                    return state.current();
+                }
+                let read = state.begin();
+                let done = (read.started, read.done.subscribe());
+                let expires = read.started + REFRESH_TIMEOUT;
+                state.retry_after = Some(expires);
+                let inventory = self.clone();
+                tokio::spawn(async move {
+                    let request = inventory.host.call("list", crate::jsv::empty());
+                    if let Ok(Ok(view)) = tokio::time::timeout_at(expires, request).await {
+                        inventory.publish(read, &view);
+                    }
+                });
+                done
+            };
+            if let Some(counts) = state.current() {
+                return Some(counts);
+            }
+            done
+        };
+        let wait_until = deadline.min(started + LIST_WAIT);
+        if Instant::now() < wait_until {
+            let _ = tokio::time::timeout_at(wait_until, done.changed()).await;
+        }
+        self.state.lock().current()
+    }
+}
+
+#[async_trait::async_trait]
+impl HostApi for ProxyInventory {
+    async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+        let full_list = op == "list" && payload.as_object().is_some_and(Map::is_empty);
+        self.observe(op, full_list, self.host.call(op, payload))
+            .await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        op: &str,
+        payload: Value,
+        timeout_ms: Option<f64>,
+    ) -> Result<Value, PanelError> {
+        let full_list = op == "list" && payload.as_object().is_some_and(Map::is_empty);
+        self.observe(
+            op,
+            full_list,
+            self.host.call_with_timeout(op, payload, timeout_ms),
+        )
+        .await
+    }
+}
+
+fn tenant_owned(row: &JsObject) -> bool {
+    row.get("owner_user_id")
+        .and_then(JsValue::as_str)
+        .is_some_and(|id| !trim(id).is_empty())
+}
+
+fn inventory_subnet(row: &JsObject) -> Option<String> {
+    let geo = row
+        .get("geo_ip")
+        .and_then(JsValue::as_str)
+        .filter(|_| !tenant_owned(row));
+    binding_subnet(geo, row.get("host").and_then(JsValue::as_str))
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::p7::GeminiInventory for GeminiPanel {
+    async fn env_ids(&self) -> Option<Vec<String>> {
+        let listed = self
+            .deps
+            .host
+            .call("list", crate::jsv::empty())
+            .await
+            .ok()?;
+        Some(
+            listed["environments"]
+                .as_array()?
+                .iter()
+                .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    async fn proxy_usage(
+        &self,
+        rows: &[JsObject],
+        page: &[Value],
+        limit: usize,
+    ) -> Option<HashMap<String, GeminiBinding>> {
+        let mut counts = self.proxy_inventory.counts().await?;
+        let pending = self.pending_seats.lock().clone();
+        if !pending.is_empty() {
+            add_pending(Arc::make_mut(&mut counts), &pending);
+        }
+        let mut held = HashSet::new();
+        if limit == 1 {
+            held.extend(pending.iter().filter_map(|p| p.subnet.clone()));
+            for row in rows {
+                if row
+                    .get("id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|id| counts.contains_key(id))
+                    && let Some(net) = inventory_subnet(row)
+                {
+                    held.insert(net);
+                }
+            }
+        }
+        let visible = (page.len() < rows.len()).then(|| {
+            page.iter()
+                .filter_map(|p| p["id"].as_str())
+                .collect::<HashSet<_>>()
+        });
+        let mut bindings = HashMap::with_capacity(page.len());
+        for row in rows {
+            let Some(id) = row.get("id").and_then(JsValue::as_str) else {
+                continue;
+            };
+            if visible.as_ref().is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            let address_supported = super::valid_id(id)
+                && vm2_slot::socks::socks_proxy_url(Some(&JsValue::Object(row.clone())), "socks5")
+                    .is_ok_and(|raw| crate::envview::binding_url(raw, tenant_owned(row)).is_ok());
+            bindings.insert(
+                id.to_owned(),
+                GeminiBinding {
+                    used: counts.get(id).copied().unwrap_or(0),
+                    address_supported,
+                    subnet_conflict: !held.is_empty()
+                        && inventory_subnet(row).is_some_and(|net| held.contains(&net)),
+                },
+            );
+        }
+        Some(bindings)
+    }
+}
+
 impl GeminiPanel {
-    /// Release the proxy seat for a disabled Gemini environment by disabling it and clearing
-    /// `proxy_id` on the Gemini host.
     pub async fn release_proxy_seat_for_env(&self, id: &str) -> Result<Value, PanelError> {
         let res = self
             .deps
@@ -154,54 +421,138 @@ impl GeminiPanel {
         Ok(res)
     }
 
-    /// `claimGeminiSeat(proxyId, envId)`: holds one seat on the row; the returned guard
-    /// releases it. No limit configured -> no host call, nothing held.
+    pub(super) fn check_binding(
+        &self,
+        proxy_id: &str,
+        owner: Option<&str>,
+        expected: &str,
+    ) -> Result<(), PanelError> {
+        let current = proxy_for(
+            self.deps.proxy_pool.as_deref(),
+            proxy_id,
+            ProxyForOpts {
+                owner,
+                for_binding: true,
+                ..Default::default()
+            },
+        )?;
+        if current != expected {
+            return Err(PanelError::host("gemini_proxy_unavailable", 409));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reserve_auto_proxy(
+        self: &Arc<Self>,
+        owner: Option<&str>,
+    ) -> Result<SeatHold, PanelError> {
+        self.reserve_seat(None, None, owner).await
+    }
+
     pub(crate) async fn claim_seat(
         self: &Arc<Self>,
         proxy_id: &str,
         env_id: Option<&str>,
     ) -> Result<SeatHold, PanelError> {
-        let Some(pool) = self.deps.proxy_pool.as_deref() else {
-            return Ok(SeatHold::none());
-        };
-        let Some(limit) = pool.bind_limit_gemini() else {
-            return Ok(SeatHold::none());
-        };
+        self.reserve_seat(Some(proxy_id), env_id, None).await
+    }
+
+    async fn reserve_seat(
+        self: &Arc<Self>,
+        requested: Option<&str>,
+        env_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<SeatHold, PanelError> {
+        let unavailable = || PanelError::host("gemini_proxy_unavailable", 409);
+        let pool = self.deps.proxy_pool.as_deref().ok_or_else(unavailable)?;
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.seat_selection.lock(),
+        )
+        .await
+        .map_err(|_| PanelError::host("gemini_host_busy", 503))?;
+        // A hold can finish while the host is returning a pre-commit list.
+        let pending = self.pending_seats.lock().clone();
         let listed = self.deps.host.call("list", crate::jsv::empty()).await?;
-        let envs = listed
-            .get("environments")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let holders = active_proxy_seat_holders(envs, proxy_id);
-        // Enforce /24 subnet exclusivity whenever per-proxy seat limit is 1, preventing
-        // multiple active Gemini accounts from landing in the same /24 (cascade verification bans).
-        if limit <= 1.0 {
-            let s24_holders = active_slash24_holders(envs, pool, proxy_id, env_id);
-            if !s24_holders.is_empty() {
-                return Err(PanelError::host("gemini_proxy_slash24_conflict", 409));
+        let envs = listed["environments"]
+            .as_array()
+            .ok_or_else(PanelError::protocol)?;
+        let limit = ProxySeats::new(0, pool.bind_limit_gemini().ok_or_else(unavailable)?).limit;
+        let mut counts = seat_counts(envs);
+        add_pending(&mut counts, &pending);
+        let mut ips = HashSet::new();
+        if requested.is_none() && limit == 1 {
+            for env in envs
+                .iter()
+                .filter(|e| e["auth_state"].as_str().map(trim) != Some("disabled"))
+            {
+                let egress = &env["computer_profile"]["egress"];
+                if let Some(ip) = normalize_explicit_ip(egress.get("request_ip_address"))
+                    .or_else(|| normalize_explicit_ip(egress.get("bound_ip")))
+                {
+                    ips.insert(super::create::canonical_ip(&ip));
+                }
             }
         }
-        if let Some(id) = env_id
-            && holders.iter().any(|h| h == id)
-        {
-            return Ok(SeatHold::none());
+        for hold in &pending {
+            ips.extend(hold.ip.lock().clone());
         }
-        let auto = self.auto_reservations.lock();
-        let mut pending = self.pending_seats.lock();
-        let in_flight = pending.get(proxy_id).copied().unwrap_or(0)
-            + auto.0.iter().filter(|id| *id == proxy_id).count();
-        if (holders.len() + in_flight) as f64 >= limit {
-            return Err(PanelError::host("gemini_proxy_seat_taken", 409));
-        }
-        *pending.entry(proxy_id.to_owned()).or_insert(0) += 1;
+        let proxy_id = if let Some(id) = requested {
+            if limit == 1 {
+                let subnet = pool
+                    .proxy_row(None, id)
+                    .or_else(|| pool.with_auth(id))
+                    .as_ref()
+                    .and_then(proxy_slash24);
+                if !active_slash24_holders(envs, pool, id, env_id).is_empty()
+                    || (subnet.is_some()
+                        && pending
+                            .iter()
+                            .any(|p| p.proxy_id != id && p.subnet == subnet))
+                {
+                    return Err(PanelError::host("gemini_proxy_slash24_conflict", 409));
+                }
+            }
+            if let Some(env) = env_id
+                && active_proxy_seat_holders(envs, id).iter().any(|h| h == env)
+            {
+                return Ok(SeatHold::none());
+            }
+            ProxySeats::new(counts.get(id).copied().unwrap_or(0), limit as f64)
+                .check()
+                .map_err(|_| PanelError::host("gemini_proxy_seat_taken", 409))?;
+            id.to_owned()
+        } else {
+            super::create::pick_auto_proxy(
+                pool,
+                owner,
+                self.deps
+                    .supplier_tags
+                    .as_ref()
+                    .is_none_or(|s| s.allow_platform_proxy_fallback()),
+                &counts,
+                &mut ips,
+                limit,
+            )
+            .ok_or_else(|| PanelError::host("gemini_no_unique_proxy", 409))?
+        };
+        let row = (limit == 1)
+            .then(|| proxy_record_for(pool, &proxy_id, owner).or_else(|| pool.with_auth(&proxy_id)))
+            .flatten();
+        let claim = Arc::new(PendingSeat {
+            proxy_id: proxy_id.clone(),
+            ip: parking_lot::Mutex::new(row.as_ref().and_then(super::create::row_ip)),
+            subnet: row.as_ref().and_then(proxy_slash24),
+        });
+        self.pending_seats.lock().push(claim.clone());
         Ok(SeatHold {
-            panel: Some(self.clone()),
-            proxy_id: proxy_id.to_owned(),
+            proxy_id,
+            claim: Some((self.clone(), claim)),
+            exclusive: limit == 1 && requested.is_none(),
+            used_ips: ips,
         })
     }
 
-    /// `resolveProxyGeoAndIp(pool, proxyId, { ownerUserId, explicitIp, autoDetect: true })`.
     pub(crate) async fn proxy_geo_and_ip(
         &self,
         proxy_id: &str,
@@ -241,7 +592,6 @@ impl GeminiPanel {
         (usable.unwrap_or(Value::Null), ip)
     }
 
-    /// `PUT /environments/:id/proxy` (routes.mjs:6169-6271).
     pub(super) async fn proxy_route(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -334,7 +684,6 @@ impl GeminiPanel {
                         "telemetryEnabled",
                         pref["effective_telemetry_enabled"].clone(),
                     ),
-                    // routes.mjs:6227 telemetryModeOf(pref.telemetry_enabled)
                     (
                         "telemetryMode",
                         Value::from(match pref["telemetry_enabled"].as_bool() {
@@ -376,6 +725,7 @@ impl GeminiPanel {
                     sync.get("systemFiles").cloned().unwrap_or(Value::Null),
                 );
             }
+            self.check_binding(&proxy_id, owner.as_deref(), &url)?;
             self.deps
                 .host
                 .call("proxy-bind", Value::Object(payload))
@@ -426,8 +776,6 @@ impl GeminiPanel {
         Ok(ok(view))
     }
 
-    /// Clear stale proxy fault verdicts and enqueue non-blocking async model discovery when a
-    /// newly proxy-bound authorized environment has not discovered models yet.
     pub(crate) fn post_proxy_bind_recovery(
         self: &Arc<Self>,
         id: &str,
@@ -515,7 +863,6 @@ impl GeminiPanel {
 }
 
 impl GeminiPanel {
-    /// `POST /environments/:id/fingerprint/reset` (routes.mjs:6122-6168).
     pub(super) async fn fingerprint_reset(
         &self,
         req: &PanelRequest,
@@ -631,34 +978,51 @@ impl GeminiPanel {
     }
 }
 
-/// One held Gemini seat (`release()` on drop).
-pub struct SeatHold {
-    panel: Option<Arc<GeminiPanel>>,
+pub(super) struct PendingSeat {
     proxy_id: String,
+    ip: parking_lot::Mutex<Option<String>>,
+    subnet: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SeatHold {
+    pub(super) proxy_id: String,
+    claim: Option<(Arc<GeminiPanel>, Arc<PendingSeat>)>,
+    exclusive: bool,
+    used_ips: HashSet<String>,
 }
 
 impl SeatHold {
     fn none() -> Self {
-        Self {
-            panel: None,
-            proxy_id: String::new(),
+        Self::default()
+    }
+
+    pub(super) fn record_ip(&self, ip: Option<&str>) -> Result<(), PanelError> {
+        let (Some((panel, claim)), Some(ip)) = (&self.claim, ip) else {
+            return Ok(());
+        };
+        let ip = super::create::canonical_ip(ip);
+        let pending = panel.pending_seats.lock();
+        if self.exclusive
+            && (self.used_ips.contains(&ip)
+                || pending
+                    .iter()
+                    .any(|p| !Arc::ptr_eq(p, claim) && p.ip.lock().as_ref() == Some(&ip)))
+        {
+            return Err(PanelError::host("gemini_no_unique_proxy", 409));
         }
+        *claim.ip.lock() = Some(ip);
+        Ok(())
     }
 }
 
 impl Drop for SeatHold {
     fn drop(&mut self) {
-        let Some(p) = self.panel.take() else { return };
-        let mut pending = p.pending_seats.lock();
-        let left = pending
-            .get(&self.proxy_id)
-            .copied()
-            .unwrap_or(1)
-            .saturating_sub(1);
-        if left > 0 {
-            pending.insert(self.proxy_id.clone(), left);
-        } else {
-            pending.remove(&self.proxy_id);
+        if let Some((panel, claim)) = self.claim.take() {
+            panel
+                .pending_seats
+                .lock()
+                .retain(|p| !Arc::ptr_eq(p, &claim));
         }
     }
 }
@@ -699,6 +1063,7 @@ mod tests {
     impl HostApi for ProxyBindHost {
         async fn call(&self, op: &str, body: Value) -> Result<Value, PanelError> {
             match op {
+                "list" => Ok(json!({"environments":[]})),
                 "get" => Ok(json!({
                     "id": body["id"],
                     "proxy_id": "px-old",
@@ -806,7 +1171,6 @@ mod tests {
 
         let req = PanelRequest::new("PUT", "/api/panel/gemini/environments/env-bind-1/proxy")
             .with_body(r#"{"proxy_id":"px-new"}"#);
-        // proxy_route must return immediately without blocking on the gated `models` host call.
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             panel.proxy_route(&req, "env-bind-1"),
@@ -816,14 +1180,12 @@ mod tests {
         .expect("proxy_route ok");
         assert_eq!(answer.status, 200);
 
-        // Stale proxy fault is cleared via gemini_proxy_restored.
         assert!(
             model_results.lock().iter().any(|(id, v)| {
                 id == "env-bind-1" && v["error_code"] == "gemini_proxy_restored"
             })
         );
 
-        // Wait briefly for the spawned discovery task to reach the host `models` call, then release gate.
         tokio::task::yield_now().await;
         for _ in 0..20 {
             if models_called.load(Ordering::SeqCst) {
@@ -866,6 +1228,344 @@ mod tests {
     }
 
     #[test]
+    fn auto_skips_unsupported_endpoints_and_only_counts_gemini_seats() {
+        let pool = StubPool {
+            rows: vec![
+                json!({"id":"a","enabled":true,"status":"ok","host":"2001:db8::5","scheme":"socks5"}),
+                json!({"id":"b","enabled":true,"status":"ok","host":"relay.example.org","scheme":"socks5","bound_vm_ids":["claude","codex"]}),
+            ],
+        };
+        let pick = |n, limit| {
+            super::super::create::pick_auto_proxy(
+                &pool,
+                None,
+                false,
+                &HashMap::from([("b".into(), n)]),
+                &mut HashSet::new(),
+                limit,
+            )
+        };
+        assert_eq!(pick(1, 2).as_deref(), Some("b"));
+        assert_eq!(pick(2, 2), None);
+        assert_eq!(pick(0, 0).as_deref(), Some("b"));
+        assert_eq!(pick(1, 0), None);
+    }
+
+    #[derive(Default)]
+    struct SeatHost {
+        unavailable: Mutex<Option<bool>>,
+        active: AtomicBool,
+        creating: AtomicBool,
+        pause_list: AtomicBool,
+        slow_list: AtomicBool,
+        invalid_list: AtomicBool,
+        other_ip: AtomicBool,
+    }
+
+    impl ProxyPoolView for SeatHost {
+        fn proxies(&self, _: Option<&str>) -> Vec<Value> {
+            let state = *self.unavailable.lock();
+            if state == Some(true) {
+                return vec![];
+            }
+            vec![
+                json!({"id":"px-1", "enabled":state.is_none(), "status":"ok", "scheme":"socks5", "host":"relay.example.org", "port":1080}),
+            ]
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            (id == "px-1").then(|| json!({"url":"socks5://relay.example.org:1080"}))
+        }
+        fn bind_limit_gemini(&self) -> Option<f64> {
+            Some(1.0)
+        }
+    }
+
+    #[async_trait]
+    impl HostApi for SeatHost {
+        async fn call(&self, op: &str, body: Value) -> Result<Value, PanelError> {
+            match op {
+                "list" => {
+                    if self.slow_list.swap(false, Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    }
+                    if self.invalid_list.load(Ordering::SeqCst) {
+                        return Ok(json!({}));
+                    }
+                    let snapshot = if self.other_ip.load(Ordering::SeqCst) {
+                        json!({"environments":[{"id":"other","proxy_id":"px-other","auth_state":"authorized","computer_profile":{"egress":{"bound_ip":"2001:db8::7"}}}]})
+                    } else if self.active.load(Ordering::SeqCst) {
+                        json!({"environments":[{"id":"first","proxy_id":"px-1","auth_state":"authorized"}]})
+                    } else {
+                        json!({"environments":[]})
+                    };
+                    if self.pause_list.swap(false, Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(snapshot)
+                }
+                "create" => {
+                    assert_eq!(body["proxy_id"], "px-1");
+                    assert!(
+                        body["proxy_url"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("socks5h://"))
+                    );
+                    self.creating.store(true, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Err(PanelError::host("gemini_environment_conflict", 409))
+                }
+                _ => panic!("unexpected operation {op}"),
+            }
+        }
+    }
+
+    fn seat_panel() -> (Arc<GeminiPanel>, Arc<SeatHost>) {
+        let host = Arc::new(SeatHost::default());
+        let mut deps = GeminiPanelDeps::new(host.clone());
+        deps.proxy_pool = Some(host.clone());
+        (Arc::new(GeminiPanel::new(deps)), host)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_usage_tracks_holds_and_rejects_an_invalid_inventory() {
+        use vm2_panel::p7::GeminiInventory;
+        let (panel, host) = seat_panel();
+        let rows = [JsObject::new()
+            .with("id", "px-1")
+            .with("host", "relay.example")
+            .with("port", 1080.0)];
+        let page = [json!({"id":"px-1"})];
+        assert_eq!(
+            panel.proxy_usage(&rows, &page, 1).await.unwrap()["px-1"].used,
+            0
+        );
+        let hold = panel.claim_seat("px-1", None).await.unwrap();
+        let usage = panel.proxy_usage(&rows, &page, 1).await.unwrap();
+        assert_eq!(usage["px-1"].used, 1);
+        assert!(panel.claim_seat("px-1", None).await.is_err());
+        drop(hold);
+        assert_eq!(
+            panel.proxy_usage(&rows, &page, 1).await.unwrap()["px-1"].used,
+            0
+        );
+        host.invalid_list.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(
+            panel.proxy_usage(&rows, &page, 1).await.unwrap()["px-1"].used,
+            0
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(12)).await;
+        assert!(panel.proxy_usage(&rows, &page, 1).await.is_none());
+        host.invalid_list.store(false, Ordering::SeqCst);
+        host.active.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            panel.proxy_usage(&rows, &page, 1).await.unwrap()["px-1"].used,
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_one_proxy_inventory_only_spends_one_list_budget() {
+        let (panel, host) = seat_panel();
+        host.slow_list.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        for _ in 0..4 {
+            assert!(panel.proxy_inventory.counts().await.is_none());
+        }
+        assert!(
+            start.elapsed() <= Duration::from_millis(55),
+            "{:?}",
+            start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(panel.proxy_inventory.counts().await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_usage_reuses_background_lists_but_not_results_from_before_a_write() {
+        use vm2_panel::p7::GeminiInventory;
+        #[derive(Default)]
+        struct ChangingHost {
+            calls: std::sync::atomic::AtomicUsize,
+            active: AtomicBool,
+            pause: AtomicBool,
+        }
+        #[async_trait]
+        impl HostApi for ChangingHost {
+            async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+                if op == "list" {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    let active = self.active.load(Ordering::SeqCst);
+                    if self.pause.swap(false, Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                    return Ok(if active {
+                        json!({"environments":[{"id":"env","proxy_id":"px-1"}]})
+                    } else {
+                        json!({"environments":[]})
+                    });
+                }
+                self.active.store(
+                    matches!(op, "create" | "enable" | "authorize-rt"),
+                    Ordering::SeqCst,
+                );
+                Ok(json!({}))
+            }
+        }
+        let host = Arc::new(ChangingHost::default());
+        let panel = Arc::new(GeminiPanel::new(GeminiPanelDeps::new(host.clone())));
+        let rows = [JsObject::new()
+            .with("id", "px-1")
+            .with("host", "relay.example")
+            .with("port", 1080.0)];
+        let page = [json!({"id":"px-1"})];
+        let read = || panel.proxy_usage(&rows, &page, 1);
+        let bg = crate::background::Background {
+            panel: panel.clone(),
+        };
+        bg.startup_warm_once().await.unwrap();
+        assert_eq!(read().await.unwrap()["px-1"].used, 0);
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+        for (op, used) in [
+            ("create", 1),
+            ("proxy-bind", 0),
+            ("enable", 1),
+            ("disable", 0),
+            ("authorize-rt", 1),
+            ("delete", 0),
+        ] {
+            panel.deps.host.call(op, json!({"id":"env"})).await.unwrap();
+            assert_eq!(read().await.unwrap()["px-1"].used, used, "{op}");
+        }
+        host.pause.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let before = Instant::now();
+        assert_eq!(read().await.unwrap()["px-1"].used, 0);
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        tokio::task::yield_now().await;
+        assert!(!host.pause.load(Ordering::SeqCst));
+        panel.deps.host.call("create", json!({})).await.unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(read().await.unwrap()["px-1"].used, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_inventory_reports_host_busy_to_queued_creates_without_spending_a_seat() {
+        let (panel, host) = seat_panel();
+        host.slow_list.store(true, Ordering::SeqCst);
+        let mut first = Box::pin(panel.claim_seat("px-1", None));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let start = tokio::time::Instant::now();
+        let requests = [
+            r#"{"name":"auto","auto_allocate_proxy":true}"#,
+            r#"{"name":"manual","proxy_id":"px-1"}"#,
+        ]
+        .map(|body| PanelRequest::new("POST", "/api/panel/gemini/environments").with_body(body));
+        let replies =
+            futures_util::future::join_all((0..8).map(|i| panel.handle(&requests[i % 2]))).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        let statuses: Vec<_> = replies.iter().map(|r| r.as_ref().unwrap().status).collect();
+        assert_eq!(statuses, [503; 8]);
+        for answer in replies {
+            let error = &answer.unwrap().body.unwrap()["error"];
+            assert_eq!(error["code"], "gemini_host_busy");
+            assert!(error["message"].as_str().unwrap().contains("稍后重试"));
+        }
+        assert!(!host.creating.load(Ordering::SeqCst));
+        let held = first.await.unwrap();
+        assert!(
+            matches!(panel.claim_seat("px-1", None).await, Err(e) if e.code() == "gemini_proxy_seat_taken")
+        );
+        drop(held);
+        assert!(panel.claim_seat("px-1", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_ip_discovered_after_selection_is_a_conflict_and_releases_the_seat() {
+        let (panel, host) = seat_panel();
+        host.other_ip.store(true, Ordering::SeqCst);
+        let req = PanelRequest::new("POST", "/api/panel/gemini/environments").with_body(
+            r#"{"name":"test","auto_allocate_proxy":true,"egress_ip":"2001:0DB8:0:0:0:0:0:7"}"#,
+        );
+        let answer = panel.handle(&req).await.unwrap();
+        assert_eq!(answer.status, 409);
+        assert_eq!(
+            answer.body.unwrap()["error"]["code"],
+            "gemini_no_unique_proxy"
+        );
+        assert!(!host.creating.load(Ordering::SeqCst));
+        assert!(panel.claim_seat("px-1", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn unreadable_inventory_never_counts_as_an_empty_pool() {
+        let (panel, host) = seat_panel();
+        host.invalid_list.store(true, Ordering::SeqCst);
+        for body in [
+            r#"{"name":"test","auto_allocate_proxy":true}"#,
+            r#"{"name":"test","proxy_id":"px-1"}"#,
+        ] {
+            let req = PanelRequest::new("POST", "/api/panel/gemini/environments").with_body(body);
+            assert!(
+                matches!(panel.create_environment(&req).await, Err(e) if e.code() == crate::error::PROTOCOL_ERROR)
+            );
+        }
+        assert!(!host.creating.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn auto_create_failure_and_cancellation_release_the_last_seat() {
+        let (panel, host) = seat_panel();
+        let req = PanelRequest::new("POST", "/api/panel/gemini/environments")
+            .with_body(r#"{"name":"test","auto_allocate_proxy":true}"#);
+        for cancel in [false, true] {
+            host.creating.store(false, Ordering::SeqCst);
+            let mut create = Box::pin(panel.create_environment(&req));
+            assert!(futures_util::poll!(&mut create).is_pending());
+            assert!(host.creating.load(Ordering::SeqCst));
+            assert!(panel.claim_seat("px-1", None).await.is_err());
+            if cancel {
+                drop(create);
+            } else {
+                assert!(create.await.is_err());
+            }
+            assert!(panel.claim_seat("px-1", None).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_list_cannot_reclaim_a_committed_seat() {
+        let (panel, host) = seat_panel();
+        let hold = panel.claim_seat("px-1", None).await.unwrap();
+        host.pause_list.store(true, Ordering::SeqCst);
+        let mut second = Box::pin(panel.claim_seat("px-1", None));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        host.active.store(true, Ordering::SeqCst);
+        drop(hold);
+        assert!(matches!(second.await, Err(e) if e.code() == "gemini_proxy_seat_taken"));
+    }
+
+    #[tokio::test]
+    async fn disabled_or_deleted_during_claim_never_reaches_host_create() {
+        for deleted in [false, true] {
+            let (panel, host) = seat_panel();
+            let req = PanelRequest::new("POST", "/api/panel/gemini/environments")
+                .with_body(r#"{"name":"test","proxy_id":"px-1"}"#);
+            host.pause_list.store(true, Ordering::SeqCst);
+            let mut create = Box::pin(panel.create_environment(&req));
+            assert!(futures_util::poll!(&mut create).is_pending());
+            *host.unavailable.lock() = Some(deleted);
+            assert!(matches!(create.await, Err(e) if e.code() == "gemini_proxy_unavailable"));
+            assert!(!host.creating.load(Ordering::SeqCst));
+            *host.unavailable.lock() = None;
+            assert!(panel.claim_seat("px-1", None).await.is_ok());
+        }
+    }
+
+    #[test]
     fn auto_proxy_reuses_an_occupied_exit_until_the_configured_limit() {
         let pool = StubPool {
             rows: vec![json!({"id":"px-1", "enabled":true, "status":"ok", "geo_ip":"192.0.2.1"})],
@@ -875,8 +1575,8 @@ mod tests {
                 &pool,
                 None,
                 false,
-                &[("px-1".into(), used)],
-                &["192.0.2.1".into()],
+                &HashMap::from([("px-1".into(), used)]),
+                &mut HashSet::from(["192.0.2.1".into()]),
                 limit,
             )
         };
@@ -900,19 +1600,15 @@ mod tests {
             json!({"id": "env-dis", "proxy_id": "px-a2", "auth_state": "disabled"}),
             json!({"id": "env-2", "proxy_id": "px-b1", "auth_state": "authorized"}),
         ];
-        // Different proxy in same /24 conflicts with env-1 (env-dis is ignored)
         assert_eq!(
             active_slash24_holders(&envs, &pool, "px-a2", None),
             vec!["env-1"]
         );
-        // Rebinding env-1 itself to another proxy in its own /24 is allowed
         assert!(active_slash24_holders(&envs, &pool, "px-a2", Some("env-1")).is_empty());
-        // Different /24 has no conflict with env-1, only with env-2
         assert_eq!(
             active_slash24_holders(&envs, &pool, "px-b1", Some("env-1")),
             vec!["env-2"]
         );
-        // Hostname-only proxy without resolved IP does not false-positive
         assert!(active_slash24_holders(&envs, &pool, "px-dom", None).is_empty());
     }
 }

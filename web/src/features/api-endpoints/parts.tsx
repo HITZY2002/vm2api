@@ -1,4 +1,12 @@
-import { type ReactNode, useEffect, useState } from 'react'
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
+import type { VmProxySnap } from '@/types/panel-vm'
 import { ChevronDown, CircleAlert, Copy, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
@@ -16,7 +24,10 @@ import {
 } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { KeyPlatformIcon } from '@/features/keys/key-icons'
+import type { ProxyAction, ProxyChoice } from '@/features/proxies/proxy-choices'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import {
+  channelProxyChoices,
   clockText,
   CUSTOM,
   DIRECT,
@@ -24,7 +35,6 @@ import {
   type Protocol,
   PROTOCOLS,
   proxyValue,
-  type selectableProxies,
   type Status,
   type Tone,
 } from './channel-model'
@@ -122,7 +132,6 @@ export function FieldError({
   )
 }
 
-/** 标签、控件、说明或错误。控件的 id 用 `id`，说明的 id 是 `${id}-note`。 */
 export function Field({
   id,
   label,
@@ -226,49 +235,61 @@ export function Picker({
   )
 }
 
-/** 选代理。当前绑的那个即使删了、停了也列出来，说清楚它现在的情况。 */
+type ChannelPool = {
+  choices: ProxyChoice[]
+  status: 'pending' | 'error' | 'success'
+}
+const PoolContext = createContext<ChannelPool>({
+  choices: [],
+  status: 'pending',
+})
+
+export function ChannelProxyProvider({
+  proxies,
+  status,
+  children,
+}: {
+  proxies?: VmProxySnap[]
+  status: ChannelPool['status']
+  children: ReactNode
+}) {
+  const value = useMemo(
+    () => ({ choices: channelProxyChoices(proxies), status }),
+    [proxies, status]
+  )
+  return <PoolContext value={value}>{children}</PoolContext>
+}
+
 export function ProxyPicker({
   current,
-  proxies,
-  short,
+  label = '走哪个代理',
   onChange,
   ...props
 }: {
   current: KeyProxy
-  proxies: ReturnType<typeof selectableProxies>
-  /** 行内只写名称，不写地址。 */
-  short?: boolean
   onChange: (proxyId: string) => void
   id?: string
   label?: string
   disabled?: boolean
   className?: string
 }) {
-  const options = [
-    { value: DIRECT, label: short ? '直连' : '直连（不走代理）' },
-    ...proxies.map((p) => ({
-      value: p.id,
-      label: `${short ? p.short : p.full}${p.dead ? '（上次探测没通）' : ''}`,
-    })),
-  ]
+  const { choices, status } = useContext(PoolContext)
+  const actions: ProxyAction[] = [{ id: DIRECT, label: '直连' }]
   const value = proxyValue(current)
-  if (!options.some((o) => o.value === value))
-    options.splice(1, 0, {
-      value,
-      label:
-        current.kind === 'custom'
-          ? '自定义代理地址'
-          : current.kind === 'gone'
-            ? '已删除的代理'
-            : current.kind === 'off'
-              ? `${current.label}（已停用）`
-              : '正在读取代理…',
-    })
+  if (current.kind === 'custom')
+    actions.push({ id: CUSTOM, label: '自定义地址' })
+  if (current.kind === 'gone')
+    actions.push({ id: value, label: '已删除的代理', reason: '请重新选择' })
+  if (current.kind === 'off' && !choices.some((p) => p.id === value))
+    actions.push({ id: value, label: current.label, reason: '已停用' })
   return (
-    <Picker
+    <ProxySelect
+      label={label}
       value={value}
-      invalid={current.kind === 'gone' || current.kind === 'off'}
-      options={options}
+      currentId={value}
+      choices={choices}
+      actions={actions}
+      status={status}
       onChange={(next) => {
         if (next !== value && next !== CUSTOM)
           onChange(next === DIRECT ? '' : next)
@@ -295,7 +316,6 @@ function RawText({ text }: { text: string }) {
   )
 }
 
-/** 引导里的失败说明：原因、下一步、原始返回。 */
 export function FailureNote({
   failure,
   host,
@@ -348,7 +368,6 @@ export function FailureNote({
   )
 }
 
-/** 各客户端的配置，一键复制。 */
 export function ClientConfigBox(props: {
   protocol: Protocol
   gateway: string

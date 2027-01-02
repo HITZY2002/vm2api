@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useIsMobile } from '@/hooks/use-mobile'
-import type { GeminiSeats } from '../import/gemini-operations'
+import { type GeminiSeats, geminiSeatsOf } from '../import/gemini-operations'
 import { proxyTakesGemini } from './proxy-gemini-seats'
 import {
   type ProxyHover,
@@ -22,7 +22,8 @@ import {
   type ProxyFilter,
   proxyBindLimit,
   proxyBindable,
-  proxyBoundIds,
+  vmFreeSeats,
+  vmUsedSeats,
   proxyHealthKey,
   proxyIsLocal,
   proxyLabel,
@@ -30,21 +31,13 @@ import {
 import { PROXY_HEALTH_SOLID } from './proxy-tone'
 import { VmChip } from './vm-chip'
 
-/** 一个点的边长与间距（px）。点阵靠这两个数对齐，不随容器缩放。 */
 const DOT = 7
 const GAP = 3
-/** 一列最多几个点；上限更高的代理折成相邻的几列，紧挨着画。 */
 const MAX_ROWS = 10
 
-/**
- * 槽位绑定点阵：每个点是一个可绑槽位，实心 = 已绑（按代理健康着色），空心 = 可绑空位，
- * 淡点 = 失效 / 禁用代理上用不了的位。一条代理一列，按地区成簇。
- *
- * 一眼回答「哪个地区还能塞、塞在哪条上」：簇名旁是该地区空位数，点簇名即筛到该地区；
- * 列和表格行双向联动（悬停同亮，点列滚到那一行）。
- */
 export function ProxyOverview({
   gemini,
+  onRetryGemini,
   proxies,
   vms,
   ownerOf,
@@ -63,27 +56,24 @@ export function ProxyOverview({
   onVmDragChange,
   canBind = true,
 }: {
-  /** 已排序的全集（不受筛选影响，保证图形稳定）。 */
   proxies: VmProxySnap[]
   vms: Vm[]
   ownerOf: Map<string, VmProxySnap>
   poolLimit: number
   gemini?: GeminiSeats | null
+  onRetryGemini?: () => void
   slotsUsed: number
   slotsCap: number
   probeMin: number
   filter: ProxyFilter
   onFilter: (next: ProxyFilter) => void
-  /** 地区顺序与名称，和地区栏同一份。 */
   regions: RegionGroup[]
   region: ProxyRegionFilter
   onRegion: (next: ProxyRegionFilter) => void
   hover: ProxyHover
-  /** 只用来调暗「不在当前筛选里」的列；地区、搜索的命中由调用方算。 */
   visible: (prx: VmProxySnap) => boolean
   onLocate: (id: string) => void
   onVmDragChange: (vmId: string) => void
-  /** 无绑定权限时待接代理只展示，不能拖。 */
   canBind?: boolean
 }) {
   const isMobile = useIsMobile()
@@ -123,12 +113,10 @@ export function ProxyOverview({
           country: g.country,
           label: g.label,
           proxies: list,
-          // 与地区栏同一个数：按当前槽位绑定 / 健康 / 搜索筛选算，不是整池空位。
           free: g.free,
         }
       })
   }, [proxies, regions])
-  // 行数按 SOCKS5 的上限定：本地代理上限常常大很多，让它多占几列，而不是把整张图拉高。
   const rows = useMemo(() => {
     const socks = proxies.filter((p) => !proxyIsLocal(p))
     const src = socks.length ? socks : proxies
@@ -138,10 +126,33 @@ export function ProxyOverview({
     )
     return Math.min(MAX_ROWS, max)
   }, [proxies, poolLimit])
-  const loose = vms.filter((v) => !ownerOf.has(v.id))
-  const stranded = loose.filter((v) => v.has_token).length
-  // 页头是整池读数，不受筛选影响。
-  const freeSeats = proxies.reduce((n, p) => n + freeOf(p, poolLimit), 0)
+  const loose = useMemo(
+    () => vms.filter((v) => !ownerOf.has(v.id)),
+    [vms, ownerOf]
+  )
+  const stranded = useMemo(
+    () => loose.filter((v) => v.has_token).length,
+    [loose]
+  )
+  const freeSeats = useMemo(
+    () => proxies.reduce((n, p) => n + vmFreeSeats(p, poolLimit), 0),
+    [proxies, poolLimit]
+  )
+  const geminiSummary = useMemo(() => {
+    if (gemini === undefined) return null
+    let used = 0
+    let cap = 0
+    let unknown = false
+    for (const p of proxies) {
+      const usage = geminiSeatsOf(p, gemini)
+      if (!usage) continue
+      const supported = proxyTakesGemini(p)
+      if (supported) cap += usage.limit
+      if (usage.used !== null) used += usage.used
+      else if (supported) unknown = true
+    }
+    return gemini || cap || used ? { used: unknown ? null : used, cap } : null
+  }, [gemini, proxies])
 
   return (
     <section
@@ -162,19 +173,31 @@ export function ProxyOverview({
               / {slotsCap || '—'} 已绑
             </span>
           </h3>
-          {gemini && (
+          {geminiSummary && (
             <div className='flex items-baseline gap-2 text-sm font-semibold'>
               Gemini 独立名额
               <span className='text-xs font-normal text-muted-foreground tabular-nums'>
-                <b className='text-base text-foreground'>
-                  {proxies.reduce(
-                    (n, p) => n + (gemini.use.get(p.id || '')?.length ?? 0),
-                    0
-                  )}
-                </b>{' '}
-                / {proxies.filter(proxyTakesGemini).length * gemini.limit} 已绑
+                {geminiSummary.used === null ? (
+                  '名额未知'
+                ) : (
+                  <>
+                    <b className='text-base text-foreground'>
+                      {geminiSummary.used}
+                    </b>{' '}
+                    / {geminiSummary.cap} 已绑
+                  </>
+                )}
               </span>
             </div>
+          )}
+          {onRetryGemini && (
+            <button
+              type='button'
+              className='min-h-11 text-xs font-medium text-primary hover:underline'
+              onClick={onRetryGemini}
+            >
+              重新读取
+            </button>
           )}
           {isMobile && (
             <button
@@ -366,11 +389,6 @@ export function ProxyOverview({
   )
 }
 
-function freeOf(prx: VmProxySnap, poolLimit: number): number {
-  if (!proxyBindable(prx)) return 0
-  return Math.max(0, proxyBindLimit(prx, poolLimit) - proxyBoundIds(prx).length)
-}
-
 function Figure({
   label,
   value,
@@ -395,11 +413,7 @@ function Figure({
   )
 }
 
-/**
- * 一条代理的点列。自底向上填：底部先满，和「水位」的直觉一致。
- * 上限超过 `rows` 时从左到右折成几列，列间距比代理之间更紧，读起来仍是一条。
- */
-function ProxyDots({
+const ProxyDots = memo(function ProxyDots({
   proxy,
   limit,
   rows,
@@ -416,23 +430,24 @@ function ProxyDots({
 }) {
   const id = proxy.id || ''
   const lit = useProxyHovered(hover, id)
-  const used = proxyBoundIds(proxy).length
+  const used = vmUsedSeats(proxy)
   const bindable = proxyBindable(proxy)
   const color = PROXY_HEALTH_SOLID[proxyHealthKey(proxy)]
   const cols = Math.max(1, Math.ceil(limit / rows))
   const cells: ('bound' | 'free' | 'void' | 'pad')[] = []
-  // CSS grid 按列从上往下排，所以每列先排顶部的位。
   for (let c = 0; c < cols; c++) {
     for (let r = 0; r < rows; r++) {
       const seat = c * rows + (rows - 1 - r)
       cells.push(
         seat >= limit
           ? 'pad'
-          : seat < used
-            ? 'bound'
-            : bindable
-              ? 'free'
-              : 'void'
+          : used === null
+            ? 'void'
+            : seat < used
+              ? 'bound'
+              : bindable
+                ? 'free'
+                : 'void'
       )
     }
   }
@@ -445,7 +460,6 @@ function ProxyDots({
       onMouseLeave={() => hover.set('')}
       onClick={() => onLocate(id)}
       className={cn(
-        // 一列只有十几像素宽，手机上只看不点；要找某条代理用下面的地区和搜索。
         'grid grid-flow-col rounded-[3px] p-[2px] outline-offset-1 transition-opacity duration-200 max-md:pointer-events-none max-md:min-h-0',
         lit && 'outline-2 outline-primary',
         dim && !lit && 'opacity-20'
@@ -469,9 +483,8 @@ function ProxyDots({
       ))}
     </button>
   )
-}
+})
 
-/** 悬停读数：一行文字代替几百个 tooltip。 */
 function SeatReadout({
   hover,
   byId,
@@ -481,7 +494,6 @@ function SeatReadout({
   hover: ProxyHover
   byId: Map<string, VmProxySnap>
   poolLimit: number
-  /** 没有悬停时显示的说明。 */
   idle: string
 }) {
   const id = useProxyHoverId(hover)
@@ -499,7 +511,7 @@ function SeatReadout({
             {proxyLabel(p)}
           </span>
           <span className='shrink-0 tabular-nums'>
-            {proxyBoundIds(p).length}/{proxyBindLimit(p, poolLimit)}
+            {vmUsedSeats(p) ?? '名额未知'}/{proxyBindLimit(p, poolLimit)}
           </span>
           <span className='shrink-0'>
             {PROXY_HEALTH_LABEL[proxyHealthKey(p)]}

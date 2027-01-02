@@ -1939,6 +1939,9 @@ fn ensure_slot_code(
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
         provider: provider.to_owned(),
+        preferred_seq: vm2_slot::slot_code::display_slot_number(vm_id, provider)
+            .filter(|(_, seq)| *seq < i32::MAX)
+            .map(|(_, seq)| f64::from(seq)),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -2067,6 +2070,15 @@ impl PoolProxies {
             ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true))
         })
         .unwrap_or(false)
+    }
+
+    pub(super) fn auto_import_proxy_row(&self) -> Option<JsObject> {
+        let svc = self.0.clone();
+        block(async move {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool.pool.import_candidate().cloned()
+        })
+        .flatten()
     }
 }
 
@@ -5395,6 +5407,210 @@ impl SlotCredRuntime for P6Runtime {
         }
         Ok(res)
     }
+
+    fn resolve_import_proxy_by_id(
+        &self,
+        proxy_id: Option<&str>,
+    ) -> Result<vm2_panel::handlers::slots::credw::port::ResolvedImportProxy, ProxyRefusal> {
+        use vm2_panel::handlers::slots::credw::port::ResolvedImportProxy;
+        let ipv6 = self.proxies_view.ipv6_enabled();
+        let pid = proxy_id.map(str::trim).filter(|s| !s.is_empty());
+        let (pid, row) = match pid {
+            Some(id) => {
+                let Some(row) = self.proxies_view.row(id) else {
+                    return Err(ProxyRefusal {
+                        status: 404,
+                        message: format!("未找到代理 {id}"),
+                        reason: Some("proxy_not_found".into()),
+                    });
+                };
+                (id.to_owned(), row)
+            }
+            None => match self.proxies_view.auto_import_proxy_row() {
+                Some(row) => {
+                    let id = row
+                        .get("id")
+                        .and_then(JsValue::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    (id, row)
+                }
+                None if self.crs_mock => {
+                    return Ok(ResolvedImportProxy {
+                        proxy_id: None,
+                        proxy_url: String::new(),
+                        proxy_hint: Some("local".into()),
+                    });
+                }
+                None => {
+                    return Err(ProxyRefusal {
+                        status: 409,
+                        message: "没有可用的外部代理，账号导入不会自动直连。请添加可用代理、释放名额或手动选择出口。"
+                            .into(),
+                        reason: Some("proxy_required".into()),
+                    });
+                }
+            },
+        };
+        let rv = JsValue::Object(row.clone());
+        if let Some(reason) = vm2_slot::socks::proxy_blocked_reason(Some(&rv), ipv6) {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: format!("所选代理不可用 ({reason})"),
+                reason: Some(reason.to_owned()),
+            });
+        }
+        let is_local = vm2_slot::naming::is_local_egress_proxy(Some(&rv));
+        let unavailable = if is_local {
+            row.get("enabled") == Some(&JsValue::Bool(false))
+        } else {
+            !row.get("enabled").is_some_and(JsValue::truthy)
+                || matches!(
+                    row.get("status").map(JsValue::to_js_string).as_deref(),
+                    Some("dead" | "fail")
+                )
+        };
+        if unavailable {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: "所选代理已禁用或不可用，请更换健康的代理".into(),
+                reason: Some("proxy_unavailable".into()),
+            });
+        }
+        let label = row
+            .get("label")
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host = row
+            .get("host")
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let port = row
+            .get("port")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        let endpoint = match (host, port) {
+            (Some(h), Some(p)) => Some(format!("{h}:{p}")),
+            (Some(h), None) => Some(h.to_owned()),
+            _ => None,
+        };
+        let hint = match (label, endpoint) {
+            (Some(l), Some(e)) => Some(format!("{l} · {e}")),
+            (Some(l), None) => Some(l.to_owned()),
+            (None, Some(e)) => Some(e),
+            (None, None) => Some(if is_local {
+                "local".into()
+            } else {
+                pid.clone()
+            }),
+        };
+        if is_local {
+            return Ok(ResolvedImportProxy {
+                proxy_id: (!pid.is_empty()).then_some(pid),
+                proxy_url: String::new(),
+                proxy_hint: hint,
+            });
+        }
+        let with_auth = vm2_slot::exit_control::with_auth(&row);
+        let url = with_auth
+            .get("url")
+            .map(JsValue::to_js_string)
+            .unwrap_or_default();
+        let bound = vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(with_auth)), ipv6)
+            .unwrap_or(url);
+        if bound.trim().is_empty() {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: "所选代理缺少有效的出口地址".into(),
+                reason: Some("proxy_unavailable".into()),
+            });
+        }
+        Ok(ResolvedImportProxy {
+            proxy_id: (!pid.is_empty()).then_some(pid),
+            proxy_url: bound,
+            proxy_hint: hint,
+        })
+    }
+
+    async fn draft_exchange_claude(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+        _flavor: &str,
+    ) -> Result<Grant, HelperError> {
+        let raw = code.trim();
+        if raw.is_empty() {
+            return Err(HelperError::new(
+                "code_required",
+                "请粘贴授权码，或直接粘贴一年期 sk-ant-oat01-…",
+            ));
+        }
+        if vm2_oauth::setup_token::looks_like_official_setup_token(raw) {
+            let oauth = vm2_oauth::setup_token::official_setup_token_to_oauth(raw, None, now_ms())
+                .map_err(|e| HelperError::new(&e.code, &e.message))?;
+            return Ok(Grant {
+                oauth,
+                on_controller: true,
+                attempt: None,
+            });
+        }
+        let he = |e: vm2_oauth::mode::CodedError| HelperError::new(&e.code, &e.message);
+        let (session, input) = AUTH_SESSIONS
+            .begin_exchange(
+                session_id,
+                raw,
+                Some(draft_scope_id),
+                Some(draft_scope_id),
+                now_ms(),
+            )
+            .map_err(he)?;
+        let payload = vm2_oauth::oauth_auth::exchange_code_payload(
+            &input.code,
+            &input.code_verifier,
+            &input.state,
+            Some(&input.redirect_uri),
+            input.runtime_mode,
+            vm2_oauth::contract::OAUTH_REQUEST_TIMEOUT_MS,
+        );
+        let runner = vm2_oauth::oauth_auth::OauthAuthRunner {
+            controller_bin: vm2_oauth::oauth_auth::resolve_oauth_auth_bin(self.project_root()),
+            guest: None,
+            telemetry: Arc::new(vm2_oauth::worker::NoTelemetry),
+        };
+        let ctx = vm2_oauth::oauth_auth::AuthContext::Controller {
+            proxy_url: proxy_url.to_owned(),
+        };
+        let (token, _) = runner.run(&ctx, &payload).await.map_err(he)?;
+        AUTH_SESSIONS.finish(session_id);
+        let oauth = vm2_oauth::auth_url::link_credential_from_token(
+            &token,
+            session.flavor,
+            &session.scope,
+            now_ms(),
+        );
+        Ok(Grant {
+            oauth,
+            on_controller: true,
+            attempt: None,
+        })
+    }
+
+    async fn draft_exchange_codex(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred
+            .draft_exchange_codex(draft_scope_id, session_id, code, proxy_url)
+            .await
+    }
 }
 
 /// `writeSlotSeedFiles(projectRoot, vm, null, { routing, existingSettings?, replaceEnv? })`
@@ -5779,6 +5995,133 @@ mod slot_release_tests {
 
     /// Round 5 P2 ①: a failed `mark_inactive` queues the release; once PG is back the retry
     /// gives the row back and the queue is empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pg_display_slot_concurrent_create_collision_and_reuse() {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("slot_number_{}", uuid::Uuid::new_v4().simple());
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 4).unwrap();
+        let c = pool.get().await.unwrap();
+        c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let create = |id: &'static str| {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                super::ensure_slot_code(
+                    &store,
+                    id,
+                    "openai",
+                    None,
+                    None,
+                    Some("2026-12-21T00:00:00Z"),
+                )
+                .unwrap()
+            })
+        };
+        let (a, b, other) = tokio::join!(create("vm-01"), create("vm-codex-01"), create("vm-70"));
+        let (a, b, other) = (a.unwrap(), b.unwrap(), other.unwrap());
+        assert_ne!(a.slot_code, b.slot_code);
+        assert!(a.slot_code == "vm-c-01" || b.slot_code == "vm-c-01");
+        assert_eq!(other.slot_code, "vm-c-70");
+        c.batch_execute("UPDATE slot_identities SET active=0, email='previous@example.invalid', display_name='previous' WHERE slot_id='vm-70'").await.unwrap();
+        let reused = create("vm-70").await.unwrap();
+        assert_eq!(reused.slot_code, other.slot_code);
+        assert_eq!((reused.email, reused.display_name), (None, None));
+        assert_eq!(
+            store
+                .slot_identities()
+                .list(None, false)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        use crate::cp_wire::panelwb::{lifecycle_rows, with_name_search};
+        use serde_json::json;
+        use vm2_store::repos::credential_lifecycles::LifecycleScope;
+        c.batch_execute("INSERT INTO slot_identities(slot_id,raw_id,provider,slot_code,slot_seq,created_at,updated_at) VALUES
+          ('vm-19','vm-19','anthropic','vm-a-07',7,'2026-12-20','2026-12-20');
+          UPDATE slot_identities SET provider='anthropic',slot_code='vm-a-19',slot_seq=19 WHERE slot_id='vm-70';
+          INSERT INTO vms (id,vm_json,created_at,owner_user_id) VALUES ('vm-19','{}','2026-12-21T00:00:00Z','b'),('vm-70','{}','2026-12-21T00:00:00Z','a');
+          INSERT INTO usage_logs(id,request_id,created_at,vm_id,user_id) VALUES ('u','r','2026-12-22T12:00:00Z','vm-70','a'),('old','r2','2026-12-20T12:00:00Z','vm-19','a');
+          INSERT INTO credential_lifecycles(lifecycle_id,credential_key,provider,slot_id,slot_code,loaded_at,created_at,updated_at,owner_user_id,status) VALUES
+          ('one','k1','anthropic','vm-70','vm-a-19','2026-12-22','2026-12-22','2026-12-22','a','active'),
+          ('two','k2','anthropic','vm-19','vm-a-07','2026-12-22','2026-12-22','2026-12-22','b','active'),
+          ('previous','k3','anthropic','vm-19','vm-a-07','2026-12-19','2026-12-19','2026-12-20','b','deleted');
+          INSERT INTO credential_lifecycle_events(event_id,lifecycle_id,provider,slot_id,slot_code,event_type,created_at,owner_user_id)
+          SELECT lifecycle_id,lifecycle_id,provider,slot_id,slot_code,'loaded',loaded_at,owner_user_id FROM credential_lifecycles").await.unwrap();
+        let f = with_name_search(&store, &json!({"q":"vm-a-19"})).await;
+        let repo = store.credential_lifecycles();
+        let admin = LifecycleScope::Operator(None);
+        assert_eq!(repo.list(&f, &admin).await.unwrap().1, 2);
+        for (owner, id, code) in [("a", "vm-70", "vm-a-70"), ("b", "vm-19", "vm-a-19")] {
+            let scope = LifecycleScope::Tenant {
+                owner: owner.into(),
+                vm_ids: vec![id.into()],
+                gemini_env_ids: vec![],
+            };
+            let (rows, n) = repo.list(&f, &scope).await.unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(rows[0].slot_id, id);
+            let (events, n, _) = repo.query_events(&f, &scope).await.unwrap();
+            assert_eq!(n, 1);
+            let view = lifecycle_rows(&store, vec![json!(events[0])], false).await;
+            assert_eq!(view[0]["display_slot_code"], code);
+            let view = lifecycle_rows(&store, vec![json!(rows[0])], true).await;
+            assert_eq!(view[0]["display_slot_code"], code);
+        }
+        let deps = vm2_panel::usage::UsageDeps::new(store.clone());
+        let opts = vm2_panel::handlers::usage_logs::filter_options_data(&deps, Some("a"))
+            .await
+            .unwrap();
+        assert_eq!(opts["vms"].as_array().unwrap().len(), 1);
+        assert_eq!(opts["vms"][0]["displayCode"], "vm-a-70");
+        let now = vm2_store::jscompat_local::parse_date_ms("2026-12-23T00:00:00Z").unwrap();
+        use vm2_panel::handlers::statistics::{leaderboard_data, statistics_data};
+        let stats = statistics_data(&deps, "7days", "vm", "UTC", None, now)
+            .await
+            .unwrap();
+        let leaders = leaderboard_data(&deps, "7days", "vm", 100, "UTC", None, now)
+            .await
+            .unwrap();
+        for list in [&stats["series"], &leaders["entries"]] {
+            let list = list.as_array().unwrap();
+            let current = list.iter().find(|r| r["id"] == "vm-70").unwrap();
+            assert_eq!(current["name"], "vm-a-70");
+            assert_eq!(current["vm_code"], "vm-a-19");
+            let old = list.iter().find(|r| r["id"] == "vm-19").unwrap();
+            assert_eq!(old["name"], "vm-19");
+            assert!(old["vm_code"].is_null());
+        }
+        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn a_failed_release_is_retried_until_pg_is_back() {
         let q = PendingSlotReleases::new();

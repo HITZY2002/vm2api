@@ -1,10 +1,22 @@
-/** 规格页：手动填写的自定义规格与自有真机库（/api/panel/computer-specs、/computer-databases）。 */
-
 export type CustomSpecOs = 'macos' | 'linux' | 'windows'
 
-/** 建槽时的规格来源；不传即 builtin，与旧行为一致。 */
 export type ComputerSource =
-  'builtin' | 'user_db' | 'merged_prefer_user' | 'custom_spec'
+  'synthetic' | 'user_db' | 'merged_prefer_user' | 'custom_spec' | 'builtin'
+
+/** `kin-computer capabilities` 返回的内置备份库能力与各系统条目计数。 */
+export type ComputerCapabilities = {
+  schema_version: number
+  builtin_backup_enabled: boolean
+  builtin_counts: {
+    linux: number
+    macos: number
+    macos_arm64: number
+    macos_x64: number
+    windows: number
+  }
+  supported_os?: string[]
+  algorithms?: string[]
+}
 
 export type CustomSpecHardware = Record<string, string | number>
 
@@ -14,7 +26,6 @@ export type CustomSpecPreset = {
   timezone?: string
 }
 
-/** 全员共享的自定义规格（无按账号隔离；created_by / updated_by 仅作审计）。 */
 export type CustomSpec = {
   id: string
   name: string
@@ -36,9 +47,15 @@ export type CustomSpecInput = {
   mac_oui?: string
 }
 
-export type ComputerDatabaseKind = 'macos' | 'pc'
+export type ComputerDatabaseKind = 'linux' | 'windows' | 'macos' | 'pc'
 
-/** 共享真机数据库里的一条模板（只有摘要，不含模板内容）。 */
+export type ComputerDatabaseDistribution = {
+  linux?: number
+  windows?: number
+  macos: number
+  pc: number
+}
+
 export type SharedDatabaseItem = {
   id: string
   kind: ComputerDatabaseKind
@@ -46,14 +63,14 @@ export type SharedDatabaseItem = {
   added_at: string
 }
 
-/** 系统唯一的共享真机数据库（`GET /api/panel/computer-databases`）。 */
 export type SharedDatabase = {
   id: string
   name: string
   entries: number
   limit: number
   kinds: ComputerDatabaseKind[]
-  distribution: { macos: number; pc: number }
+  distribution: ComputerDatabaseDistribution
+  capabilities?: ComputerCapabilities
   stripped_fields: Record<string, number>
   updated_at: string | null
   updated_by: string | null
@@ -62,13 +79,12 @@ export type SharedDatabase = {
 
 export type DatabaseImportMode = 'append' | 'replace'
 
-/** 「校验并预览」的干跑结果（导入时另带 mode / added / duplicates / replaced），不含模板内容。 */
 export type ComputerDatabaseReport = {
   valid: boolean
   total: number
   entries: number
   kinds: ComputerDatabaseKind[]
-  distribution: { macos: number; pc: number }
+  distribution: ComputerDatabaseDistribution
   stripped_fields: Record<string, number>
   ignored_fields: Record<string, number>
   warnings: string[]
@@ -84,7 +100,6 @@ export type StrippedReport = {
   ignored_fields: Record<string, number>
 }
 
-/** create-options 里可选的来源摘要。 */
 export type CreateOptionSpec = Pick<CustomSpec, 'id' | 'name' | 'os'>
 export type CreateOptionDatabase = Pick<
   SharedDatabase,

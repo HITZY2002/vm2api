@@ -27,7 +27,6 @@ function readInitialOpen(defaultOpen?: boolean): boolean {
   }
 }
 
-/** 走 :root 的 --status-* 设计 token，不自造颜色（quality-guidelines）。 */
 function toneStyle(id: string): React.CSSProperties {
   const tone = ERROR_CLASS_TONE[id] || 'bad'
   return {
@@ -127,7 +126,6 @@ function IngressHitsTable({ hits }: { hits: IngressHit[] }) {
                 key={`${maskPresentedKey(hit.api_key_presented)}-${hit.ip}-${i}`}
                 className='h-9 border-b border-border/40 last:border-b-0'
               >
-                {/* 明文不可回显：只渲染掩码结果，不设 title、不提供复制。 */}
                 <td className='max-w-[220px] truncate px-3 font-mono'>
                   {maskPresentedKey(hit.api_key_presented)}
                 </td>
@@ -154,10 +152,6 @@ function IngressHitsTable({ hits }: { hits: IngressHit[] }) {
   )
 }
 
-/**
- * 错误码明细。屏蔽的类整行隐掉，除非正在下钻它 ——
- * 「点已屏蔽的 chip 看明细」这条路径靠的就是这个例外。
- */
 function ByCodeTable({
   codes,
   onSelectClass,
@@ -195,6 +189,8 @@ function ByCodeTable({
           <tbody>
             {codes.map((row) => {
               const classLabel = row.error_label || row.error_class
+              const code =
+                row.last_display_vm_code || row.last_vm_code || row.last_vm_id
               return (
                 <tr
                   key={`${row.error_class}:${row.error_code}`}
@@ -217,19 +213,19 @@ function ByCodeTable({
                   </td>
                   <td className='max-w-[320px] px-3 text-muted-foreground'>
                     <div className='flex items-center gap-1.5 overflow-hidden'>
-                      {row.last_vm_code ? (
+                      {code ? (
                         onSelectVm && row.last_vm_id ? (
                           <button
                             type='button'
                             onClick={() => onSelectVm(row.last_vm_id!)}
-                            title={`点击按槽位 ${row.last_vm_code} 筛选日志`}
+                            title={`点击按槽位 ${code} 筛选日志 · ${row.last_vm_id}`}
                             className={`relative inline-flex min-h-6 shrink-0 cursor-pointer items-center rounded border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-foreground transition-colors hover:border-primary/50 hover:text-primary pointer-coarse:after:absolute pointer-coarse:after:-inset-2 ${LOG_FOCUS_RING}`}
                           >
-                            {row.last_vm_code}
+                            {code}
                           </button>
                         ) : (
                           <span className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground'>
-                            {row.last_vm_code}
+                            {code}
                           </span>
                         )
                       ) : null}
@@ -268,7 +264,6 @@ export const ErrorCollectionPanel = memo(function ErrorCollectionPanel({
   onSelectClass: (id: string) => void
   onSelectVm?: (vmId: string) => void
 }) {
-  // 默认收起（标题行保留分类摘要）；用户的展开偏好跨会话保留。
   const [open, setOpen] = useState(() => readInitialOpen(defaultOpen))
   const byClass = collection.by_class || []
   const hits = collection.ingress_hits || []
@@ -279,8 +274,6 @@ export const ErrorCollectionPanel = memo(function ErrorCollectionPanel({
   const codes = (collection.by_code || []).filter(
     (row) => !muted.includes(row.error_class) || activeClass === row.error_class
   )
-  // ingress_hits 不受屏蔽影响（后端直接查 DB），所以 auth 被屏蔽时
-  // 仍能靠这张表追查攻击来源 —— 这正是屏蔽 auth 后它存在的意义。
   const showHits =
     hits.length > 0 && (muted.includes('auth') || activeClass === 'auth')
   const visibleTotal = visible.reduce((n, c) => n + (Number(c.count) || 0), 0)
@@ -290,7 +283,7 @@ export const ErrorCollectionPanel = memo(function ErrorCollectionPanel({
     try {
       localStorage.setItem(LS_OPEN, next ? '1' : '0')
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }
 
@@ -312,7 +305,6 @@ export const ErrorCollectionPanel = memo(function ErrorCollectionPanel({
             </span>
           ) : null}
           {!open ? (
-            // 折叠态在标题行保留分类摘要 —— 折叠是省空间，不是藏异常。
             <span className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5'>
               {visible.map((c) => (
                 <span

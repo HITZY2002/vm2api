@@ -173,40 +173,17 @@ fn switch_candidates(
     pool: &vm2_slot::proxy_pool::Pool,
     running_by_proxy: &HashMap<String, u32>,
 ) -> Vec<ProxyCandidate> {
-    let config = &pool.config;
-    let ipv6_enabled = config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-    let bind_limit = pool.pool.bind_limit() as u32;
-    let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(config);
     let mut out = Vec::new();
     for row in pool.rows() {
-        let row_val = JsValue::Object(row.clone());
-        if vm2_slot::naming::is_local_egress_proxy(Some(&row_val)) {
+        let Ok(seats) = pool.degraded_switch_seats(row) else {
             continue;
-        }
-        let enabled = row.get("enabled").is_some_and(JsValue::truthy);
-        let status = row.get("status").and_then(JsValue::as_str).unwrap_or("");
-        if !enabled || status != "ok" {
-            continue;
-        }
-        if vm2_slot::socks::proxy_blocked_reason(Some(&row_val), ipv6_enabled).is_some() {
-            continue;
-        }
+        };
         let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
         let host = row
             .get("host")
             .map(JsValue::to_js_string)
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        if id.is_empty() || host.is_empty() || host.eq_ignore_ascii_case("local") {
-            continue;
-        }
-        if !dedicated.is_empty() && !dedicated.contains(&id) {
-            continue;
-        }
-        let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len() as u32;
-        if bound_count >= bind_limit {
-            continue;
-        }
         let port = row.get("port").and_then(JsValue::as_f64).unwrap_or(0.0) as u16;
         let label = row
             .get("label")
@@ -230,11 +207,10 @@ fn switch_candidates(
             label,
             geo_country_code,
             running_vms,
-            bound_count,
-            bind_limit,
+            bound_count: seats.used as u32,
+            bind_limit: seats.limit as u32,
         });
     }
-    out.sort_by(|a, b| (a.running_vms, a.host.as_str()).cmp(&(b.running_vms, b.host.as_str())));
     out
 }
 
@@ -2063,6 +2039,10 @@ mod slot_identity_tests {
             row("px-a", "192.0.2.1", "ok"),
             row("px-b", "192.0.2.2", "ok"),
             row("px-new", "192.0.2.3", "unknown"),
+            row("px-fail", "fail.example", "fail"),
+            row("px-dead", "dead.example", "dead"),
+            row("px-off", "off.example", "ok").with("enabled", false),
+            row("px-empty", "", "ok"),
         ];
         let ids = |list: &[&str]| {
             let list = list.iter().map(|id| JsValue::from(*id)).collect();
@@ -2077,6 +2057,7 @@ mod slot_identity_tests {
         assert_eq!(ids(&["px-b", "px-new"]), ["px-b"]);
         // Unprobed or deleted: nothing to switch to, and no fallback to the whole pool.
         assert!(ids(&["px-new"]).is_empty());
+        assert!(ids(&["px-fail", "px-dead", "px-off"]).is_empty());
         assert!(ids(&["px-deleted"]).is_empty());
 
         // A listed IPv6 row is a candidate only while the pool allows IPv6.
@@ -2097,7 +2078,11 @@ mod slot_identity_tests {
             bound("px-codex", "192.0.2.4", "vm-codex"),
             bound("px-claude", "192.0.2.5", "vm-claude"),
         ];
-        for (limit, open) in [(1.0, vec![]), (2.0, vec!["px-codex", "px-claude"])] {
+        for (limit, open) in [
+            (0.0, vec![]),
+            (1.0, vec![]),
+            (2.0, vec!["px-codex", "px-claude"]),
+        ] {
             let config = JsObject::new()
                 .with("bind_limit", limit)
                 .with("bind_limit_codex", 1.0);

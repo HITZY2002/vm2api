@@ -53,13 +53,14 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
+import { usePendingLogin } from '@/features/auth/pending-login'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
-  vmProxyOptions,
+  vmProxySelection,
   PROXY_RANDOM,
   resolveAccountProxy,
 } from '@/features/proxies/account-proxy'
-import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { ProxySelect } from '@/features/proxies/proxy-select'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -75,7 +76,13 @@ import {
   type ClaudeManualKind,
   type CodexManualKind,
 } from './account-import-model'
-import { extractBatchProxyPool } from './batch-proxy'
+import {
+  batchProxyDisplayLabel,
+  extractBatchProxyPool,
+  verifyProxy,
+} from './batch-proxy'
+import { ClaudeImport } from './claude-import'
+import { BatchSteps } from './import-setup'
 
 const WEEKDAYS = [
   [0, '日'],
@@ -169,7 +176,6 @@ function PreviewGauge({
   )
 }
 
-/** 右侧实时参考图风格账号预览卡：随着 OAuth 自动回填和表单编辑即时刷新。 */
 function AccountImportPreviewCard({
   state,
   selectedProxy,
@@ -441,21 +447,30 @@ function AccountImportPreviewCard({
   )
 }
 
-export function AccountImportFlow() {
+export function AccountImportFlow({
+  mode = 'account',
+  active = true,
+}: {
+  mode?: 'account' | 'manual' | 'claude'
+  active?: boolean
+}) {
+  const guided = mode === 'claude'
   const qc = useQueryClient()
   const now = useNow(1000)
-  const [state, setState] = useState<AccountImportFormState>(
-    INITIAL_ACCOUNT_IMPORT_FORM
-  )
-  const [authSession, setAuthSession] =
-    useState<AccountImportAuthUrlResponse | null>(null)
+  const [state, setState] = useState<AccountImportFormState>({
+    ...INITIAL_ACCOUNT_IMPORT_FORM,
+    entryMode: mode === 'manual' ? 'manual' : 'oauth',
+  })
+  const [authSession, setAuthSession] = useState<
+    (AccountImportAuthUrlResponse & { previousProxyId?: string | null }) | null
+  >(null)
   const [callbackInput, setCallbackInput] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [commitResult, setCommitResult] =
     useState<AccountImportCommitResponse | null>(null)
 
   const proxiesQ = useQuery(proxiesQueryOptions())
-  const vmsQ = useQuery(vmsListQueryOptions())
+  const vmsQ = useQuery({ ...vmsListQueryOptions(), enabled: !guided })
 
   const proxies = proxiesQ.data?.proxies ?? []
   const matchingVms = (vmsQ.data?.items ?? []).filter((vm) =>
@@ -470,11 +485,25 @@ export function AccountImportFlow() {
   const patch = (partial: Partial<AccountImportFormState>) =>
     setState((prev) => ({ ...prev, ...partial }))
 
+  const changeExit = (partial: Partial<AccountImportFormState>) => {
+    setAuthSession(null)
+    setCallbackInput('')
+    patch(state.platform === 'openai' ? { ...partial, draft: null } : partial)
+  }
+
   const isCodex = state.platform === 'openai'
 
   const existing = state.targetMode === 'existing'
+  const target =
+    isCodex && existing
+      ? {
+          target_vm_id: state.targetVmId,
+          previous_proxy_id: currentProxyId ?? null,
+        }
+      : undefined
   const pool = extractBatchProxyPool(proxiesQ.data)
-  const options = vmProxyOptions(proxies, pool.poolLimit, {
+  const selection = vmProxySelection(proxies, pool.poolLimit, {
+    platform: isCodex ? 'codex' : 'claude',
     vmId: existing ? selectedVm?.id : undefined,
     nodeId: existing ? (selectedVm?.node_id ?? null) : state.nodeId || null,
     owner: existing ? selectedVm?.owner_user_id : null,
@@ -486,37 +515,54 @@ export function AccountImportFlow() {
         throw new Error('目标槽位没有绑定代理，请先选择代理。')
       return currentProxyId
     }
-    return resolveAccountProxy(state.proxyId, options)
+    return resolveAccountProxy(state.proxyId, selection.options)
   }
 
   const startAuth = useMutation({
+    gcTime: 0,
     meta: { vmWrite: true },
-    mutationFn: () =>
-      api<AccountImportAuthUrlResponse>(
+    mutationFn: async () => {
+      const proxyId = resolveExit()
+      if (isCodex && existing && !selectedVm) throw new Error('请选择目标槽位')
+      const session = await api<AccountImportAuthUrlResponse>(
         '/api/panel/vms/account-import/auth-url',
         {
           method: 'POST',
           body: JSON.stringify({
             platform: state.platform,
             flavor: isCodex ? undefined : state.oauthFlavor,
-            proxy_id: resolveExit(),
+            proxy_id: proxyId,
+            ...target,
           }),
         }
-      ),
+      )
+      if (isCodex || guided) verifyProxy(proxyId, session.proxy_id)
+      if (!Number.isFinite(session.expires_at))
+        throw new Error('未收到有效的授权链接过期时间，请重新生成')
+      return { ...session, previousProxyId: target?.previous_proxy_id }
+    },
     onSuccess: (res) => {
+      if ((isCodex || guided) && res.proxy_id) patch({ proxyId: res.proxy_id })
       setAuthSession(res)
       setCallbackInput('')
+      if (guided) return
       toast.success('已生成 OAuth 授权链接，请在浏览器登录后粘贴回调链接')
     },
     onError: (err: Error) => toast.error(err.message || '生成授权链接失败'),
   })
 
   const exchangeAuth = useMutation({
+    gcTime: 0,
     meta: { vmWrite: true },
-    mutationFn: () => {
+    mutationFn: async () => {
       const code = callbackInput.trim()
       if (!code) throw new Error('请先粘贴授权回调链接或授权码')
-      return api<AccountImportExchangeResponse>(
+      if (authSession && authSession.expires_at <= Date.now())
+        throw new Error('授权链接已过期，请重新生成')
+      if (isCodex || guided) verifyProxy(state.proxyId, authSession?.proxy_id)
+      if (target && target.previous_proxy_id !== authSession?.previousProxyId)
+        throw new Error('目标槽位已换绑，请重新生成授权链接')
+      const exchanged = await api<AccountImportExchangeResponse>(
         '/api/panel/vms/account-import/exchange',
         {
           method: 'POST',
@@ -526,10 +572,14 @@ export function AccountImportFlow() {
             draft_scope_id: authSession?.draft_scope_id,
             session_id: authSession?.session_id,
             proxy_id: authSession?.proxy_id || resolveExit(),
+            ...target,
             code,
           }),
         }
       )
+      if (isCodex || guided)
+        verifyProxy(state.proxyId, exchanged.profile.proxy_id)
+      return exchanged
     },
     onSuccess: (res) => {
       setState((prev) =>
@@ -539,6 +589,7 @@ export function AccountImportFlow() {
         )
       )
       setCallbackInput('')
+      if (guided) return
       toast.success(
         res.profile.email
           ? `已认证 ${res.profile.email} 并自动回填配置，请核对细节后提交`
@@ -553,6 +604,13 @@ export function AccountImportFlow() {
     mutationFn: async () => {
       const valid = validateAccountImportForm(state, Date.now())
       if (!valid.ok) throw new Error(valid.error)
+      if (guided) verifyProxy(state.proxyId, state.draft?.profile.proxy_id)
+      if (
+        target &&
+        state.entryMode === 'oauth' &&
+        target.previous_proxy_id !== authSession?.previousProxyId
+      )
+        throw new Error('目标槽位已换绑，请重新认证')
       const payload = buildAccountImportCommitPayload(
         existing && !state.proxyId
           ? state
@@ -562,18 +620,19 @@ export function AccountImportFlow() {
         '/api/panel/vms/account-import/commit',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, ...target }),
         }
       )
     },
     onSuccess: async (res) => {
       setCommitResult(res)
       setAuthSession(null)
-      toast.success(
-        res.created_new
-          ? `账号已创建并导入到 ${res.vm.id}`
-          : `已更新并导入账号到 ${res.vm.id}`
-      )
+      if (!guided)
+        toast.success(
+          res.created_new
+            ? `账号已创建并导入到 ${res.vm.id}`
+            : `已更新并导入账号到 ${res.vm.id}`
+        )
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
@@ -582,6 +641,24 @@ export function AccountImportFlow() {
     },
     onError: (err: Error) => toast.error(err.message || '提交账号导入失败'),
   })
+
+  const generateLink = () => {
+    exchangeAuth.reset()
+    commit.reset()
+    startAuth.mutate()
+  }
+
+  const busy = startAuth.isPending || exchangeAuth.isPending || commit.isPending
+  const expired =
+    (state.draft?.expires_at ?? authSession?.expires_at ?? Infinity) <= now
+  const failure = startAuth.error ?? exchangeAuth.error ?? commit.error
+  usePendingLogin(
+    active &&
+      !isCodex &&
+      state.entryMode === 'oauth' &&
+      !commitResult &&
+      (busy || (!expired && !failure && !!(state.draft || authSession)))
+  )
 
   const handleJsonFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -606,6 +683,9 @@ export function AccountImportFlow() {
   }
 
   const resetForNext = () => {
+    startAuth.reset()
+    exchangeAuth.reset()
+    commit.reset()
     setState({
       ...INITIAL_ACCOUNT_IMPORT_FORM,
       platform: state.platform,
@@ -618,44 +698,94 @@ export function AccountImportFlow() {
 
   if (commitResult) {
     const vm = commitResult.vm
+    const bound = commitResult.created_new
+      ? commitResult.allocated_proxy
+      : vm.proxy
+    const running =
+      vm.status === 'running' &&
+      commitResult.credential_committed &&
+      !commitResult.start_error &&
+      !commitResult.proxy_error
     return (
-      <div className='max-w-2xl rounded-xl border border-[color:var(--status-ok-border)] bg-card p-6'>
-        <div className='flex items-start gap-3'>
-          <span className='grid size-10 shrink-0 place-items-center rounded-lg bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'>
-            <CheckCircle2 className='size-5' aria-hidden />
-          </span>
-          <div className='min-w-0 flex-1'>
-            <h2 className='text-lg font-semibold'>
-              {commitResult.created_new
-                ? '账号已创建并导入'
-                : '账号配置与凭证已更新'}
-            </h2>
-            <p className='mt-1 text-sm text-muted-foreground'>
-              槽位{' '}
-              <span className='font-mono font-medium text-foreground'>
-                {vm.id}
-              </span>
-              {commitResult.oauth_email ? ` · ${commitResult.oauth_email}` : ''}
-              {commitResult.credential_committed
-                ? ' · 凭证已安全写入'
-                : ' · 已创建配置（未写凭证）'}
-            </p>
-            {commitResult.start_error ? (
-              <p className='mt-2 rounded-md border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-xs text-[color:var(--status-caution)]'>
-                自动开机未完成：{commitResult.start_error}
-                （配置与凭证已保存，可在详情页手动启动）
+      <div className='max-w-3xl space-y-4'>
+        {guided ? <BatchSteps label='Claude 导入进度' step={4} /> : null}
+        <div
+          className={cn(
+            'rounded-xl border bg-card p-6',
+            guided && !running
+              ? 'border-[color:var(--status-caution-border)]'
+              : 'border-[color:var(--status-ok-border)]'
+          )}
+        >
+          <div className='flex items-start gap-3'>
+            <span
+              className={cn(
+                'grid size-10 shrink-0 place-items-center rounded-lg',
+                guided && !running
+                  ? 'bg-[color:var(--status-caution-bg)] text-[color:var(--status-caution)]'
+                  : 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+              )}
+            >
+              {guided && !running ? (
+                <Clock className='size-5' aria-hidden />
+              ) : (
+                <CheckCircle2 className='size-5' aria-hidden />
+              )}
+            </span>
+            <div className='min-w-0 flex-1'>
+              <h2 className='text-lg font-semibold'>
+                {commitResult.created_new
+                  ? '账号已创建并导入'
+                  : '账号配置与凭证已更新'}
+              </h2>
+              <p className='mt-1 text-sm wrap-anywhere text-muted-foreground'>
+                槽位{' '}
+                <span className='font-mono font-medium text-foreground'>
+                  {vm.id}
+                </span>
+                {commitResult.oauth_email
+                  ? ` · ${commitResult.oauth_email}`
+                  : ''}
+                {commitResult.credential_committed
+                  ? ' · 凭证已安全写入'
+                  : ' · 已创建配置（未写凭证）'}
               </p>
-            ) : null}
-            <div className='mt-4 flex flex-wrap items-center gap-2'>
-              <Button asChild>
-                <Link to='/vm/$id' params={{ id: vm.id }}>
-                  打开账号详情页
-                  <ArrowRight className='size-4' aria-hidden />
-                </Link>
-              </Button>
-              <Button variant='outline' onClick={resetForNext}>
-                继续导入下一个账号
-              </Button>
+              {guided ? (
+                <p role='status' className='mt-2 text-sm'>
+                  {running
+                    ? '槽位已启动，可在详情页测试账号。'
+                    : '尚未确认上线，请到详情页核对。'}
+                  {commitResult.proxy_error}
+                </p>
+              ) : null}
+              {(isCodex || guided) &&
+              !commitResult.proxy_error &&
+              (bound || vm.proxy_id) ? (
+                <p className='mt-1 text-sm text-muted-foreground'>
+                  已绑定代理{' '}
+                  {batchProxyDisplayLabel(
+                    bound ?? undefined,
+                    vm.proxy_id ?? null
+                  )}
+                </p>
+              ) : null}
+              {commitResult.start_error ? (
+                <p className='mt-2 rounded-md border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-xs text-[color:var(--status-caution)]'>
+                  自动开机未完成：{commitResult.start_error}
+                  （可在详情页核对配置后手动启动）
+                </p>
+              ) : null}
+              <div className='mt-4 flex flex-wrap items-center gap-2'>
+                <Button asChild>
+                  <Link to='/vm/$id' params={{ id: vm.id }}>
+                    打开账号详情页
+                    <ArrowRight className='size-4' aria-hidden />
+                  </Link>
+                </Button>
+                <Button variant='outline' onClick={resetForNext}>
+                  继续导入下一个账号
+                </Button>
+              </div>
             </div>
           </div>
         </div>
@@ -663,11 +793,33 @@ export function AccountImportFlow() {
     )
   }
 
+  if (guided)
+    return (
+      <ClaudeImport
+        state={state}
+        selection={selection}
+        status={proxiesQ.status}
+        onRefresh={() => void proxiesQ.refetch()}
+        patch={patch}
+        link={authSession?.auth_url}
+        busy={busy}
+        expired={expired}
+        callback={callbackInput}
+        setCallback={setCallbackInput}
+        error={failure?.message}
+        generate={generateLink}
+        exchange={() => exchangeAuth.mutate()}
+        submit={() => commit.mutate()}
+        edit={() => {
+          resetForNext()
+          patch({ proxyId: state.proxyId, runtimeType: state.runtimeType })
+        }}
+      />
+    )
+
   return (
     <div className='grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.45fr)_minmax(20rem,0.95fr)]'>
-      {/* 左栏：统一账号导入与配置工作台 */}
       <div className='min-w-0 space-y-4'>
-        {/* 卡片 1：导入方式、平台、目标与出口代理 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div>
@@ -725,7 +877,7 @@ export function AccountImportFlow() {
               <ChoiceTiles<AccountImportTargetMode>
                 label='落地目标'
                 value={state.targetMode}
-                onChange={(targetMode) => patch({ targetMode })}
+                onChange={(targetMode) => changeExit({ targetMode })}
                 choices={[
                   {
                     value: 'new',
@@ -748,7 +900,7 @@ export function AccountImportFlow() {
                 <Label htmlFor='ai-target-vm'>选择目标槽位</Label>
                 <Select
                   value={state.targetVmId}
-                  onValueChange={(v) => patch({ targetVmId: v })}
+                  onValueChange={(v) => changeExit({ targetVmId: v })}
                 >
                   <SelectTrigger id='ai-target-vm'>
                     <SelectValue placeholder='请选择匹配平台的槽位' />
@@ -781,14 +933,34 @@ export function AccountImportFlow() {
               <Label htmlFor='ai-proxy'>
                 出口代理（用于 OAuth 换票与账号绑定）
               </Label>
-              <AccountProxySelect
+              <ProxySelect
                 id='ai-proxy'
-                value={state.proxyId}
-                options={options}
-                keepCurrent={existing}
+                label='选择代理'
+                disabled={
+                  startAuth.isPending ||
+                  exchangeAuth.isPending ||
+                  commit.isPending
+                }
+                value={state.proxyId || (existing ? '' : PROXY_RANDOM)}
+                currentId={existing ? currentProxyId : state.proxyId}
+                choices={selection.choices}
+                status={proxiesQ.status}
+                actions={
+                  existing
+                    ? [
+                        {
+                          id: '',
+                          label: '保持当前代理',
+                          reason: currentProxyId ? undefined : '当前未绑定',
+                        },
+                        ...selection.actions,
+                      ]
+                    : selection.actions
+                }
                 onChange={(v) => {
-                  setAuthSession(null)
-                  patch({ proxyId: v === PROXY_RANDOM && !existing ? '' : v })
+                  changeExit({
+                    proxyId: v === PROXY_RANDOM && !existing ? '' : v,
+                  })
                 }}
               />
               {existing &&
@@ -804,7 +976,6 @@ export function AccountImportFlow() {
           </div>
         </section>
 
-        {/* 卡片 2：OAuth 认证自动填充 OR 手动凭证 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div className='flex items-center gap-2'>
@@ -908,7 +1079,8 @@ export function AccountImportFlow() {
                       type='button'
                       size='sm'
                       loading={startAuth.isPending}
-                      onClick={() => startAuth.mutate()}
+                      disabled={exchangeAuth.isPending || commit.isPending}
+                      onClick={generateLink}
                     >
                       <ExternalLink className='size-3.5' aria-hidden />
                       生成 {isCodex ? 'Codex' : 'Claude'} OAuth 授权链接
@@ -920,7 +1092,11 @@ export function AccountImportFlow() {
                     ) : null}
                   </div>
 
-                  {authSession ? (
+                  {authSession && expired ? (
+                    <p role='alert' className='text-sm'>
+                      授权已过期，请重新生成链接。
+                    </p>
+                  ) : authSession ? (
                     <div className='space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-3'>
                       <div className='flex flex-wrap items-center gap-2'>
                         <Input
@@ -1163,7 +1339,6 @@ export function AccountImportFlow() {
           )}
         </section>
 
-        {/* 卡片 3：账号配置细节（可手输 / 可编辑 OAuth 自动回填值） */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex items-center gap-2'>
             <Wrench className='size-4 text-primary' aria-hidden />
@@ -1173,7 +1348,6 @@ export function AccountImportFlow() {
             </span>
           </div>
 
-          {/* 基础信息 */}
           <div className='mt-4 grid gap-3 sm:grid-cols-2'>
             <div className='space-y-1.5'>
               <Label htmlFor='ai-name'>显示名称</Label>
@@ -1240,7 +1414,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 工作时段与时区 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <div>
@@ -1347,7 +1520,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 调度容量与配额闸门 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='text-xs font-semibold'>调度容量与配额闸门</div>
             <div className='grid gap-3 sm:grid-cols-3'>
@@ -1468,7 +1640,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 高级运行与上线选项 */}
           <Collapsible
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
@@ -1579,7 +1750,6 @@ export function AccountImportFlow() {
           </Collapsible>
         </section>
 
-        {/* 提交栏 */}
         <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3'>
           <p className='text-xs text-muted-foreground'>
             {state.entryMode === 'oauth'
@@ -1599,7 +1769,6 @@ export function AccountImportFlow() {
         </div>
       </div>
 
-      {/* 右栏：实时参考图风格账号预览卡 */}
       <AccountImportPreviewCard
         state={state}
         selectedProxy={selectedProxy}

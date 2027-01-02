@@ -244,6 +244,27 @@ pub(super) struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
+    pub(super) fn with_uncertain_submission(mut self, channel: TargetChannel) -> Self {
+        self.canonical.code = match channel {
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
+                "claude_submission_uncertain"
+            }
+            TargetChannel::ApiDirect(_) => "api_direct_submission_uncertain",
+            TargetChannel::Siwc => "siwc_submission_uncertain",
+            _ => return self,
+        }
+        .into();
+        let reason = match self.canonical.status {
+            504 if self.canonical.message.contains("idle timeout") => {
+                "上游空闲超时（idle timeout）"
+            }
+            504 => "上游响应超时（deadline exceeded）",
+            _ => "请求可能已经在上游运行",
+        };
+        self.canonical.message = format!("{reason}，无法确认已停止，请勿自动重试。");
+        self.with_retry_veto(true)
+    }
+
     /// Apply last so quota/auth classification cannot re-enable replay.
     pub(super) fn with_retry_veto(mut self, veto: bool) -> Self {
         if veto {
@@ -458,6 +479,10 @@ impl PendingAttemptFailure {
             self.action_url = crate::quota_headers::extract_google_action_url(raw);
         }
         self
+    }
+
+    pub(super) fn is_gemini_model_quota(&self) -> bool {
+        self.canonical.code == scheduler_core::health::GEMINI_MODEL_QUOTA_EXHAUSTED
     }
 
     pub(super) fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
@@ -779,6 +804,7 @@ impl AttemptCooldownScope {
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
     pub(super) anthropic_retry_veto: Option<bool>,
+    pub(super) handoff_retry_veto: Option<bool>,
     pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
@@ -831,6 +857,10 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_provider(&mut self, provider: &Value) {
+        if provider["error"].is_object() {
+            *self.handoff_retry_veto.get_or_insert(false) |=
+                gateway_proto::anthropic_retry_veto(provider);
+        }
         let id = |key: &str| {
             provider
                 .get(key)
@@ -995,8 +1025,8 @@ impl AttemptDiagnostics {
             ))
             && let Ok(body) = serde_json::from_str::<Value>(data)
         {
+            let kind = if unnamed { body["type"].as_str() } else { name };
             if let Some(veto) = &mut self.anthropic_retry_veto {
-                let kind = if unnamed { body["type"].as_str() } else { name };
                 *veto |= match kind {
                     Some("error") => gateway_proto::anthropic_retry_veto(&body),
                     Some("response_headers") => {
@@ -1005,11 +1035,11 @@ impl AttemptDiagnostics {
                     _ => false,
                 };
             }
+            if kind == Some("kin_provider_result") {
+                self.observe_provider(&body);
+            }
             if unnamed {
                 return;
-            }
-            if name == Some("kin_provider_result") {
-                self.observe_provider(&body);
             }
             if let Some(headers) = body.get("headers") {
                 if name == Some("response_headers")
@@ -1089,7 +1119,7 @@ impl RawAttemptTelemetry {
         let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
             return;
         };
-        if name.is_some() {
+        if name.is_some() || data.contains("\"kin_provider_result\"") {
             diagnostics.observe_frame(name.as_deref(), &data);
         }
         if self.observed_tool_use_ids.len() < 64
@@ -1690,12 +1720,36 @@ fn enrich_gemini_diagnostic_error_response(
     rendered
 }
 
+pub(super) fn render_gemini_pool_error(
+    inbound_proto: WireProtocol,
+    canonical: &CanonicalStreamError,
+    delay: u64,
+) -> RenderedClientResponse {
+    let mut response =
+        gateway_proto::wire::error_localize::write_error_verbatim(inbound_proto, canonical);
+    response
+        .headers
+        .insert(http::header::RETRY_AFTER, HeaderValue::from(delay));
+    response
+}
+
 pub(super) fn render_pending_terminal_response(
     inbound_proto: WireProtocol,
     pending: &PendingAttemptFailure,
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
+    if !pending.canonical.retryable
+        && matches!(
+            pending.canonical.code.as_str(),
+            "codex_submission_uncertain"
+                | "claude_submission_uncertain"
+                | "api_direct_submission_uncertain"
+                | "siwc_submission_uncertain"
+        )
+    {
+        return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
+    }
     // Only the kernel classifier sets this signature; model text discussing policy must not trigger it.
     if pending.scheduler_signature.as_deref()
         == Some(crate::quota_headers::IMAGE_GENERATION_BLOCKED)
@@ -1704,6 +1758,11 @@ pub(super) fn render_pending_terminal_response(
             inbound_proto,
             &pending.canonical,
         ));
+    }
+    if pending.canonical.code == crate::google_ai_plan::GOOGLE_AI_PLAN_UNCERTAIN
+        && !pending.canonical.retryable
+    {
+        return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
     }
     if is_pinned_diagnostic {
         let mut rendered = write_error_as(inbound_proto, &pending.canonical);

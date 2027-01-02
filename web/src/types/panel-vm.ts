@@ -1,4 +1,5 @@
 import type {
+  ComputerCapabilities,
   CreateOptionDatabase,
   CreateOptionSpec,
 } from '@/types/panel-computer-specs'
@@ -493,6 +494,7 @@ export type VmCreateOptions = {
   /** 当前用户可选的自有真机库（本人 + 管理员共享）。旧后端缺省。 */
   /** 系统唯一的共享真机数据库（条目统计）；未启用时为 null。 */
   computer_database?: CreateOptionDatabase | null
+  computer_capabilities?: ComputerCapabilities | null
 }
 
 export type VmSmbios = {
@@ -684,6 +686,7 @@ export type CredentialLifecycleSummary = {
   provider: string
   auth_method?: string | null
   slot_id?: string | null
+  display_slot_code?: string | null
   slot_code?: string | null
   email?: string | null
   owner_user_id?: string | null
@@ -739,6 +742,7 @@ export type CredentialLifecycleEvent = {
   credential_key: string | null
   provider: string
   slot_id: string
+  display_slot_code?: string | null
   slot_code: string | null
   email: string | null
   owner_user_id: string | null
@@ -778,6 +782,8 @@ export type Vm = {
   id: string
   /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
   plan_hidden?: boolean
+  display_slot_code?: string | null
+  display_slot_seq?: number | null
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
@@ -1461,11 +1467,11 @@ export type AccountImportAuthUrlResponse = {
   auth_url: string
   session_id: string
   draft_scope_id: string
+  expires_at: number
   platform: 'anthropic' | 'openai'
   flavor?: string
   proxy_id?: string | null
   proxy_hint?: string | null
-  expires_in?: number
 }
 
 export type AccountImportExchangeResponse = {

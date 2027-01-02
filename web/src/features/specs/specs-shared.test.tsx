@@ -30,6 +30,7 @@ import {
   specDraftErrors,
   specPayload,
   specPreviewRows,
+  visibleComputerSourceOptions,
   type SpecDraft,
 } from './custom-spec-model'
 import DatabaseClearMenu from './database-clear-menu'
@@ -52,7 +53,10 @@ function captureSpecsControls<Rest extends unknown[], Result>(
   return (type: ElementType, props: unknown, ...rest: Rest) => {
     if (specsHookState.active && props && typeof props === 'object') {
       const record = props as Record<string, unknown>
-      if (typeof record.onClear === 'function' && 'secondaryKind' in record) {
+      if (
+        typeof record.onClear === 'function' &&
+        ('secondaryKind' in record || 'secondaryKinds' in record)
+      ) {
         specsHookState.clearMenuProps = record
       }
       if ('handleConfirm' in record && 'confirmText' in record) {
@@ -174,10 +178,14 @@ describe('SpecsPage by role (shared store)', () => {
     '%s sees and edits the shared sections without touching /routing',
     (role) => {
       const { html, qc } = render(role)
-      expect(html).toContain('独立 Docker 容器')
-      expect(html).toContain('默认规格由管理员设置')
-      expect(html).not.toContain('默认规格配置')
-      expect(html).not.toContain('自定义规格（全员共享）')
+      expect(html).toContain('自定义规格（全员共享）')
+      expect(html).toContain('共享真机数据库')
+      expect(html).toContain('Alice 的 Linux PC')
+      expect(html).toContain('共 3 条模板')
+      expect(html).toContain('编辑')
+      expect(html).not.toContain('只读')
+      expect(html).not.toContain('共享给所有用户')
+      expect(html).not.toContain('默认形态')
       expect(qc.getQueryCache().find({ queryKey: ['panel', 'routing'] })).toBe(
         undefined
       )
@@ -193,8 +201,9 @@ describe('SpecsPage by role (shared store)', () => {
 
   it('admin gets the global defaults plus the same shared sections', () => {
     const { html } = render('admin')
-    expect(html).toContain('独立 Docker 容器')
-    expect(html).not.toContain('自定义规格（全员共享）')
+    expect(html).toContain('默认形态')
+    expect(html).toContain('自定义规格（全员共享）')
+    expect(html).toContain('共享真机数据库')
   })
 })
 
@@ -229,14 +238,28 @@ describe('manual spec validation', () => {
     expect('shared' in specPayload(d)).toBe(false)
   })
 
-  it('flags missing fields, non-linux OS, and invalid OUI', () => {
+  it('flags missing fields, invalid OS, and invalid OUI across Linux and macOS', () => {
     expect(specDraftErrors(pcDraft({ ram_gb: '1' }))).toHaveProperty(
       'hardware.ram_gb'
     )
     expect(
       specDraftErrors({ ...pcDraft(), macOui: '01:00:5e' })
     ).toHaveProperty('mac_oui')
-    expect(specDraftErrors({ ...pcDraft(), os: 'macos' })).toHaveProperty('os')
+    expect(
+      specDraftErrors({ ...pcDraft(), os: 'solaris' as never })
+    ).toHaveProperty('os')
+    expect(
+      Object.keys(specDraftErrors({ ...emptySpecDraft('macos'), name: 'Mac' }))
+    ).toEqual(
+      expect.arrayContaining([
+        'hardware.model_identifier',
+        'hardware.model_name',
+        'hardware.arch',
+        'hardware.chip_brand',
+        'hardware.cores_total',
+        'hardware.ram_gb',
+      ])
+    )
     const emptyPc: SpecDraft = { ...emptySpecDraft('linux'), name: 'Dell' }
     expect(Object.keys(specDraftErrors(emptyPc))).toEqual(
       expect.arrayContaining([
@@ -277,10 +300,12 @@ describe('shared database dry run and import', () => {
     errors: [{ index: 3, message: 'profiles[3] 无法识别' }],
   }
 
-  it('shows counts, PC distribution, stripped identifiers and errors', () => {
+  it('shows counts, 3-OS distribution, stripped identifiers and errors', () => {
     const html = renderToStaticMarkup(<ReportView report={report} />)
     expect(html).toContain('有效模板 <strong>3</strong> / 4 条')
-    expect(html).toContain('PC 3')
+    expect(html).toContain('Linux 3')
+    expect(html).toContain('macOS 0')
+    expect(html).toContain('Windows 0')
     expect(html).toContain('已自动剥离 3 个个人设备标识')
     expect(html).toContain('vendor_note')
     expect(html).toContain('profiles[3] 无法识别')
@@ -337,7 +362,7 @@ describe('create form source selection', () => {
     { id: 'cs_0123456789abcdef', name: 'Dell', os: 'linux' as const },
   ]
 
-  it('builtin sends linux computer_os', () => {
+  it('builtin sends explicit computer_source with linux computer_os', () => {
     expect(
       claudeComputerFields({
         dataplane: 'wrap',
@@ -346,7 +371,11 @@ describe('create form source selection', () => {
         specId: 'cs_0123456789abcdef',
         specs,
       })
-    ).toEqual({ dataplane: 'wrap', computer_os: 'linux' })
+    ).toEqual({
+      dataplane: 'wrap',
+      computer_os: 'linux',
+      computer_source: 'builtin',
+    })
   })
 
   it('shared database sources need no database id', () => {
@@ -384,8 +413,114 @@ describe('create form source selection', () => {
     })
   })
 
+  it('synthetic and macOS arch fields are emitted properly', () => {
+    expect(
+      claudeComputerFields({
+        dataplane: 'crag',
+        computerOs: 'macos',
+        computerArch: 'any',
+        source: 'synthetic',
+        specId: '',
+        specs,
+      })
+    ).toEqual({
+      dataplane: 'crag',
+      computer_os: 'macos',
+      computer_arch: 'any',
+      computer_source: 'synthetic',
+    })
+  })
+
   it('blocks only what the backend would refuse', () => {
     const base = { specId: '', specs, database: db }
+    const capsBackupEnabled = {
+      schema_version: 1,
+      builtin_backup_enabled: true,
+      builtin_counts: {
+        linux: 38,
+        macos: 23,
+        macos_arm64: 19,
+        macos_x64: 4,
+        windows: 0,
+      },
+    }
+    const capsBackupDisabled = {
+      schema_version: 1,
+      builtin_backup_enabled: false,
+      builtin_counts: {
+        linux: 0,
+        macos: 0,
+        macos_arm64: 0,
+        macos_x64: 0,
+        windows: 0,
+      },
+    }
+    const disabledVisible = visibleComputerSourceOptions(
+      capsBackupDisabled,
+      'synthetic'
+    ).map(([v]) => v)
+    expect(disabledVisible).not.toContain('builtin')
+    expect(disabledVisible).not.toContain('merged_prefer_user')
+    expect(
+      visibleComputerSourceOptions(
+        capsBackupDisabled,
+        'merged_prefer_user'
+      ).map(([v]) => v)
+    ).toContain('merged_prefer_user')
+    expect(
+      visibleComputerSourceOptions(
+        capsBackupDisabled,
+        'merged_prefer_user'
+      ).map(([v]) => v)
+    ).not.toContain('builtin')
+    expect(
+      visibleComputerSourceOptions(capsBackupDisabled, 'builtin').map(
+        ([v]) => v
+      )
+    ).toContain('builtin')
+    expect(
+      visibleComputerSourceOptions(capsBackupDisabled, 'builtin').map(
+        ([v]) => v
+      )
+    ).not.toContain('merged_prefer_user')
+    const enabledVisible = visibleComputerSourceOptions(
+      capsBackupEnabled,
+      'synthetic'
+    ).map(([v]) => v)
+    expect(enabledVisible).toContain('builtin')
+    expect(enabledVisible).toContain('merged_prefer_user')
+    expect(
+      computerSourceBlockedReason({
+        ...base,
+        source: 'synthetic',
+        computerOs: 'windows',
+        capabilities: capsBackupDisabled,
+      })
+    ).toBeNull()
+    expect(
+      computerSourceBlockedReason({
+        ...base,
+        source: 'builtin',
+        computerOs: 'windows',
+        capabilities: capsBackupEnabled,
+      })
+    ).toMatch(/Windows/)
+    expect(
+      computerSourceBlockedReason({
+        ...base,
+        source: 'builtin',
+        computerOs: 'linux',
+        capabilities: capsBackupDisabled,
+      })
+    ).toMatch(/未启用/)
+    expect(
+      computerSourceBlockedReason({
+        ...base,
+        source: 'merged_prefer_user',
+        computerOs: 'linux',
+        capabilities: capsBackupDisabled,
+      })
+    ).toMatch(/未启用/)
     expect(
       computerSourceBlockedReason({
         ...base,
@@ -393,7 +528,7 @@ describe('create form source selection', () => {
         source: 'user_db',
         computerOs: 'linux',
       })
-    ).toMatch(/PC（Linux）/)
+    ).toMatch(/Linux/)
     expect(
       computerSourceBlockedReason({
         ...base,
@@ -401,13 +536,13 @@ describe('create form source selection', () => {
         computerOs: 'linux',
       })
     ).toBeNull()
-    // merged falls back to the bundled pool when the shared database has nothing.
     expect(
       computerSourceBlockedReason({
         ...base,
         database: { ...db, entries: 0, distribution: { macos: 0, pc: 0 } },
         source: 'merged_prefer_user',
         computerOs: 'linux',
+        capabilities: capsBackupEnabled,
       })
     ).toBeNull()
     expect(
@@ -470,7 +605,6 @@ describe('Codex round 1 P2-4: the spec preset is not overridden by defaults', ()
         locale: 'ja_JP.UTF-8',
       })
     ).toEqual({ locale: 'ja_JP.UTF-8' })
-    // builtin / database sources: exactly as before.
     for (const source of ['builtin', 'user_db'] as const) {
       expect(
         createLocaleField({
@@ -489,7 +623,6 @@ describe('Codex round 1 P2-8: a dry run only counts for what it checked', () => 
     expect(importPreviewKey('[{"a":1}]', 'append')).toBe(key)
     expect(importPreviewKey('[{"a":2}]', 'append')).not.toBe(key)
     expect(importPreviewKey('[{"a":1}]', 'replace')).not.toBe(key)
-    // A response answers the request it was sent for, and only the newest one counts.
     expect(
       previewStillCurrent({ requestId: 2, latestId: 2, key, currentKey: key })
     ).toBe(true)
@@ -545,7 +678,7 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
       </QueryClientProvider>
     )
     expect(html).toContain('查看条目')
-    expect(html).toContain('清空 macOS')
+    expect(html).toContain('清空 Linux')
     expect(html).toContain('更多')
     expect(html).not.toContain('全部清空')
 
@@ -639,10 +772,12 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
       const triggerRef = specsHookState.clearMenuProps?.triggerRef
       expect(triggerRef).toBeDefined()
 
-      ;(specsHookState.clearMenuProps?.onClear as (kind: string) => void)('pc')
+      ;(specsHookState.clearMenuProps?.onClear as (kind: string) => void)(
+        'macos'
+      )
       renderManager()
       expect(specsHookState.confirmProps?.open).toBe(true)
-      expect(specsHookState.confirmProps?.confirmText).toBe('清空 PC')
+      expect(specsHookState.confirmProps?.confirmText).toBe('清空 macOS')
       expect(specsHookState.confirmProps?.returnFocusRef).toBe(triggerRef)
 
       ;(specsHookState.confirmProps?.onOpenChange as (open: boolean) => void)(

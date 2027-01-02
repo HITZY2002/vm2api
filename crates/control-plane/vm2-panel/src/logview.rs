@@ -202,6 +202,7 @@ pub struct Names {
     pub users: HashMap<String, String>,
     pub keys: HashMap<String, String>,
     pub vms: HashMap<String, String>,
+    pub vm_created: HashMap<String, i64>,
     pub accounts: HashMap<String, String>,
     pub slots: BTreeMap<String, SlotIdentity>,
 }
@@ -265,10 +266,6 @@ async fn load_entity_names(
             "SELECT id, name FROM api_keys WHERE id = ANY($1::text[])",
             &["name"],
         ),
-        "vms" => (
-            "SELECT id, name FROM vms WHERE id = ANY($1::text[])",
-            &["name"],
-        ),
         _ => (
             "SELECT id, email, name FROM accounts WHERE id = ANY($1::text[])",
             &["email", "name"],
@@ -292,6 +289,35 @@ async fn load_entity_names(
     Ok(map)
 }
 
+async fn load_vm_names(
+    store: &Store,
+    ids: &[String],
+) -> vm2_store::Result<(HashMap<String, String>, HashMap<String, i64>)> {
+    let mut names = HashMap::new();
+    let mut created = HashMap::new();
+    if !ids.is_empty() {
+        let c = store.db().heavy().await?;
+        let st = c
+            .prepare_cached("SELECT id, name, created_at FROM vms WHERE id = ANY($1::text[])")
+            .await?;
+        for row in c.query(&st, &[&ids]).await? {
+            let id: String = row.get("id");
+            if let Some(ms) = row
+                .get::<_, Option<&str>>("created_at")
+                .and_then(parse_date_ms)
+            {
+                created.insert(id.clone(), ms);
+            }
+            let name = row
+                .get::<_, Option<String>>("name")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            names.insert(id, name);
+        }
+    }
+    Ok((names, created))
+}
+
 pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Names> {
     let mut slot_query: Vec<String> = ids.vm_ids.clone();
     slot_query.extend(
@@ -304,7 +330,7 @@ pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Nam
     let (users, keys, vms, accounts, slots) = tokio::join!(
         load_entity_names(store, "users", &ids.user_ids),
         load_entity_names(store, "api_keys", &ids.key_ids),
-        load_entity_names(store, "vms", &ids.vm_ids),
+        load_vm_names(store, &ids.vm_ids),
         load_entity_names(store, "accounts", &ids.account_ids),
         async {
             if slot_ids.is_empty() {
@@ -318,10 +344,12 @@ pub async fn lookup_names(store: &Store, ids: &NameIds) -> vm2_store::Result<Nam
             }
         }
     );
+    let (vms, vm_created) = vms?;
     Ok(Names {
         users: users?,
         keys: keys?,
-        vms: vms?,
+        vms,
+        vm_created,
         accounts: accounts?,
         slots,
     })
@@ -358,6 +386,7 @@ pub fn lookup_slot<'a>(
 }
 
 pub struct SlotView {
+    pub display_vm_code: Value,
     pub vm_code: Value,
     pub vm_email: Value,
     pub vm_display_name: Value,
@@ -367,6 +396,43 @@ pub struct SlotView {
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
+}
+
+pub fn resolve_log_slot_at(
+    vm_id: Option<&Value>,
+    account_id: Option<&Value>,
+    names: &Names,
+    at: Option<&Value>,
+) -> SlotView {
+    let id = vm_id.and_then(Value::as_str).unwrap_or_default();
+    let time = at.and_then(Value::as_str).and_then(parse_date_ms);
+    let dates = names.vm_created.get(id).zip(time);
+    if dates.is_some_and(|(start, t)| t < *start)
+        && !is_gemini_raw_id(id)
+        && !lookup_slot(&names.slots, Some(id), None).is_some_and(|s| s.provider == "gemini")
+    {
+        let account = account_id.filter(|v| truthy(v)).map(to_js_string);
+        let provider = account
+            .as_ref()
+            .filter(|key| key.as_str() != id)
+            .and_then(|key| names.accounts.get(key))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .or(account);
+        return SlotView {
+            vm_name: json!(id),
+            provider_name: json!(provider),
+            vm_code: Value::Null,
+            display_vm_code: Value::Null,
+            vm_email: Value::Null,
+            vm_display_name: Value::Null,
+        };
+    }
+    let mut view = resolve_log_slot_view(vm_id, account_id, names);
+    if dates.is_none() {
+        view.display_vm_code = Value::Null;
+    }
+    view
 }
 
 pub fn resolve_log_slot_view(
@@ -436,6 +502,10 @@ pub fn resolve_log_slot_view(
     };
     let s = |v: Option<String>| v.map(Value::String).unwrap_or(Value::Null);
     SlotView {
+        display_vm_code: s(slot
+            .filter(|i| i.active && Some(&i.raw_id) == vm_s.as_ref())
+            .and_then(|i| vm2_slot::slot_code::display_slot_number(&i.raw_id, &i.provider))
+            .map(|(code, _)| code)),
         vm_code: s(vm_code),
         vm_email: s(vm_email),
         vm_display_name: s(vm_display_name),
@@ -594,10 +664,76 @@ fn special_settings(row: &Value) -> Value {
         }
         _ => {}
     }
-    if matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"))
-        && row.get("upstream_service_tier").is_some_and(truthy)
-    {
-        out.push(json!({ "key": "upstream_service_tier", "label": "上游档位回显", "value": row["upstream_service_tier"] }));
+    let error_details = parse_error_details(row.get("error_details"));
+    let st_trace = error_details
+        .get("service_tier_trace")
+        .and_then(Value::as_object);
+    let trace_outbound = st_trace
+        .and_then(|t| t.get("outbound"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let trace_policy = st_trace
+        .and_then(|t| t.get("policy"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let trace_fallback_reason = st_trace
+        .and_then(|t| t.get("fallback_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let upstream_echo = s("upstream_service_tier");
+    let outbound_is_priority = matches!(trace_outbound, Some("priority" | "fast"))
+        || matches!(s("service_tier"), Some("priority" | "fast" | "ultrafast"));
+    if let Some(policy) = trace_policy {
+        match policy {
+            "force_fast" => out.push(json!({
+                "key": "pool_service_tier_policy",
+                "label": "池策略: 强制 Fast",
+                "value": "force_fast"
+            })),
+            "force_standard" => out.push(json!({
+                "key": "pool_service_tier_policy",
+                "label": "池策略: 强制 Standard",
+                "value": "force_standard"
+            })),
+            _ => {}
+        }
+    }
+    if let Some(reason) = trace_fallback_reason {
+        let label = match reason {
+            "model_unsupported" => "模型不支持 Fast，已回退标准档",
+            "endpoint_unsupported" => "端点不支持 Fast，已回退标准档",
+            "account_unsupported" => "账号不支持 Fast，已回退标准档",
+            _ => "不支持 Fast，已回退标准档",
+        };
+        out.push(json!({
+            "key": "service_tier_fallback",
+            "label": label,
+            "value": reason
+        }));
+    }
+    if outbound_is_priority {
+        if let Some(up) = upstream_echo {
+            let up_lower = up.to_ascii_lowercase();
+            let val = if up_lower == "default" || up_lower == "standard" {
+                format!("{up}（上游回显回落）")
+            } else {
+                up.to_owned()
+            };
+            out.push(json!({
+                "key": "upstream_service_tier",
+                "label": "上游档位回显",
+                "value": val
+            }));
+        } else if st_trace.is_some() {
+            out.push(json!({
+                "key": "upstream_service_tier",
+                "label": "上游档位回显",
+                "value": "未知"
+            }));
+        }
     }
     if row
         .get("long_context")
@@ -605,7 +741,6 @@ fn special_settings(row: &Value) -> Value {
     {
         out.push(json!({ "key": "context1m", "label": "1M 上下文" }));
     }
-    let error_details = parse_error_details(row.get("error_details"));
     if error_details.get("codex_degraded") == Some(&Value::Bool(true)) {
         let mut item = Map::new();
         item.insert("key".into(), json!("codex_degraded"));
@@ -863,7 +998,12 @@ pub fn attempt_within_row(attempt: &Value, row: &Value) -> bool {
 
 pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
     let error_details = parse_error_details(r.get("error_details_json"));
-    let sv = resolve_log_slot_view(r.get("vm_id"), r.get("account_id"), names);
+    let sv = resolve_log_slot_at(
+        r.get("vm_id"),
+        r.get("account_id"),
+        names,
+        r.get("started_at"),
+    );
     let upstream_type = match r.get("upstream_type") {
         Some(v) if !v.is_null() => v.clone(),
         _ => error_details
@@ -876,6 +1016,7 @@ pub fn to_provider_chain_item(r: &Value, names: &Names) -> Value {
         "vmId": or_null(r, "vm_id"),
         "vmName": sv.vm_name,
         "vmCode": sv.vm_code,
+        "displayVmCode": sv.display_vm_code,
         "vmEmail": sv.vm_email,
         "vmDisplayName": sv.vm_display_name,
         "accountId": or_null(r, "account_id"),
@@ -1059,7 +1200,12 @@ pub fn to_usage_log_row(
     let actual_input = billed.max(from_live).max(from_attempt);
     let blocked = blocked_by(row);
     let error_details = parse_error_details(row.get("error_details"));
-    let sv = resolve_log_slot_view(row.get("vm_id"), Some(&account_id), names);
+    let sv = resolve_log_slot_at(
+        row.get("vm_id"),
+        Some(&account_id),
+        names,
+        row.get("created_at"),
+    );
     let name_of = |k: &str, map: &HashMap<String, String>| -> Value {
         match row.get(k) {
             Some(v) if truthy(v) => map
@@ -1112,6 +1258,7 @@ pub fn to_usage_log_row(
     o.insert("vmId".into(), or_null(row, "vm_id"));
     o.insert("vmName".into(), sv.vm_name);
     o.insert("vmCode".into(), sv.vm_code);
+    o.insert("displayVmCode".into(), sv.display_vm_code);
     o.insert("vmEmail".into(), sv.vm_email);
     o.insert("vmDisplayName".into(), sv.vm_display_name);
     o.insert("model".into(), or_null(row, "model"));
@@ -1207,6 +1354,39 @@ pub fn to_usage_log_row(
     } else {
         Value::Null
     };
+    let service_tier_trace = error_details
+        .get("service_tier_trace")
+        .and_then(Value::as_object)
+        .map(|t| {
+            let outbound = t
+                .get("outbound")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let upstream = row
+                .get("upstream_service_tier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let outbound_priority = outbound.is_some_and(|v| {
+                v.eq_ignore_ascii_case("priority") || v.eq_ignore_ascii_case("fast")
+            });
+            let upstream_fallback = outbound_priority
+                && upstream.is_some_and(|v| {
+                    v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("standard")
+                });
+            json!({
+                "policy": t.get("policy").cloned().unwrap_or(Value::Null),
+                "client": t.get("client").cloned().unwrap_or(Value::Null),
+                "outbound": t.get("outbound").cloned().unwrap_or(Value::Null),
+                "upstream": upstream.map(Value::from).unwrap_or(Value::Null),
+                "fallbackReason": t.get("fallback_reason").cloned().unwrap_or(Value::Null),
+                "upstreamFallback": upstream_fallback,
+                "upstreamUnknown": upstream.is_none(),
+            })
+        })
+        .unwrap_or(Value::Null);
+    o.insert("serviceTierTrace".into(), service_tier_trace);
     o.insert("codexDegradation".into(), codex_degradation);
     o.insert(
         "cooldown".into(),
@@ -1300,6 +1480,65 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_slot_log_preserves_recorded_code_and_skips_unknown_generations() {
+        let mut names = Names::default();
+        names.slots.insert(
+            "vm-70".into(),
+            SlotIdentity {
+                slot_id: "vm-70".into(),
+                raw_id: "vm-70".into(),
+                provider: "anthropic".into(),
+                slot_seq: 19,
+                slot_code: "vm-a-19".into(),
+                active: true,
+                email: None,
+                display_name: None,
+                created_at: "2026-12-21T00:00:00Z".into(),
+                updated_at: "2026-12-21T00:00:00Z".into(),
+            },
+        );
+        let options =
+            crate::handlers::usage_logs::build_vm_filter_options(&["vm-70".into()], &names);
+        assert_eq!(options[0]["code"], "vm-a-19");
+        assert_eq!(options[0]["displayCode"], "vm-a-70");
+        let old = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","started_at":"2026-12-20T00:00:00Z"}),
+            &names,
+        );
+        assert!(old["displayVmCode"].is_null());
+        assert_eq!(old["vmId"], "vm-70");
+        assert_eq!(old["vmCode"], "vm-a-19");
+        names.vm_created.insert(
+            "vm-70".into(),
+            parse_date_ms("2026-12-23T00:00:00Z").unwrap(),
+        );
+        names.vms.insert("vm-70".into(), "new tenant".into());
+        names.accounts.insert("vm-70".into(), "new account".into());
+        names
+            .accounts
+            .insert("other".into(), "separate account".into());
+        let before = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","account_id":"vm-70","started_at":"2026-12-22T00:00:00Z"}),
+            &names,
+        );
+        assert!(before["vmCode"].is_null());
+        assert_eq!(before["vmName"], "vm-70");
+        assert_eq!(before["providerName"], "vm-70");
+        let independent = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","account_id":"other","started_at":"2026-12-22T00:00:00Z"}),
+            &names,
+        );
+        assert_eq!(independent["providerName"], "separate account");
+        assert_eq!(independent["vmName"], "vm-70");
+        let after = to_provider_chain_item(
+            &json!({"vm_id":"vm-70","started_at":"2026-12-24T00:00:00Z"}),
+            &names,
+        );
+        assert_eq!(after["vmCode"], "vm-a-19");
+        assert_eq!(after["displayVmCode"], "vm-a-70");
+    }
 
     #[test]
     fn to_usage_log_row_projects_codex_degradation_and_special_setting() {
@@ -1475,5 +1714,65 @@ mod tests {
         });
         let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[&attempt]);
         assert!(hydrated["cooldown"].is_null());
+    }
+
+    #[test]
+    fn to_usage_log_row_projects_service_tier_trace_and_upstream_fallback() {
+        let row = json!({
+            "id": "log_st_1",
+            "request_id": "req_st_1",
+            "created_at": "2027-01-01T10:00:00.000Z",
+            "status": 200,
+            "service_tier": "standard",
+            "upstream_service_tier": "default",
+            "error_details": json!({
+                "service_tier_trace": {
+                    "policy": "force_fast",
+                    "outbound": "priority"
+                }
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated["serviceTierTrace"]["policy"], "force_fast");
+        assert!(hydrated["serviceTierTrace"]["client"].is_null());
+        assert_eq!(hydrated["serviceTierTrace"]["outbound"], "priority");
+        assert_eq!(hydrated["serviceTierTrace"]["upstream"], "default");
+        assert_eq!(hydrated["serviceTierTrace"]["upstreamFallback"], true);
+        assert_eq!(hydrated["serviceTierTrace"]["upstreamUnknown"], false);
+        let settings = hydrated["specialSettings"].as_array().unwrap();
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["key"] == "pool_service_tier_policy")
+        );
+        assert!(settings.iter().any(
+            |s| s["key"] == "upstream_service_tier" && s["value"] == "default（上游回显回落）"
+        ));
+
+        let unknown_echo_row = json!({
+            "id": "log_st_2",
+            "request_id": "req_st_2",
+            "created_at": "2027-01-01T10:00:01.000Z",
+            "status": 200,
+            "service_tier": "fast",
+            "error_details": json!({
+                "service_tier_trace": {
+                    "policy": "force_fast",
+                    "client": "default",
+                    "outbound": "priority"
+                }
+            }).to_string(),
+        });
+        let hydrated2 =
+            to_usage_log_row(&unknown_echo_row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated2["serviceTierTrace"]["upstreamUnknown"], true);
+        assert_eq!(hydrated2["serviceTierTrace"]["upstreamFallback"], false);
+        assert!(
+            hydrated2["specialSettings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["key"] == "upstream_service_tier" && s["value"] == "未知")
+        );
     }
 }

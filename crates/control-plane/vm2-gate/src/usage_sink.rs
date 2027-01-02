@@ -1,9 +1,4 @@
-//! The JEV usage writer the gate's [`JevClient`](vm2_review::jev::client::JevClient) records into:
-//! `gateway_store::vm2_risk_repo::jev_usage::JevUsageRepo` (single CTE statement reusing
-//! `GatewayStore`'s PG18 pool and preserving upstream `jev_usage_totals(period)` primary key).
-//!
-//! `record` never blocks the request path: events go to a bounded queue and one background task
-//! writes them in batches; a full queue drops the row and increments the drop counter.
+//! Non-blocking bounded queue; full queue drops the event and increments the drop counter.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,9 +8,10 @@ use gateway_store::vm2_risk_repo::jev_usage::{JevUsageEvent, JevUsageRepo};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
-use vm2_review::jev::usage::{JevUsageEvent as ReviewEvent, JevUsageSink};
+use vm2_review::jev::usage::{
+    JevUsageEvent as ReviewEvent, JevUsageSink, ProbeAttempt, ProbeFuture, ProbeReceipt,
+};
 
-/// `vm2-review` event -> `gateway-store` row (same 16 columns).
 pub fn store_event(e: &ReviewEvent) -> JevUsageEvent {
     JevUsageEvent {
         id: e.id.clone(),
@@ -37,28 +33,22 @@ pub fn store_event(e: &ReviewEvent) -> JevUsageEvent {
     }
 }
 
-/// How long a batch collects after its first event.
 const BATCH_WINDOW: Duration = Duration::from_millis(200);
-/// 10,000 events/s fill 2,000 per window. Twice that keeps up while a write takes as long as the
-/// window itself.
 const BATCH_MAX: usize = 4_096;
 
-/// Queued writer over [`JevUsageRepo`].
 pub struct StoreUsageSink {
+    repo: JevUsageRepo,
     tx: mpsc::Sender<ReviewEvent>,
     dropped: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
 }
 
-/// The background task behind a [`StoreUsageSink`].
 pub struct UsageWriter {
     stop: oneshot::Sender<()>,
     handle: JoinHandle<()>,
 }
 
 impl UsageWriter {
-    /// Refuse new events, write the queued ones and wait for that up to `limit`. `false`: the
-    /// writer did not get through the queue.
     pub async fn drain(mut self, limit: Duration) -> bool {
         let _ = self.stop.send(());
         let done = matches!(timeout(limit, &mut self.handle).await, Ok(Ok(())));
@@ -66,7 +56,6 @@ impl UsageWriter {
         done
     }
 
-    /// Stop now; queued events are lost.
     pub fn abort(self) {
         self.handle.abort();
     }
@@ -118,14 +107,14 @@ async fn write_batches(
 }
 
 impl StoreUsageSink {
-    /// Start the writer task on the current runtime.
     pub fn spawn(repo: JevUsageRepo, capacity: usize) -> (Self, UsageWriter) {
         let (tx, rx) = mpsc::channel::<ReviewEvent>(capacity.max(1));
         let (stop, stopped) = oneshot::channel();
         let failed = Arc::new(AtomicU64::new(0));
-        let handle = tokio::spawn(write_batches(repo, rx, stopped, failed.clone()));
+        let handle = tokio::spawn(write_batches(repo.clone(), rx, stopped, failed.clone()));
         (
             Self {
+                repo,
                 tx,
                 dropped: Arc::new(AtomicU64::new(0)),
                 failed,
@@ -140,6 +129,34 @@ impl StoreUsageSink {
 }
 
 impl JevUsageSink for StoreUsageSink {
+    fn probe_once<'a>(
+        &'a self,
+        fingerprint: &'a str,
+        scope: &'a str,
+        since: &'a str,
+        attempt: ProbeAttempt<'a>,
+    ) -> ProbeFuture<'a> {
+        Box::pin(async move {
+            let event = self
+                .repo
+                .probe_once(fingerprint, scope, since, async {
+                    attempt.await.as_ref().map(store_event)
+                })
+                .await
+                .map_err(|_| {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                    "JEV probe coordination failed".to_owned()
+                })?;
+            Ok(event.map(|e| ProbeReceipt {
+                created_at: e.created_at,
+                duration_ms: e.duration_ms,
+                success: e.outcome == "success",
+                status: e.http_status,
+                request_id: e.request_id,
+            }))
+        })
+    }
+
     fn record(&self, event: ReviewEvent) -> Result<(), String> {
         self.tx.try_send(event).map_err(|e| {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -198,8 +215,6 @@ mod tests {
         }
     }
 
-    /// With no database behind it every event the writer takes counts as failed, which shows how
-    /// many it took. The panel's error count has to include them, and each refused event once.
     #[tokio::test]
     async fn drain_empties_the_queue_and_refuses_later_events() {
         let pool = build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2).unwrap();

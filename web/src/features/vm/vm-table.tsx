@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState, type RefObject } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
@@ -10,12 +11,7 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import {
-  availabilityStateOf,
-  claudeTier,
-  vmCredDead,
-  vmFailedAt,
-} from '@/lib/vm-status'
+import { availabilityStateOf, claudeTier, vmCredDead } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
 import {
   leftPct,
@@ -29,10 +25,6 @@ import type { VmPlatform } from './vm-platform'
 export type VmSortKey =
   'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
 
-/**
- * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
- * 同子组内按调度优先级（高优先在前）排列。
- */
 function statusRank(vm: Vm): number {
   if (availabilityStateOf(vm) === 'unavailable') {
     return vmCredDead(vm) ? 3 : 2
@@ -44,18 +36,6 @@ function statusRank(vm: Vm): number {
       ? (10 - level) / 100
       : 0.05
   return restrictedPenalty + tierOffset
-}
-
-/**
- * 无效凭证组内的次序：最近坏掉的排最前。
- *
- * 这一组不按 vm-01/vm-02 的命名排 —— 名字顺序对「哪台刚出事」毫无信息量，
- * 运维盯着这组就是要先处理刚坏的那台。`vmFailedAt` 大的在前。
- */
-function deadCmp(a: Vm, b: Vm): number {
-  const d = vmFailedAt(b) - vmFailedAt(a)
-  if (d) return d
-  return compareSlotOrder(a, b)
 }
 
 export function sortVms(
@@ -79,7 +59,6 @@ export function sortVms(
         return Number(vm.today_cost || 0)
       case 'total':
         return vmTotalCost(vm, accounts)
-      // null (no prompt tokens) sorts below a real 0% hit rate
       case 'cache':
         return vmCacheHitPct(vm, accounts) ?? -1
       case 'remain':
@@ -91,29 +70,12 @@ export function sortVms(
     }
   }
   return vms.slice().sort((a, b) => {
-    // 二态强顺序不变量：
-    // 1. 「可用」永远排在「不可用」之前（不可用中失效凭证按最近失效优先便于排障）。
-    // 2. 「可用」内未受限永远在前，受限槽位自动沉到可用底部（不受排序键干扰）。
-    const uaAvail = availabilityStateOf(a) === 'unavailable'
-    const ubAvail = availabilityStateOf(b) === 'unavailable'
-    if (uaAvail !== ubAvail) return uaAvail ? 1 : -1
-    if (uaAvail && ubAvail) {
-      const da = vmCredDead(a)
-      const db = vmCredDead(b)
-      if (da !== db) return da ? 1 : -1
-      if (da && db) return deadCmp(a, b)
-    } else {
-      const ra = vmListState(a) === 'restricted'
-      const rb = vmListState(b) === 'restricted'
-      if (ra !== rb) return ra ? 1 : -1
-    }
     if (key === 'expiry') {
       const ea = subscriptionSortKey(a)
       const eb = subscriptionSortKey(b)
       if ((ea == null) !== (eb == null)) return ea == null ? 1 : -1
-      if (ea == null && eb == null) return deadCmp(a, b)
       if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
-      return deadCmp(a, b)
+      return compareSlotOrder(a, b)
     }
     if (key === 'slot') {
       return sign * compareSlotOrder(a, b)
@@ -122,7 +84,6 @@ export function sortVms(
       const ua = !remain.has(a)
       const ub = !remain.has(b)
       if (ua !== ub) return ua ? 1 : -1
-      if (ua && ub) return deadCmp(a, b)
     }
     const av = val(a)
     const bv = val(b)
@@ -137,11 +98,75 @@ export function sortVms(
   })
 }
 
-/**
- * 按状态分区筛选 + 全文搜索。
- * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
- * `kind` 切 Claude / GPT 凭证面，默认全部。
- */
+export function applyVmOrder(vms: Vm[], ids: readonly string[]): Vm[] {
+  const byId = new Map(vms.map((vm) => [vm.id, vm]))
+  const kept: Vm[] = []
+  for (const id of ids) {
+    const vm = byId.get(id)
+    if (vm) {
+      kept.push(vm)
+      byId.delete(id)
+    }
+  }
+  if (!byId.size) return kept
+  let i = 0
+  return vms
+    .slice()
+    .sort(compareSlotOrder)
+    .map((vm) => (byId.has(vm.id) ? vm : kept[i++]))
+}
+
+export type VmOrder = { key: string; ids: string[] }
+
+export function useVmOrder(
+  vms: Vm[],
+  key: string | null,
+  sort: () => Vm[],
+  savedRef?: RefObject<VmOrder | null>
+) {
+  const [order, setOrder] = useState(() => savedRef?.current ?? null)
+  useEffect(() => {
+    if (savedRef) savedRef.current = order
+  }, [savedRef, order])
+  const ids = order?.key === key ? order.ids : null
+  const restored = useMemo(() => ids && applyVmOrder(vms, ids), [vms, ids])
+  if (key === null) {
+    if (order) setOrder(null)
+    return sort()
+  }
+  const rows = restored ?? sort()
+  if (
+    !ids ||
+    ids.length !== rows.length ||
+    rows.some((vm, i) => ids[i] !== vm.id)
+  ) {
+    setOrder({ key, ids: rows.map((vm) => vm.id) })
+  }
+  return rows
+}
+
+export function useSortedVms(
+  vms: Vm[],
+  sort: VmSortKey,
+  dir: 'asc' | 'desc',
+  revision: number | null,
+  table = false
+) {
+  const byNumber = useMemo(
+    () =>
+      table || sort === 'slot'
+        ? sortVms(vms, 'slot', table ? 'asc' : dir)
+        : null,
+    [vms, sort, dir, table]
+  )
+  const sorted = useVmOrder(
+    vms,
+    sort === 'slot' || revision == null ? null : `${sort}:${dir}:${revision}`,
+    () => (sort === 'slot' ? vms : sortVms(vms, sort, dir))
+  )
+  return byNumber ?? sorted
+}
+
 export type VmKindFilter = 'all' | VmPlatform
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
@@ -163,6 +188,7 @@ export function filterVms(
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),
+      vm.slot_code,
       slotRawEmail(vm),
       vm.name,
       vm.id,

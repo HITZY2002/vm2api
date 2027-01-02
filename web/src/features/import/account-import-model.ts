@@ -24,7 +24,6 @@ export type AccountImportFormState = {
   manualRefresh: string
   manualEmail: string
   manualInferenceOnly: boolean
-  // 可手输、也可由 OAuth 自动回填后继续修改的配置细节
   name: string
   subscriptionExpiresAt: string
   supplierName: string
@@ -108,12 +107,6 @@ function toCalendarDate(raw: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
-/**
- * 将 OAuth 换票返回的非敏感账号元数据自动填充到表单中：
- * - 用户尚未手输的字段（名称、订阅到期、代理、出站方案）自动填入；
- * - 用户已手输的自定义配置全部保留不被覆盖；
- * - 浏览器不接触任何明文 access_token / refresh_token，只保存服务端 `draft_id`。
- */
 export function applyAuthExchangeToForm(
   prev: AccountImportFormState,
   exchange: AccountImportExchangeResponse
@@ -204,6 +197,13 @@ export function validateAccountImportForm(
         ok: false,
         error: '已认证的 OAuth 草稿与当前平台不一致，请重新认证或切回原平台',
       }
+    }
+    if (
+      isCodex &&
+      state.draft.profile.proxy_id &&
+      state.draft.profile.proxy_id !== state.proxyId
+    ) {
+      return { ok: false, error: '代理已更改，请重新生成授权链接并认证' }
     }
   } else {
     if (isCodex) {
@@ -296,7 +296,6 @@ export function validateAccountImportForm(
   return { ok: true }
 }
 
-/** 构造 `POST /api/panel/vms/account-import/commit` 请求体。 */
 export function buildAccountImportCommitPayload(
   state: AccountImportFormState
 ): Record<string, unknown> {

@@ -11,12 +11,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import {
-  slotCodeOf,
-  slotDisplayTitle,
-  slotListName,
-  slotListTip,
-} from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotListTip } from '@/lib/vm-kind'
 import { seatTitle, vmManuallyOff, vmSessionOccupancy } from '@/lib/vm-status'
 import { vmTodayStats } from '@/lib/vm-usage'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -32,6 +27,7 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationKey } from './openai-degradation-state'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
+import { SlotListLabel } from './slot-number'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
@@ -58,7 +54,6 @@ import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
 import { VM_STATES, vmListState } from './vm-rack-model'
 
-// 大列表才需要虚拟化库；只有个别槽位才有自动停调标记。
 const VirtualRows = lazy(() =>
   import('./vm-brief-virtual').then((m) => ({ default: m.VirtualRows }))
 )
@@ -66,7 +61,6 @@ const AutoStopBadge = lazy(() =>
   import('./auto-stop-badge').then((m) => ({ default: m.AutoStopBadge }))
 )
 
-/** 虚拟化代码下载期间先画这么多行，其余用等高的空白占位。 */
 const FALLBACK_ROWS = 12
 
 type RowProps = {
@@ -76,16 +70,13 @@ type RowProps = {
   open: boolean
   selected: boolean
   onOpen: OpenSlot
-  /** 传了就是批量勾选状态，点整行也是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
-  /** 组内第几行，从 0 起。 */
   index: number
   total: number
   measure?: (el: Element | null) => void
   extra?: SlotExtraRender
 }
 
-/** 手机上的详细运维：卡片下面接着画的其余字段。引用要稳定，否则每行都会重画。 */
 export type SlotExtraRender = (vm: Vm, now: number) => ReactNode
 
 const BriefRow = memo(function BriefRow({
@@ -120,7 +111,6 @@ const BriefRow = memo(function BriefRow({
       : null
   const onRow = (e: MouseEvent<HTMLElement>) => {
     const target = e.target as Element
-    // 菜单挂在 body 上，但 React 事件仍会冒泡到这一行。
     if (!e.currentTarget.contains(target)) return
     if (target.closest('button, a, input, label, [role="button"]')) return
     if (window.getSelection()?.toString()) return
@@ -164,7 +154,7 @@ const BriefRow = memo(function BriefRow({
             title={slotListTip(vm)}
             onClick={() => onOpen(vm)}
           >
-            {slotListName(vm)}
+            <SlotListLabel vm={vm} />
           </button>
           <TierBadge vm={vm} />
           <KernelTag vm={vm} />
@@ -189,7 +179,6 @@ const BriefRow = memo(function BriefRow({
             {readOnly ? null : (
               <>
                 <GeminiMockBadge vm={vm} compact />
-                {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
                 {expiry && expiry.tone !== 'muted' ? (
                   <SubscriptionExpiryBadge vm={vm} now={now} compact />
                 ) : null}
@@ -208,7 +197,6 @@ const BriefRow = memo(function BriefRow({
             <VmRentedMark vm={vm} />
           </span>
         </div>
-        {/* 倒计时较长，单独一行，不挤掉停用原因。 */}
         {autoStop ? (
           <div className='l3'>
             <Suspense fallback={null}>
@@ -288,6 +276,7 @@ const BriefRow = memo(function BriefRow({
 })
 
 function groupNote({ state, attention }: SlotGroup, readOnly: boolean): string {
+  if (state === 'all') return ''
   if (state === 'normal') return '正在参与调度'
   if (state === 'restricted') {
     return readOnly ? '多数会自动恢复' : '多数会自动恢复，也可手动解除'
@@ -304,7 +293,7 @@ function GroupHead({
 }) {
   const readOnly = useVmActions().readOnly === true
   const { state, vms } = group
-  const label = VM_STATES[state].label
+  const label = state === 'all' ? '全部' : VM_STATES[state].label
   const picked = selection
     ? vms.filter((vm) => selection.selectedIds.has(vm.id)).length
     : 0
@@ -315,7 +304,7 @@ function GroupHead({
         <span className='flex'>
           <Checkbox
             checked={all ? true : picked ? 'indeterminate' : false}
-            aria-label={`选择${label}组`}
+            aria-label={state === 'all' ? '全选当前列表槽位' : `选择${label}组`}
             onCheckedChange={() =>
               selection.onToggleMany?.(
                 vms.map((vm) => vm.id),
@@ -326,7 +315,7 @@ function GroupHead({
         </span>
       ) : null}
       <span className='flex'>
-        <StateMark state={state} />
+        {state !== 'all' && <StateMark state={state} />}
       </span>
       <h2>
         {label} {vms.length}
@@ -340,7 +329,6 @@ function GroupHead({
   )
 }
 
-/** 平板宽度下应用顶栏会换行变高，组头按它的实际高度吸顶，才不会被盖住。 */
 function useStickyTop() {
   const ref = useRef<HTMLDivElement>(null)
   useIsomorphicLayoutEffect(() => {
@@ -356,7 +344,6 @@ function useStickyTop() {
   return ref
 }
 
-/** 简明巡检：按状态分组的宽行列表，组头吸顶；窄屏每台一张卡。 */
 export function VmBriefList({
   groups,
   showSlotCode,
@@ -367,7 +354,6 @@ export function VmBriefList({
 }: {
   groups: SlotGroup[]
   showSlotCode: boolean
-  /** 抽屉里正开着的那台。 */
   openId: string | null
   selection?: VmBatchSelection
   onOpen: OpenSlot
@@ -408,7 +394,10 @@ export function VmBriefList({
           ) : null
         }
         return (
-          <section key={state} aria-label={VM_STATES[state].label}>
+          <section
+            key={state}
+            aria-label={state === 'all' ? '全部' : VM_STATES[state].label}
+          >
             <GroupHead group={group} selection={selection} />
             {count > LIST_VIRTUALIZE_THRESHOLD ? (
               <Suspense

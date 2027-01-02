@@ -4,6 +4,7 @@ import type { Vm } from '@/types/panel-vm'
 import { Network, Save } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { slotActionLabel } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -51,7 +52,6 @@ export function VmPoolMembershipEditor({ vm }: { vm: Vm }) {
     },
     onError: (error: Error) => toast.error(error.message),
     onSettled: async () => {
-      // 多个池并非事务，部分成功也必须同步列表和单槽详情。
       setConfirmation(null)
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
@@ -88,7 +88,7 @@ export function VmPoolMembershipEditor({ vm }: { vm: Vm }) {
       >
         <DialogContent className='max-h-[88vh] overflow-y-auto sm:max-w-lg'>
           <DialogHeader>
-            <DialogTitle>分配分组池 · {vm.slot_code || vm.id}</DialogTitle>
+            <DialogTitle>分配分组池 · {slotActionLabel(vm)}</DialogTitle>
             <DialogDescription>
               勾选要加入的分组池，取消勾选即移出。逐池保存，先加入再移出，失败时已保存的变更不会回滚。独占池请先单独移出再加入。
             </DialogDescription>

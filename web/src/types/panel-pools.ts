@@ -10,6 +10,7 @@ export type PoolRole =
 export type IntraTierStrategy =
   | 'inherit'
   | 'balanced'
+  | 'quota_balanced'
   | 'fill'
   | 'cache_first'
   | 'ordered'
@@ -56,6 +57,9 @@ export type PromptMaskMode = 'inherit' | 'on' | 'off'
 
 export type ThinkingSignatureReplaceMode = 'inherit' | 'on' | 'off'
 
+export type ServiceTierPolicy =
+  'follow_client' | 'force_fast' | 'force_standard'
+
 export type ClientSystemPolicy =
   'prepend_pool' | 'append_pool' | 'replace_client'
 
@@ -83,7 +87,6 @@ export type SchedulerPoolMember = {
   member_order: number
   created_at?: string
   updated_at?: string
-  // Live node metadata / telemetry (populated by backend aggregation or client join)
   name?: string | null
   email?: string | null
   provider?: string | null
@@ -193,13 +196,13 @@ export type SchedulerPool = {
   allowed_models?: string[]
   prompt_mask_mode?: PromptMaskMode
   thinking_signature_replace_mode?: ThinkingSignatureReplaceMode
+  service_tier_policy?: ServiceTierPolicy
   config_version?: number
   created_at?: string
   updated_at?: string
   members?: SchedulerPoolMember[]
   metrics?: SchedulerPoolMetrics
   bound_keys?: PoolBoundKeySummary[]
-  // Flat summary aliases (tolerant of backend variations)
   total_members?: number
   healthy_members?: number
   available_members?: number
@@ -245,6 +248,7 @@ export type SchedulerPoolDraft = {
   allowed_models: string[]
   prompt_mask_mode: PromptMaskMode
   thinking_signature_replace_mode: ThinkingSignatureReplaceMode
+  service_tier_policy: ServiceTierPolicy
 }
 
 export type SchedulerExplainRequest = {
